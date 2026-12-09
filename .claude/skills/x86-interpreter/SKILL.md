@@ -25,6 +25,7 @@ description: How to add, fix or review x86 instructions in crates/cpu (Pentium I
 | `crates/cpu/src/simd/mod.rs` | the SSE register file and MXCSR, MMX/SSE dispatch and availability checks (#UD/#NM, 66/F2 = SSE2 = #UD), 64/128-bit operands and alignment, SIMD exceptions (#XM), FXSAVE/FXRSTOR, LDMXCSR/STMXCSR/SFENCE |
 | `crates/cpu/src/simd/mmx.rs` | MMX and the SSE integer additions on MMX registers; MMn aliases the x87 significands (`Fpu::mm`, `mmx_enter`, `emms`) |
 | `crates/cpu/src/simd/sse.rs` | SSE single precision: moves, shuffles, arithmetic (`lane` derives the MXCSR flags from an f64 result), compares, conversions |
+| `crates/cpu/src/disasm.rs` | `disassemble(bytes, address, code32)`: a standalone decoder printing llvm-objdump's Intel syntax; `(bad)` for what the P3 lacks |
 | `crates/cpu/src/x87/f80.rs` | `F80`, the 80-bit format: exact conversions, compares, rounding to integers, FSCALE/FXTRACT |
 
 ## Execution model
@@ -89,8 +90,12 @@ An instruction the Pentium III lacks raises #UD, as on hardware.
 4. Tests (see `emulator-testing`): write `ENC("asm")` markers and run
    `scripts/x86-encode.py --expand <file>`; cover each size, flags, memory
    and register operands, faults and restartability.
-5. `cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`.
-6. Hot path? Measure with `xbox bench` (see `performance`).
+5. Disassembler: decode it the same way in `disasm.rs` (LLVM's spelling:
+   signed byte immediates, `retf`, `lgdtd`, size-less far pointers...),
+   add it to the corpus in `scripts/disasm-roundtrip.py` if no test uses
+   it, and run the script: it must report 0 mismatched.
+6. `cargo fmt && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`.
+7. Hot path? Measure with `xbox bench` (see `performance`).
 
 ## Known hard parts (plan for them)
 

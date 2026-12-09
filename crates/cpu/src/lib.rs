@@ -24,6 +24,7 @@ mod bus;
 mod cpu;
 mod cpuid;
 mod decode;
+mod disasm;
 mod error;
 mod exception;
 mod flags;
@@ -38,6 +39,7 @@ mod x87;
 
 pub use bus::Bus;
 pub use cpu::{Cpu, cr0, cr4, reg};
+pub use disasm::{Disassembly, disassemble};
 pub use error::CpuError;
 pub use exception::vector;
 pub use flags::eflags;
