@@ -43,7 +43,7 @@ def tool(name):
 
 def source_line(index, line):
     """LLVM's Intel syntax has no "current address": use the line's label."""
-    return re.sub(r"\$(?=\s*[-+])", f"L{index}", line)
+    return re.sub(r"\$(?=\s*(?:[-+]|$))", f"L{index}", line)
 
 
 def encode(lines, code16):

@@ -30,7 +30,8 @@ usage:
   xbox info <default.xbe | game.iso> [--files]
                     print an XBE's headers, or a disc image's volume (with
                     --files, every file) and its default.xbe
-  xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--ram 64|128] [--ms N]
+  xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>]
+           [--ram 64|128] [--ms N]
                     boot from the reset vector for N ms (default 100) and
                     print the CPU state, POST codes and unhandled accesses
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
@@ -61,12 +62,19 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             Ok(Command::Info { path, files })
         }
         "run" => {
-            let mut o = crate::run::Options { flash: String::new(), mcpx: None, ram: 64, ms: 100 };
+            let mut o = crate::run::Options {
+                flash: String::new(),
+                mcpx: None,
+                eeprom: None,
+                ram: 64,
+                ms: 100,
+            };
             while let Some(arg) = args.next() {
                 let mut value = || args.next().ok_or(format!("{arg} needs a value"));
                 match arg.as_str() {
                     "--flash" => o.flash = value()?,
                     "--mcpx" => o.mcpx = Some(value()?),
+                    "--eeprom" => o.eeprom = Some(value()?),
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,

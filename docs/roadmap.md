@@ -11,8 +11,7 @@
 | Disassembler | ✅ Done | Matches llvm-objdump on a 359-instruction corpus |
 | Test flash toolchain (`tools/testflash`) | ⏳ | clang + ld.lld, reset-vector images |
 | System: physical map, PCI, flash/MCPX ROM, PIC, PIT, CMOS, run loop | ✅ Done | `xbox run`; boots images built in tests |
-| ACPI timer, SMBus devices | ⏳ | Next |
-| SMBus devices (SMC, EEPROM, thermometer, video encoder) | ⏳ | |
+| ACPI timer, SMBus and its devices (SMC, EEPROM, thermometer, video encoder) | ✅ Done | SMC reset and power-off reach the run loop |
 | x87 | ✅ Done | Exact 80-bit storage and conversions; arithmetic in f64 |
 | MMX, SSE | ✅ Done | Pentium III set: SSE2 encodings raise #UD |
 | IDE: hard disk, DVD drive, FATX | ⏳ | LLE boot to the kernel |

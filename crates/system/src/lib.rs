@@ -14,9 +14,12 @@ mod machine;
 pub mod pci;
 mod pic;
 mod pit;
+pub mod smbus;
 mod xbox;
 
-pub use machine::{APERTURE_BASE, FLASH_BASE, MCPX_BASE, MCPX_SIZE, Machine, Unhandled};
+pub use machine::{
+    ACPI_TIMER_HZ, APERTURE_BASE, FLASH_BASE, MCPX_BASE, MCPX_SIZE, Machine, Unhandled,
+};
 pub use pic::Pic;
 pub use pit::{PIT_HZ, Pit};
 pub use xbox::{CPU_HZ, Xbox, irq};
