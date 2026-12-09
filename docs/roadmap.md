@@ -5,9 +5,10 @@
 | Workspace, CI, rules, skills | ✅ Done | Same rules as Ps2Emulator and NdsEmulator |
 | XBE (header, certificate, sections, thunk) | ✅ Done | `xbox info default.xbe` |
 | Disc images (XDVDFS, XISO, redump) | ✅ Done | `xbox info game.iso --files` |
-| x86 interpreter: real and protected mode, integer | ⏳ | Next |
-| Paging, TLB, exceptions and interrupts | ⏳ | |
-| Disassembler | ⏳ | Needed by the debugger; checked against llvm-mc |
+| x86 interpreter: real and protected mode, integer | ✅ Done | About 35 MIPS (`xbox bench`) |
+| Paging, TLB, exceptions and interrupts | ✅ Done | Same-privilege delivery only (the Xbox runs in ring 0) |
+| Decoded-instruction cache | ⏳ | Next: the first measured speed-up |
+| Disassembler | ⏳ | Needed by the debugger; checked against llvm-objdump |
 | Test flash toolchain (`tools/testflash`) | ⏳ | clang + ld.lld, reset-vector images |
 | System: physical map, PCI, flash/MCPX ROM, PIC, PIT, CMOS, ACPI, scheduler | ⏳ | First milestone that runs our test images |
 | SMBus devices (SMC, EEPROM, thermometer, video encoder) | ⏳ | |

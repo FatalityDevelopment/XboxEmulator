@@ -13,6 +13,11 @@ pub(crate) enum Command {
         /// Also list the disc's files.
         files: bool,
     },
+    /// Measure the CPU's speed.
+    Bench {
+        /// Millions of instructions to run.
+        millions: u64,
+    },
 }
 
 /// The usage text.
@@ -21,6 +26,9 @@ usage:
   xbox info <default.xbe | game.iso> [--files]
                     print an XBE's headers, or a disc image's volume (with
                     --files, every file) and its default.xbe
+  xbox bench [--millions N]
+                    CPU speed on a fixed loop (default 100 million
+                    instructions), in MIPS
   xbox help         this text";
 
 /// Parses the arguments after the program name.
@@ -41,6 +49,23 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             }
             let path = path.ok_or("info needs an XBE or a disc image")?;
             Ok(Command::Info { path, files })
+        }
+        "bench" => {
+            let mut millions = 100;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--millions" => {
+                        let n = args.next().ok_or("--millions needs a number")?;
+                        millions = n
+                            .parse()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .ok_or(format!("bad instruction count {n}"))?;
+                    }
+                    _ => return Err(format!("unexpected argument {arg}")),
+                }
+            }
+            Ok(Command::Bench { millions })
         }
         other => Err(format!("unknown command {other}")),
     }
@@ -71,6 +96,14 @@ mod tests {
         assert!(parse_str("info").is_err());
         assert!(parse_str("info a.xbe b.xbe").is_err());
         assert!(parse_str("info a.xbe --verbose").is_err());
+    }
+
+    #[test]
+    fn parses_bench() {
+        assert_eq!(parse_str("bench"), Ok(Command::Bench { millions: 100 }));
+        assert_eq!(parse_str("bench --millions 5"), Ok(Command::Bench { millions: 5 }));
+        assert!(parse_str("bench --millions 0").is_err());
+        assert!(parse_str("bench --millions").is_err());
     }
 
     #[test]

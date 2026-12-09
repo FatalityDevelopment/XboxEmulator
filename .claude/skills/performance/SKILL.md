@@ -18,8 +18,8 @@ JIT and a GPU renderer can sit behind it.
 
 | Path | Where |
 |---|---|
-| Fetch/decode/execute | `crates/cpu` (`step`, decode, handlers) — planned |
-| Address translation | `crates/cpu/src/mmu.rs`: the software TLB — planned |
+| Fetch/decode/execute | `crates/cpu/src/cpu.rs` (`step`), `decode.rs`, `ops/`, `alu.rs` |
+| Address translation | `crates/cpu/src/mmu.rs`: `translate` and the software TLB |
 | Bus dispatch | the physical map in `crates/system` — planned |
 | Push buffer and PGRAPH | `crates/gpu` — planned |
 
@@ -47,9 +47,11 @@ JIT and a GPU renderer can sit behind it.
 
 ## Measuring
 
-`xbox bench` (added with the CPU crate) runs a fixed x86 loop on the full
-bus and prints MIPS. Until then, use a `#[test] #[ignore]` timing loop or
-`std::time::Instant` measurements in the frontend.
+`xbox bench [--millions N]` runs a fixed x86 loop (ALU, SIB loads and
+stores, CMOV, a taken branch) in flat protected mode on a plain RAM bus and
+prints MIPS. Baseline with the first interpreter: 31–36 MIPS on the
+owner's machine; the decoded-instruction cache is the first planned
+improvement.
 
 Workflow for a hot-path change, once `scripts/bench-ab.sh` exists (copy
 NdsEmulator's: deterministic host-instruction counts with cachegrind, plus

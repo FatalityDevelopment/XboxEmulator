@@ -8,9 +8,10 @@ An original Xbox emulator written in Rust. The crates (see
   thunk (retail/debug/Chihiro XOR keys), the kernel import table.
 - `crates/disc` ✱ — `xbox-disc`: game disc images, the XDVDFS file system
   (XISO and full redump images with their video partition).
-- `crates/cpu` — `xbox-cpu`: the x86 core (Pentium III Coppermine: i686
-  with MMX, SSE, x87), real and protected mode, segmentation, paging, the
-  APIC-less interrupt path, the disassembler.
+- `crates/cpu` ✱ — `xbox-cpu`: the x86 core (Pentium III Coppermine):
+  the integer interpreter in real and protected mode, segmentation,
+  paging with a software TLB, exceptions and interrupts, the system
+  instructions; later x87, MMX, SSE and the disassembler.
 - `crates/system` — `xbox-system`: the console (`Xbox`): the physical
   memory map, PCI, the MCPX (boot ROM overlay, flash, 8259 PICs, 8254 PIT,
   CMOS/RTC, ACPI timer, SMBus and its devices: SMC, video encoder,
@@ -25,7 +26,7 @@ An original Xbox emulator written in Rust. The crates (see
 - `crates/debug`, `crates/debug-server`, `crates/mcp` — the debugger
   engine, its Console Debug Protocol gRPC server and the MCP server, as
   in NdsEmulator.
-- `crates/frontend` ✱ — the `xbox` CLI (`info`).
+- `crates/frontend` ✱ — the `xbox` CLI (`info`, `bench`).
 
 No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide). A
 future exception (a JIT or a GPU backend) needs the owner's approval and is
@@ -81,6 +82,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release -p xbox -- info default.xbe            # XBE header, certificate, sections
 cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XDVDFS files), its default.xbe
+cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
+scripts/x86-encode.py 'add eax, ebx' [--code16]            # x86 encodings for tests (LLVM)
+scripts/x86-encode.py --expand crates/cpu/tests/alu.rs     # fill in ENC("...") markers
 ```
 
 ## Hardware facts that bite
@@ -116,7 +120,7 @@ Project skills live in `.claude/skills/`:
 - `xbox-architecture` — hardware overview, memory/I/O maps, boot chain, crate layout, references.
 - `x86-interpreter` — conventions and checklist for x86/x87/MMX/SSE instruction work.
 - `rust-coding-standards` — formatting, lints, naming, docs, errors, commits.
-- `emulator-testing` — test helpers, `llvm-mc` encodings, synthetic images, edge cases.
+- `emulator-testing` — test helpers, LLVM encodings, synthetic images, edge cases.
 - `performance` — hot-path rules, benchmarking and profiling workflow.
 
 ## Reference sources

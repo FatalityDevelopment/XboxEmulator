@@ -4,8 +4,9 @@ An original Xbox emulator written in Rust.
 
 ## Status
 
-Early: the workspace, its rules and tooling are in place, and Xbox
-executables and disc images can be read. See
+Early: the workspace, its rules and tooling are in place, Xbox
+executables and disc images can be read, and the x86 CPU runs integer code
+in real and protected mode with paging. See
 [docs/roadmap.md](docs/roadmap.md) for what is done and what is next, and
 [docs/architecture.md](docs/architecture.md) for how the crates map onto the
 hardware.
@@ -14,7 +15,8 @@ hardware.
 |---|---|
 | XBE | Image header, certificate, sections, library versions, entry point and kernel thunk (retail, debug and Chihiro keys), kernel imports |
 | Disc images | XDVDFS on XISO and full redump images (XGD1–3): volume, directory trees, file reads |
-| Everything else | Planned: the x86 core next |
+| x86 CPU | Real and protected mode, segmentation, paging (4 KiB and 4 MiB pages, software TLB), exceptions and interrupts, every integer instruction, CR/DR/MSR/CPUID/RDTSC; about 35 MIPS (`xbox bench`). x87, MMX and SSE next |
+| Everything else | Planned |
 
 ## Building
 
@@ -30,6 +32,7 @@ cargo test --workspace
 ```sh
 xbox info <default.xbe>            # print an XBE's headers, sections and libraries
 xbox info <game.iso> [--files]     # print a disc's volume (and every file) and its default.xbe
+xbox bench [--millions N]          # CPU speed: a fixed loop, in MIPS
 ```
 
 (`cargo run --release -p xbox -- <args>` during development.)
