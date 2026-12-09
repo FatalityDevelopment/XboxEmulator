@@ -9,7 +9,11 @@
 //! | other | devices not modelled yet: reads return 0, writes are dropped, both counted |
 //!
 //! Ports: PICs 0x20/0xA0, PIT 0x40–0x43, port B 0x61, CMOS 0x70/0x71,
-//! POST codes 0x80, PCI 0xCF8–0xCFF.
+//! POST codes 0x80, PCI 0xCF8–0xCFF, the ACPI timer 0x8008, SMBus
+//! 0xC000–0xC00F.
+//!
+//! The ACPI timer is the kernel's performance counter: 24 bits at
+//! 3.375 MHz (check against xemu's MCPX ACPI model).
 //!
 //! Reference: xboxdevwiki "Memory", "Boot Process".
 
@@ -18,6 +22,15 @@ use xbox_cpu::Bus;
 use crate::pci::{LPC, LPC_ROM_CONTROL, Pci};
 use crate::pic::Pic;
 use crate::pit::Pit;
+use crate::smbus::SmBus;
+use crate::xbox::{CPU_HZ, irq, to_pit};
+
+/// The ACPI power-management timer's frequency.
+pub const ACPI_TIMER_HZ: u64 = 3_375_000;
+/// The ACPI timer's port.
+const ACPI_TIMER: u16 = 0x8008;
+/// The SMBus controller's ports.
+const SMBUS_BASE: u16 = 0xC000;
 
 /// Where the MCPX ROM sits while visible.
 pub const MCPX_BASE: u32 = 0xFFFF_FE00;
@@ -52,6 +65,8 @@ pub struct Machine {
     pub pit: Pit,
     /// PCI configuration.
     pub pci: Pci,
+    /// The SMBus and its devices.
+    pub smbus: SmBus,
     cmos: [u8; 128],
     cmos_index: u8,
     port_b: u8,
@@ -59,10 +74,11 @@ pub struct Machine {
     pub post_codes: Vec<u8>,
     /// What was not handled.
     pub unhandled: Unhandled,
-    /// The time in PIT ticks, set by the run loop before each instruction.
-    pub(crate) pit_now: u64,
-    /// A timer was reprogrammed: the run loop recomputes its deadline.
-    pub(crate) reschedule: bool,
+    /// The time in CPU cycles, set by the run loop before each instruction.
+    pub(crate) now: u64,
+    /// A timer was reprogrammed or the SMC asked for something: the run
+    /// loop looks after the instruction.
+    pub(crate) attention: bool,
 }
 
 impl Machine {
@@ -81,14 +97,36 @@ impl Machine {
             pic: Pic::default(),
             pit: Pit::default(),
             pci: Pci::new(),
+            smbus: SmBus::new(None),
             cmos,
             cmos_index: 0,
             port_b: 0,
             post_codes: Vec::new(),
             unhandled: Unhandled::default(),
-            pit_now: 0,
-            reschedule: false,
+            now: 0,
+            attention: false,
         }
+    }
+
+    /// Installs an EEPROM image (the user's dump; 256 bytes).
+    #[must_use]
+    pub fn with_eeprom(mut self, eeprom: &[u8]) -> Self {
+        self.smbus = SmBus::new(Some(eeprom));
+        self
+    }
+
+    /// Hides or shows the MCPX ROM again (a reset shows it).
+    pub(crate) fn reset_devices(&mut self) {
+        self.mcpx_visible = self.mcpx.is_some();
+        self.pic = Pic::default();
+        self.pit = Pit::default();
+        self.pci = Pci::new();
+    }
+
+    /// The ACPI timer's 24-bit count now.
+    fn acpi_timer(&self) -> u32 {
+        let ticks = u128::from(self.now) * u128::from(ACPI_TIMER_HZ) / u128::from(CPU_HZ);
+        (ticks & 0xFF_FFFF) as u32
     }
 
     /// RAM.
@@ -155,7 +193,7 @@ impl Machine {
     fn port_read8(&mut self, port: u16) -> u8 {
         match port {
             0x20 | 0x21 | 0xA0 | 0xA1 => self.pic.read(port),
-            0x40..=0x43 => self.pit.read(port, self.pit_now),
+            0x40..=0x43 => self.pit.read(port, to_pit(self.now)),
             // Port B: the refresh toggle flips every read.
             0x61 => {
                 self.port_b ^= 0x10;
@@ -164,6 +202,8 @@ impl Machine {
             0x70 => self.cmos_index,
             0x71 => self.cmos[usize::from(self.cmos_index & 0x7F)],
             0xCF8..=0xCFF => self.pci.read(port, 1) as u8,
+            0x8008..=0x800B => (self.acpi_timer() >> (8 * (port - ACPI_TIMER))) as u8,
+            0xC000..=0xC00F => self.smbus.read(port - SMBUS_BASE),
             _ => {
                 self.unhandled(true, u32::from(port));
                 0xFF
@@ -175,8 +215,16 @@ impl Machine {
         match port {
             0x20 | 0x21 | 0xA0 | 0xA1 => self.pic.write(port, v),
             0x40..=0x43 => {
-                self.pit.write(port, v, self.pit_now);
-                self.reschedule = true;
+                self.pit.write(port, v, to_pit(self.now));
+                self.attention = true;
+            }
+            0xC000..=0xC00F => {
+                self.smbus.write(port - SMBUS_BASE, v);
+                if self.smbus.interrupt {
+                    self.smbus.interrupt = false;
+                    self.pic.pulse(irq::SMBUS);
+                }
+                self.attention = true;
             }
             0x61 => self.port_b = (self.port_b & 0xF0) | (v & 0x0F),
             0x70 => self.cmos_index = v,
@@ -271,6 +319,9 @@ impl Bus for Machine {
     fn io_read32(&mut self, port: u16) -> u32 {
         if (0xCF8..0xD00).contains(&port) {
             return self.pci.read(port, 4);
+        }
+        if port == ACPI_TIMER {
+            return self.acpi_timer();
         }
         u32::from_le_bytes(std::array::from_fn(|i| self.port_read8(port.wrapping_add(i as u16))))
     }

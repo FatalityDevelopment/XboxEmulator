@@ -10,6 +10,7 @@ use xbox_cpu::{Cpu, CpuError};
 
 use crate::machine::Machine;
 use crate::pit::PIT_HZ;
+use crate::smbus::SmcRequest;
 
 /// The CPU clock: 133.33 MHz × 5.5.
 pub const CPU_HZ: u64 = 733_333_333;
@@ -18,10 +19,12 @@ pub const CPU_HZ: u64 = 733_333_333;
 pub mod irq {
     /// The PIT's channel 0.
     pub const TIMER: u8 = 0;
+    /// The SMBus controller.
+    pub const SMBUS: u8 = 11;
 }
 
 /// CPU cycles to PIT ticks.
-fn to_pit(cycles: u64) -> u64 {
+pub(crate) fn to_pit(cycles: u64) -> u64 {
     (u128::from(cycles) * u128::from(PIT_HZ) / u128::from(CPU_HZ)) as u64
 }
 
@@ -38,13 +41,31 @@ pub struct Xbox {
     pub machine: Machine,
     /// The PIT tick of the last IRQ 0 raised.
     timer_seen: u64,
+    /// The SMC switched the console off.
+    powered_off: bool,
 }
 
 impl Xbox {
     /// A console in its reset state.
     #[must_use]
     pub fn new(machine: Machine) -> Self {
-        Self { cpu: Cpu::new(), machine, timer_seen: 0 }
+        Self { cpu: Cpu::new(), machine, timer_seen: 0, powered_off: false }
+    }
+
+    /// Whether the SMC has switched the console off.
+    #[must_use]
+    pub fn powered_off(&self) -> bool {
+        self.powered_off
+    }
+
+    /// RESET: the CPU and the devices go back to their power-on state
+    /// (RAM keeps its contents, as on the hardware); time goes on.
+    pub fn reset(&mut self) {
+        let cycles = self.cpu.cycles();
+        self.cpu.reset();
+        self.cpu.advance_to(cycles);
+        self.machine.reset_devices();
+        self.timer_seen = to_pit(cycles);
     }
 
     /// The time in CPU cycles.
@@ -68,7 +89,18 @@ impl Xbox {
         }
     }
 
-    /// Runs for `cycles` CPU cycles.
+    /// Handles what a device flagged: a reprogrammed timer, an SMC power
+    /// request.
+    fn attend(&mut self) {
+        self.timer_seen = self.timer_seen.max(to_pit(self.machine.now));
+        match self.machine.smbus.take_smc_request() {
+            Some(SmcRequest::Reset | SmcRequest::PowerCycle) => self.reset(),
+            Some(SmcRequest::PowerOff) => self.powered_off = true,
+            None => {}
+        }
+    }
+
+    /// Runs for `cycles` CPU cycles (or until the console is switched off).
     ///
     /// # Errors
     ///
@@ -76,7 +108,7 @@ impl Xbox {
     pub fn run(&mut self, cycles: u64) -> Result<(), CpuError> {
         let end = self.cpu.cycles().saturating_add(cycles);
         let mut deadline = self.next_deadline();
-        while self.cpu.cycles() < end {
+        while self.cpu.cycles() < end && !self.powered_off {
             if self.cpu.cycles() >= deadline {
                 self.fire_events();
                 deadline = self.next_deadline();
@@ -86,11 +118,11 @@ impl Xbox {
                 self.cpu.advance_to(deadline.min(end));
                 continue;
             }
-            self.machine.pit_now = to_pit(self.cpu.cycles());
+            self.machine.now = self.cpu.cycles();
             self.cpu.step(&mut self.machine)?;
-            if self.machine.reschedule {
-                self.machine.reschedule = false;
-                self.timer_seen = self.machine.pit_now;
+            if self.machine.attention {
+                self.machine.attention = false;
+                self.attend();
                 deadline = self.next_deadline();
             }
         }

@@ -127,3 +127,68 @@ fn the_memory_map() {
     assert_eq!(m.unhandled.memory, 4);
     assert_eq!(m.unhandled.first.first(), Some(&(false, 0xFD00_0000)));
 }
+
+#[test]
+fn smbus_reads_the_smc_and_the_acpi_timer_counts() {
+    let mut x = xbox(
+        flash(&[
+            &[0xba, 0x04, 0xc0], // mov dx, 0xc004
+            &[0xb0, 0x21],       // mov al, 0x21
+            &[0xee],             // out dx, al
+            &[0xb2, 0x08],       // mov dl, 0x08
+            &[0xb0, 0x01],       // mov al, 0x01
+            &[0xee],             // out dx, al
+            &[0xb2, 0x02],       // mov dl, 0x02
+            &[0xb0, 0x0a],       // mov al, 0x0a
+            &[0xee],             // out dx, al
+            &[0xb2, 0x00],       // mov dl, 0x00
+            &[0xec],             // in al, dx
+            &[0x88, 0xc3],       // mov bl, al
+            &[0xb2, 0x06],       // mov dl, 0x06
+            &[0xec],             // in al, dx
+            &[0x88, 0xc7],       // mov bh, al
+            &[0xba, 0x08, 0x80], // mov dx, 0x8008
+            &[0x66, 0xed],       // in eax, dx
+            &[0x66, 0x89, 0xc6], // mov esi, eax
+            &[0xb9, 0x60, 0xea], // mov cx, 60000
+            &[0xe2, 0xfe],       // loop $
+            &[0x66, 0xed],       // in eax, dx
+            &[0x66, 0x89, 0xc7], // mov edi, eax
+            &[0xf4],             // hlt
+        ]),
+        None,
+    );
+    x.run(100_000).unwrap();
+    assert!(x.cpu.is_halted());
+    assert_eq!(x.cpu.reg(reg::EBX) & 0xFFFF, u32::from(b'P') << 8 | 0x10, "done, then 'P'");
+    let elapsed = x.cpu.reg(reg::EDI) - x.cpu.reg(reg::ESI);
+    // 16-bit code: LOOP counts CX.
+    assert!((270..=282).contains(&elapsed), "{elapsed} ACPI ticks in 60 000 cycles");
+}
+
+#[test]
+fn the_smc_resets_the_console() {
+    let mut x = xbox(
+        flash(&[
+            &[0xb0, 0x11],       // mov al, 0x11
+            &[0xe6, 0x80],       // out 0x80, al
+            &[0xba, 0x04, 0xc0], // mov dx, 0xc004
+            &[0xb0, 0x20],       // mov al, 0x20
+            &[0xee],             // out dx, al
+            &[0xb2, 0x08],       // mov dl, 0x08
+            &[0xb0, 0x02],       // mov al, 0x02
+            &[0xee],             // out dx, al
+            &[0xb2, 0x06],       // mov dl, 0x06
+            &[0xb0, 0x01],       // mov al, 0x01
+            &[0xee],             // out dx, al
+            &[0xb2, 0x02],       // mov dl, 0x02
+            &[0xb0, 0x0a],       // mov al, 0x0a
+            &[0xee],             // out dx, al
+            &[0xf4],             // hlt
+        ]),
+        None,
+    );
+    x.run(60).unwrap();
+    assert!(x.machine.post_codes.len() >= 2, "the program ran again after the reset");
+    assert!(!x.cpu.is_halted());
+}

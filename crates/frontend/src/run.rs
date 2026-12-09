@@ -11,6 +11,8 @@ pub(crate) struct Options {
     pub(crate) flash: String,
     /// The MCPX boot ROM (512 bytes).
     pub(crate) mcpx: Option<String>,
+    /// The EEPROM (256 bytes).
+    pub(crate) eeprom: Option<String>,
     /// RAM in MiB (64, or 128 for a development kit).
     pub(crate) ram: usize,
     /// How long to run, in milliseconds of console time.
@@ -33,7 +35,15 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
         }
         None => None,
     };
-    let mut x = Xbox::new(Machine::new(o.ram, flash, mcpx));
+    let mut machine = Machine::new(o.ram, flash, mcpx);
+    if let Some(p) = &o.eeprom {
+        let e = std::fs::read(p).map_err(|e| format!("reading {p}: {e}"))?;
+        if e.len() != 256 {
+            return Err(format!("{p}: the EEPROM is 256 bytes"));
+        }
+        machine = machine.with_eeprom(&e);
+    }
+    let mut x = Xbox::new(machine);
     let result = x.run(o.ms * (CPU_HZ / 1000));
     report(&mut x);
     result.map_err(|e| e.to_string())
@@ -56,7 +66,13 @@ fn report(x: &mut Xbox) {
         cs.selector,
         cs.base,
         cpu.cr0(),
-        if cpu.is_halted() { "halted" } else { "running" }
+        if x.powered_off() {
+            "powered off"
+        } else if cpu.is_halted() {
+            "halted"
+        } else {
+            "running"
+        }
     );
     println!("time {:.3} ms ({} cycles)", x.cycles() as f64 * 1000.0 / CPU_HZ as f64, x.cycles());
     let codes: Vec<String> = x.machine.post_codes.iter().map(|c| format!("{c:02x}")).collect();
