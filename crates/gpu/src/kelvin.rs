@@ -131,6 +131,16 @@ impl Kelvin {
         self.geometry.program()
     }
 
+    /// Watches a pixel's writes (see [`crate::PixelWrite`]).
+    pub(crate) fn watch_pixel(&mut self, at: Option<u32>) {
+        self.geometry.watch(at);
+    }
+
+    /// The watched pixel's writes.
+    pub(crate) fn pixel_history(&self) -> Vec<crate::PixelWrite> {
+        self.geometry.history()
+    }
+
     /// The geometry path's statistics.
     pub(crate) fn draw_stats(&self) -> crate::pgraph::DrawStats {
         let s = self.surface();
