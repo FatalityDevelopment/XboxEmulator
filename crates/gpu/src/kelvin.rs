@@ -1,11 +1,12 @@
-//! Kelvin (class 0x97), the NV2A's 3D object: so far its colour surface
-//! setup and CLEAR_SURFACE, which is enough for a filled screen. The rest
-//! of its methods are recorded and otherwise ignored until PGRAPH's
-//! renderer lands.
+//! Kelvin (class 0x97), the NV2A's 3D object: its colour surface setup,
+//! CLEAR_SURFACE, and the geometry methods, which go to PGRAPH's geometry
+//! path ([`crate::pgraph`]). Methods neither handles are recorded and
+//! otherwise ignored.
 //!
 //! | Method | Name |
 //! |---|---|
 //! | 0x0194 | SET_CONTEXT_DMA_COLOR (an instance, after the puller's lookup) |
+//! | 0x019C / 0x01A0 | SET_CONTEXT_DMA_VERTEX_A / B |
 //! | 0x0200 / 0x0204 | SET_SURFACE_CLIP_HORIZONTAL / VERTICAL: x or y \| size << 16 |
 //! | 0x0208 | SET_SURFACE_FORMAT: colour format in bits 3–0 |
 //! | 0x020C | SET_SURFACE_PITCH: colour pitch in bits 15–0 |
@@ -18,6 +19,7 @@
 //! envytools "NV20 3D".
 
 use crate::pfifo::dma_object;
+use crate::pgraph::{Geometry, Surface};
 
 /// Kelvin's class.
 pub const KELVIN: u32 = 0x97;
@@ -34,6 +36,7 @@ pub(crate) struct Kelvin {
     clear_value: u32,
     clear_h: u32,
     clear_v: u32,
+    geometry: Geometry,
 }
 
 impl Kelvin {
@@ -50,7 +53,34 @@ impl Kelvin {
             0x1D94 => self.clear(v, ram),
             0x1D98 => self.clear_h = v,
             0x1D9C => self.clear_v = v,
-            _ => {}
+            0x019C => self.geometry.dma_vertex[0] = v,
+            0x01A0 => self.geometry.dma_vertex[1] = v,
+            _ => {
+                let surface = self.surface(ram);
+                self.geometry.method(method, v, ram, &surface);
+            }
+        }
+    }
+
+    /// The colour surface as the rasterizer sees it.
+    fn surface(&self, ram: &[u8]) -> Surface {
+        let dma = dma_object(ram, self.dma_color);
+        let range = |clip: u32| {
+            let (lo, size) = (clip & 0xFFFF, clip >> 16);
+            (lo as i32, (lo + size) as i32 - 1)
+        };
+        let (x0, x1) = range(self.clip_h);
+        let (y0, y1) = range(self.clip_v);
+        Surface {
+            base: dma.base,
+            limit: dma.limit,
+            offset: self.color_offset,
+            pitch: self.pitch,
+            format: self.format,
+            x0,
+            y0,
+            x1,
+            y1,
         }
     }
 

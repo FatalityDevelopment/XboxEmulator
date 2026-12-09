@@ -133,3 +133,174 @@ fn a_looping_buffer_stops() {
     gpu.write32(0x80_0040, 0x40, 0, &mut ram);
     assert_ne!(gpu.read32(0x80_0044, 0, &ram), 0x40);
 }
+
+// ---- rendering ----
+
+fn f(x: f32) -> u32 {
+    x.to_bits()
+}
+
+/// Binds Kelvin and points it at the 16x8 32-bit surface; vertex arrays
+/// go through DMA object 2 (base 0).
+fn kelvin_setup() -> Vec<u32> {
+    vec![
+        header(0, 0x0000, 1),
+        1,
+        header(0, 0x0194, 1),
+        2,
+        header(0, 0x019C, 1),
+        2,
+        header(0, 0x0200, 5),
+        16 << 16,
+        8 << 16,
+        0x8,
+        PITCH as u32,
+        SURFACE as u32,
+    ]
+}
+
+fn draw(words: &[u32]) -> Vec<u8> {
+    let (mut gpu, mut ram) = setup();
+    let mut all = kelvin_setup();
+    all.extend_from_slice(words);
+    push(&mut gpu, &mut ram, 0, &all);
+    ram
+}
+
+fn pixel(ram: &[u8], x: usize, y: usize) -> u32 {
+    let at = SURFACE + y * PITCH + x * 4;
+    u32::from_le_bytes(ram[at..at + 4].try_into().unwrap())
+}
+
+/// BEGIN(primitive), the vertex words, END.
+fn primitive(kind: u32, body: &[u32]) -> Vec<u32> {
+    let mut w = vec![header(0, 0x17FC, 1), kind];
+    w.extend_from_slice(body);
+    w.extend([header(0, 0x17FC, 1), 0]);
+    w
+}
+
+fn vertex3f(x: f32, y: f32) -> [u32; 4] {
+    [header(0, 0x1500, 3), f(x), f(y), f(0.0)]
+}
+
+#[test]
+fn an_immediate_triangle() {
+    let mut body = vec![header(0, 0x156C, 1), 0xFFFF_0000];
+    for (x, y) in [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0)] {
+        body.extend(vertex3f(x, y));
+    }
+    let ram = draw(&primitive(5, &body));
+    assert_eq!(pixel(&ram, 1, 1), 0xFFFF_0000);
+    assert_eq!(pixel(&ram, 5, 1), 0xFFFF_0000);
+    assert_eq!(pixel(&ram, 7, 7), 0, "beyond the hypotenuse");
+}
+
+#[test]
+fn a_quad_covers_every_pixel_once_split() {
+    let mut body = vec![header(0, 0x156C, 1), 0xFF00_FF00];
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+        body.extend(vertex3f(x, y));
+    }
+    let ram = draw(&primitive(8, &body));
+    let filled = (0..8)
+        .flat_map(|y| (0..16).map(move |x| (x, y)))
+        .filter(|&(x, y)| pixel(&ram, x, y) != 0)
+        .count();
+    assert_eq!(filled, 128, "no gaps along the diagonal");
+    assert_eq!(&ram[SURFACE + 8 * PITCH..][..4], &[0; 4], "nothing below the surface");
+}
+
+#[test]
+fn colours_are_interpolated() {
+    let mut body = Vec::new();
+    for (c, (x, y)) in [0xFFFF_0000u32, 0xFF00_FF00, 0xFF00_00FF].iter().zip([
+        (0.0, 0.0),
+        (15.0, 0.0),
+        (0.0, 15.0),
+    ]) {
+        body.extend([header(0, 0x156C, 1), *c]);
+        body.extend(vertex3f(x, y));
+    }
+    let ram = draw(&primitive(5, &body));
+    let p = pixel(&ram, 4, 4); // near the centroid (5, 5)
+    let (r, g, b) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
+    for c in [r, g, b] {
+        assert!((60..=110).contains(&c), "{r} {g} {b}");
+    }
+}
+
+#[test]
+fn the_composite_matrix_transforms_positions() {
+    let mut words = vec![header(0, 0x0680, 16)];
+    // Scale x and y by 2.
+    for i in 0..16 {
+        words.push(f(match i {
+            0 | 5 => 2.0,
+            10 | 15 => 1.0,
+            _ => 0.0,
+        }));
+    }
+    let mut body = Vec::new();
+    for (x, y) in [(0.0, 0.0), (4.0, 0.0), (0.0, 4.0)] {
+        body.extend(vertex3f(x, y));
+    }
+    words.extend(primitive(5, &body));
+    let ram = draw(&words);
+    assert_ne!(pixel(&ram, 5, 1), 0, "inside the scaled triangle");
+    assert_eq!(pixel(&ram, 9, 1), 0);
+}
+
+#[test]
+fn inline_arrays_follow_the_array_formats() {
+    // Position: 3 floats; diffuse: a D3D colour. Stride is unused inline.
+    let mut words = vec![header(0, 0x1760, 4), 0x0000_0033, 0, 0, 0x0000_0041];
+    let mut body = Vec::new();
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (0.0, 8.0), (16.0, 8.0)] {
+        // INLINE_ARRAY takes its words without incrementing the method.
+        body.extend([0x4000_0000 | header(0, 0x1818, 4), f(x), f(y), f(0.0), 0xFF12_3456]);
+    }
+    words.extend(primitive(6, &body));
+    let ram = draw(&words);
+    assert_eq!(pixel(&ram, 0, 0), 0xFF12_3456);
+    assert_eq!(pixel(&ram, 15, 7), 0xFF12_3456);
+}
+
+#[test]
+fn draw_arrays_and_indexed_elements_fetch_from_memory() {
+    // Positions (x, y, z floats, stride 12) at 0x30000, colours at 0x31000.
+    let (mut gpu, mut ram) = setup();
+    for (i, (x, y)) in [(0.0f32, 0.0f32), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)].iter().enumerate() {
+        put(&mut ram, 0x3_0000 + 12 * i, x.to_bits());
+        put(&mut ram, 0x3_0000 + 12 * i + 4, y.to_bits());
+        put(&mut ram, 0x3_1000 + 4 * i, 0xFF80_4020);
+    }
+    let mut words = kelvin_setup();
+    words.extend([header(0, 0x1720, 4), 0x3_0000, 0, 0, 0x3_1000]);
+    words.extend([header(0, 0x1760, 4), 12 << 8 | 0x33, 0, 0, 4 << 8 | 0x41]);
+    // A fan over all four by DRAW_ARRAYS: start 0, count 4.
+    words.extend(primitive(7, &[header(0, 0x1810, 1), 3 << 24]));
+    push(&mut gpu, &mut ram, 0, &words);
+    assert_eq!(pixel(&ram, 8, 4), 0xFF80_4020);
+
+    // The same quad by indices, in a fresh surface.
+    let (mut gpu, mut ram2) = setup();
+    ram2[0x3_0000..0x3_2000].copy_from_slice(&ram[0x3_0000..0x3_2000]);
+    let mut words = kelvin_setup();
+    words.extend([header(0, 0x1720, 4), 0x3_0000, 0, 0, 0x3_1000]);
+    words.extend([header(0, 0x1760, 4), 12 << 8 | 0x33, 0, 0, 4 << 8 | 0x41]);
+    words.extend(primitive(8, &[0x4000_0000 | header(0, 0x1800, 2), 1 << 16, 3 << 16 | 2]));
+    push(&mut gpu, &mut ram2, 0, &words);
+    assert_eq!(pixel(&ram2, 15, 7), 0xFF80_4020);
+}
+
+#[test]
+fn triangles_are_clipped_to_the_surface() {
+    let mut body = Vec::new();
+    for (x, y) in [(-50.0, -50.0), (200.0, -50.0), (-50.0, 200.0)] {
+        body.extend(vertex3f(x, y));
+    }
+    let ram = draw(&primitive(5, &body));
+    assert_eq!(pixel(&ram, 15, 7), 0xFFFF_FFFF, "the default diffuse is white");
+    assert_eq!(&ram[SURFACE + 8 * PITCH..][..PITCH], &[0; PITCH][..], "row 8 untouched");
+}
