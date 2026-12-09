@@ -33,6 +33,7 @@ mod fragment;
 mod kelvin;
 mod pfifo;
 mod pgraph;
+mod texture;
 
 pub use display::{Mode, Picture};
 pub use kelvin::KELVIN;
