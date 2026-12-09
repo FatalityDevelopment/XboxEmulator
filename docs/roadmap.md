@@ -1,0 +1,24 @@
+# Roadmap
+
+| Area | Status | Notes |
+|---|---|---|
+| Workspace, CI, rules, skills | ✅ Done | Same rules as Ps2Emulator and NdsEmulator |
+| XBE (header, certificate, sections, thunk) | ✅ Done | `xbox info default.xbe` |
+| Disc images (XDVDFS, XISO, redump) | ✅ Done | `xbox info game.iso --files` |
+| x86 interpreter: real and protected mode, integer | ⏳ | Next |
+| Paging, TLB, exceptions and interrupts | ⏳ | |
+| Disassembler | ⏳ | Needed by the debugger; checked against llvm-mc |
+| Test flash toolchain (`tools/testflash`) | ⏳ | clang + ld.lld, reset-vector images |
+| System: physical map, PCI, flash/MCPX ROM, PIC, PIT, CMOS, ACPI, scheduler | ⏳ | First milestone that runs our test images |
+| SMBus devices (SMC, EEPROM, thermometer, video encoder) | ⏳ | |
+| x87, MMX, SSE | ⏳ | The kernel needs x87 early |
+| IDE: hard disk, DVD drive, FATX | ⏳ | LLE boot to the kernel |
+| NV2A: PMC, PTIMER, PFIFO, PCRTC, scan-out | ⏳ | First picture (boot animation) |
+| Debugger engine + Console Debug Protocol server | ⏳ | For Code Designer Studio, see `codedesigner-plugin.md` |
+| NV2A PGRAPH: software renderer | ⏳ | |
+| USB, XID gamepad | ⏳ | |
+| Window frontend, input | ⏳ | |
+| APU, AC'97 | ⏳ | |
+| NIC, network backend | ⏳ | System link |
+| GPU backend for PGRAPH | ⏳ | Needs the owner's `unsafe` approval |
+| JIT | ⏳ | Only after the interpreter is complete; needs the owner's `unsafe` approval |

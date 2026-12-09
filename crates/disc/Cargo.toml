@@ -1,0 +1,11 @@
+[package]
+name = "xbox-disc"
+description = "Xbox game disc images for the Xbox emulator: XDVDFS on XISO and redump images"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true

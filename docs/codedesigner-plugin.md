@@ -1,0 +1,51 @@
+# Code Designer Studio integration (plan)
+
+Code Designer Studio drives every emulator through the Console Debug
+Protocol (`consoledbg.v1`), an opt-in gRPC server the emulator only starts
+when asked. Ps2Emulator and NdsEmulator both speak it; this emulator will
+too, with the Xbox described in the protocol's generic terms.
+
+## In this repository
+
+1. **`crates/debug`** — the debugger engine, no networking: pause, resume,
+   step (into, over, out), run to, frame advance; breakpoints (execute,
+   with conditions and hit counts, by virtual or physical address) and
+   watchpoints (read/write ranges); memory access without side effects;
+   registers; disassembly; value searches, pointer chains, snapshots. It
+   costs nothing when no debugger is attached: the CPU loop checks one
+   flag, as in the sister projects.
+2. **`proto/consoledbg/v1`** — a copy of the console-debug-protocol
+   repository's files (change them there first, then copy). The Xbox's
+   description:
+   - CPU: one, `x86` (Pentium III).
+   - Address spaces: `VIRTUAL` (as the CPU sees memory, through the
+     current page tables), `PHYSICAL`, `RAM`, `FLASH`, `MCPX_ROM`,
+     `EEPROM`, `NV2A` (registers), `PRAMIN`, `APU`.
+   - Registers: EAX…EDI, EIP, EFLAGS (as flags), segment registers with
+     their bases and limits, CR0/CR2/CR3/CR4, DR0–DR7, x87 ST0–ST7 with
+     the control/status/tag words, MM0–MM7, XMM0–XMM7, MXCSR.
+   - Media: the scanned-out frame (PCRTC), audio from the APU.
+   - Input: the four gamepad ports.
+   - Files: the disc's XDVDFS tree (`xbox-disc`), the XBE's sections
+     (`xbox-xbe`), later FATX partitions.
+   - Symbols: kernel exports by ordinal, XBE section names, the XDK
+     library versions from the XBE (for library signature matching).
+3. **`crates/debug-server`** — tonic/prost server, loopback by default.
+4. **`crates/mcp`** — `xbox mcp`, so an assistant can drive the debugger too.
+
+## In Code Designer Studio
+
+A new feature folder, `web/src/contrib/xbox/` (plus a host route in
+`server/src/emulators/` to install and start the emulator), that only uses
+the `platform/` registries, as the rules there require: run and debug
+views, memory editors per address space, an x86 disassembly editor, the
+screen with gamepad input, and an XBE/disc browser.
+
+## Order
+
+1. x86 interpreter, disassembler, system crate, LLE boot to our test
+   images (the emulator has to run code before there is anything to debug).
+2. `xbox-debug` and the protocol server (session, execution, points,
+   memory, registers, disassembly).
+3. The Studio feature on top.
+4. Screens, input, searches, patches, symbols, the MCP server.

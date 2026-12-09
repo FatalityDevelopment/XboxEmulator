@@ -1,0 +1,17 @@
+# Cargo build output
+/target/
+**/*.rs.bk
+rustc-ice-*.txt
+
+# Never commit copyrighted firmware dumps, game images, executables or saves:
+# the MCPX boot ROM, flash BIOS images, EEPROMs, hard disk images, discs, XBEs.
+# Our own test images (tests/flash/, tests/xbe/, built from tools/) are re-included below.
+*.bin
+*.rom
+*.iso
+*.xiso
+*.xbe
+*.qcow2
+*.img
+!/tests/flash/*.bin
+!/tests/xbe/*.xbe
