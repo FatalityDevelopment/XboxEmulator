@@ -1,0 +1,27 @@
+[package]
+name = "xbox-debug-server"
+description = "The Xbox emulator's opt-in debug server: the Console Debug Protocol (gRPC) over the debugger engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xbox-debug = { path = "../debug" }
+xbox-system = { path = "../system" }
+prost = "0.14"
+tonic = "0.14"
+tonic-prost = "0.14"
+tokio = { version = "1", features = ["rt", "macros", "net", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["sync", "net"] }
+
+[build-dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+[lints]
+workspace = true

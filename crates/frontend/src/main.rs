@@ -2,6 +2,7 @@
 
 mod args;
 mod bench;
+mod debugging;
 mod disasm;
 mod run;
 

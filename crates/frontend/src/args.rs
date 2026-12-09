@@ -24,6 +24,14 @@ pub(crate) enum Command {
     },
 }
 
+/// A debug server's address: `PORT` (on localhost) or `ADDR:PORT`.
+fn listen_address(v: &str) -> Result<std::net::SocketAddr, String> {
+    if let Ok(port) = v.parse::<u16>() {
+        return Ok(std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+    v.parse().map_err(|_| format!("bad --debug-server {v} (PORT or ADDR:PORT)"))
+}
+
 /// The usage text.
 pub(crate) const USAGE: &str = "\
 usage:
@@ -33,8 +41,12 @@ usage:
   xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>]
            [--hdd <disk.img> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
+           [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
                     boot from the reset vector for N ms (default 100) and
-                    print the CPU state, POST codes and unhandled accesses
+                    print the CPU state, POST codes and unhandled accesses;
+                    with --debug-server, run until stopped under a Console
+                    Debug Protocol server (port 0 picks one; --port-file
+                    writes it as JSON; --paused waits at the reset vector)
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
                     disassemble an XBE from its entry point, or a raw binary
                     loaded at --base (default 0)
@@ -72,6 +84,9 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 screenshot: None,
                 ram: 64,
                 ms: 100,
+                debug_server: None,
+                port_file: None,
+                paused: false,
             };
             while let Some(arg) = args.next() {
                 let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -83,6 +98,9 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--hdd-writable" => o.hdd = Some((value()?, true)),
                     "--dvd" => o.dvd = Some(value()?),
                     "--screenshot" => o.screenshot = Some(value()?),
+                    "--debug-server" => o.debug_server = Some(listen_address(&value()?)?),
+                    "--port-file" => o.port_file = Some(value()?),
+                    "--paused" => o.paused = true,
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,
@@ -99,6 +117,9 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             }
             if o.flash.is_empty() {
                 return Err("run needs --flash".into());
+            }
+            if o.debug_server.is_none() && (o.port_file.is_some() || o.paused) {
+                return Err("--port-file and --paused need --debug-server".into());
             }
             Ok(Command::Run(o))
         }
@@ -205,6 +226,23 @@ mod tests {
         );
         assert!(parse_str("run").is_err());
         assert!(parse_str("run --flash f.bin --ram 32").is_err());
+    }
+
+    #[test]
+    fn parses_the_debug_server() {
+        let Ok(Command::Run(o)) =
+            parse_str("run --flash f.bin --debug-server 9000 --port-file p.json --paused")
+        else {
+            panic!("not parsed");
+        };
+        assert_eq!(o.debug_server, Some(([127, 0, 0, 1], 9000).into()));
+        assert_eq!((o.port_file.as_deref(), o.paused), (Some("p.json"), true));
+        let Ok(Command::Run(o)) = parse_str("run --flash f.bin --debug-server 0.0.0.0:1") else {
+            panic!("not parsed");
+        };
+        assert_eq!(o.debug_server, Some(([0, 0, 0, 0], 1).into()));
+        assert!(parse_str("run --flash f.bin --debug-server nope").is_err());
+        assert!(parse_str("run --flash f.bin --paused").is_err(), "needs --debug-server");
     }
 
     #[test]

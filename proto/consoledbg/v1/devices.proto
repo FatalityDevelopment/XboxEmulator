@@ -1,0 +1,192 @@
+// Save states, save media (memory cards, hard disks, cartridge saves, controller paks), expansion slots and
+// accessories, and the emulator's settings: what the controller, storage, accessory and config screens use.
+
+syntax = "proto3";
+
+package consoledbg.v1;
+
+option csharp_namespace = "ConsoleDebug.V1";
+
+import "consoledbg/v1/target.proto";
+
+service State {
+  rpc Save(SaveStateRequest) returns (SaveStateReply);
+  rpc Load(LoadStateRequest) returns (LoadStateReply);
+  rpc List(ListStatesRequest) returns (ListStatesReply);
+  rpc Delete(DeleteStateRequest) returns (DeleteStateReply);
+}
+
+service Storage {
+  rpc List(ListStorageRequest) returns (ListStorageReply);
+  // Makes new, empty media in a format the slot accepts (capability storage.create).
+  rpc Create(CreateStorageRequest) returns (CreateStorageReply);
+  // Puts media in a slot; while running only if the slot is hot_swap.
+  rpc Insert(InsertStorageRequest) returns (InsertStorageReply);
+  rpc Eject(EjectStorageRequest) returns (EjectStorageReply);
+  // Writes pending data to disk (cartridge saves are often written lazily).
+  rpc Flush(FlushStorageRequest) returns (FlushStorageReply);
+}
+
+service Expansions {
+  rpc List(ListExpansionsRequest) returns (ListExpansionsReply);
+  // Puts an option in a slot ("expansion-pak", "none"). Options with requires_reset apply at the next reset
+  // unless `reset` is set.
+  rpc Set(SetExpansionRequest) returns (SetExpansionReply);
+}
+
+service Settings {
+  // The JSON Schema (same as Describe's) and the current values.
+  rpc Get(GetSettingsRequest) returns (GetSettingsReply);
+  // Changes values (capability settings.write). Keys needing a restart are reported back.
+  rpc Set(SetSettingsRequest) returns (SetSettingsReply);
+  rpc Reset(ResetSettingsRequest) returns (ResetSettingsReply);
+}
+
+message SaveStateRequest {
+  oneof target {
+    // A numbered slot the emulator keeps.
+    uint32 slot = 1;
+    // A file on this machine.
+    string path = 2;
+    // Return the state's bytes instead of saving it anywhere.
+    bool inline = 3;
+  }
+  // A screenshot to keep with it.
+  bool with_screenshot = 4;
+}
+
+message SaveStateReply {
+  StateEntry state = 1;
+  // When saved inline.
+  bytes data = 2;
+}
+
+message LoadStateRequest {
+  oneof source {
+    uint32 slot = 1;
+    string path = 2;
+    bytes data = 3;
+  }
+}
+
+message LoadStateReply {}
+
+message ListStatesRequest {}
+
+message ListStatesReply {
+  repeated StateEntry states = 1;
+}
+
+message StateEntry {
+  optional uint32 slot = 1;
+  string path = 2;
+  uint64 created_unix_ms = 3;
+  uint64 size = 4;
+  // The game it belongs to (states are game-specific).
+  string game_sha1 = 5;
+  // PNG, when saved with a screenshot.
+  bytes thumbnail = 6;
+}
+
+message DeleteStateRequest {
+  oneof target {
+    uint32 slot = 1;
+    string path = 2;
+  }
+}
+
+message DeleteStateReply {}
+
+message ListStorageRequest {}
+
+message ListStorageReply {
+  repeated StorageSlot slots = 1;
+}
+
+message CreateStorageRequest {
+  string slot = 1;
+  // A StorageFormat id from the slot.
+  string format = 2;
+  uint64 size = 3;
+  // Where to create it on this machine.
+  string path = 4;
+  // Insert it into the slot once created.
+  bool insert = 5;
+}
+
+message CreateStorageReply {
+  StorageMedium medium = 1;
+}
+
+message InsertStorageRequest {
+  string slot = 1;
+  string path = 2;
+  // The format, when it cannot be told from the file.
+  string format = 3;
+  bool read_only = 4;
+}
+
+message InsertStorageReply {
+  StorageMedium medium = 1;
+}
+
+message EjectStorageRequest {
+  string slot = 1;
+}
+
+message EjectStorageReply {}
+
+message FlushStorageRequest {
+  // Empty for every slot.
+  string slot = 1;
+}
+
+message FlushStorageReply {}
+
+message ListExpansionsRequest {}
+
+message ListExpansionsReply {
+  repeated ExpansionSlot slots = 1;
+}
+
+message SetExpansionRequest {
+  string slot = 1;
+  string option = 2;
+  // Reset the console now if the option needs it.
+  bool reset = 3;
+}
+
+message SetExpansionReply {
+  // The option takes effect at the next reset.
+  bool pending_reset = 1;
+}
+
+message GetSettingsRequest {
+  // Keys to get; empty for all.
+  repeated string keys = 1;
+}
+
+message GetSettingsReply {
+  string schema_json = 1;
+  // Key to JSON-encoded value.
+  map<string, string> values_json = 2;
+}
+
+message SetSettingsRequest {
+  // Key to JSON-encoded value.
+  map<string, string> values_json = 1;
+}
+
+message SetSettingsReply {
+  // Keys that take effect after a restart of the game or emulator.
+  repeated string needs_restart = 1;
+  // Keys refused, with why.
+  map<string, string> errors = 2;
+}
+
+message ResetSettingsRequest {
+  // Empty for all.
+  repeated string keys = 1;
+}
+
+message ResetSettingsReply {}

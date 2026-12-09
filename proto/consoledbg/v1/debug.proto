@@ -1,0 +1,299 @@
+// Breakpoints, memory, registers and code: the core of the debugger.
+
+syntax = "proto3";
+
+package consoledbg.v1;
+
+option csharp_namespace = "ConsoleDebug.V1";
+
+import "consoledbg/v1/common.proto";
+
+service Breakpoints {
+  rpc Set(SetBreakpointRequest) returns (SetBreakpointReply);
+  rpc Remove(RemoveBreakpointRequest) returns (RemoveBreakpointReply);
+  rpc SetEnabled(SetBreakpointEnabledRequest) returns (SetBreakpointEnabledReply);
+  rpc List(ListBreakpointsRequest) returns (ListBreakpointsReply);
+}
+
+service Memory {
+  rpc Read(ReadMemoryRequest) returns (ReadMemoryReply);
+  // Several reads in one call (a watch list, a table of pointers).
+  rpc ReadMany(ReadManyRequest) returns (ReadManyReply);
+  rpc Write(WriteMemoryRequest) returns (WriteMemoryReply);
+  // Changes to ranges as they happen, at most once per video frame per range (capability memory.watch).
+  rpc Watch(WatchMemoryRequest) returns (stream MemoryChange);
+  // A CPU's virtual address to the space and address it maps to now (capability memory.translate).
+  rpc Translate(TranslateRequest) returns (TranslateReply);
+}
+
+service Registers {
+  rpc Read(ReadRegistersRequest) returns (ReadRegistersReply);
+  rpc Write(WriteRegisterRequest) returns (WriteRegisterReply);
+}
+
+service Code {
+  // Disassembles memory as a CPU would run it (capability code.disassemble).
+  rpc Disassemble(DisassembleRequest) returns (DisassembleReply);
+  // Assembles source for an instruction set; needs no game running (capability code.assemble).
+  rpc Assemble(AssembleRequest) returns (AssembleReply);
+  // The instructions in a range whose disassembly matches a pattern (capability code.search): what a client would
+  // find disassembling the whole range itself, far faster.
+  rpc Search(CodeSearchRequest) returns (CodeSearchReply);
+}
+
+message Breakpoint {
+  // Assigned by the server.
+  uint64 id = 1;
+  BreakpointKind kind = 2;
+  // The CPU for execution breakpoints; for watchpoints, empty means any CPU.
+  string cpu = 3;
+  Address address = 4;
+  // Watchpoints: how many bytes from `address`.
+  uint64 length = 5;
+  // Only stop (or log) when this is true, written in docs/expressions.md: registers by id, memory as
+  // u32[space:address], C-like operators. Empty: always (capability breakpoints.condition).
+  string condition = 6;
+  BreakpointAction action = 7;
+  // For LOG: the message, with {expression} placeholders.
+  string log_format = 8;
+  bool enabled = 9;
+  // Removed after its first hit.
+  bool temporary = 10;
+  // Times hit since set.
+  uint64 hits = 11;
+  // Stop only on the nth hit (0 = every hit).
+  uint64 hit_target = 12;
+  // A name shown in lists.
+  string label = 13;
+}
+
+enum BreakpointKind {
+  BREAKPOINT_KIND_UNSPECIFIED = 0;
+  BREAKPOINT_KIND_EXECUTE = 1;
+  BREAKPOINT_KIND_READ = 2;
+  BREAKPOINT_KIND_WRITE = 3;
+  BREAKPOINT_KIND_ACCESS = 4;
+}
+
+enum BreakpointAction {
+  BREAKPOINT_ACTION_UNSPECIFIED = 0;
+  BREAKPOINT_ACTION_PAUSE = 1;
+  // Keep running and send Session BreakpointLogged events (capability breakpoints.log).
+  BREAKPOINT_ACTION_LOG = 2;
+}
+
+message SetBreakpointRequest {
+  // `id` and `hits` are ignored.
+  Breakpoint breakpoint = 1;
+}
+
+message SetBreakpointReply {
+  Breakpoint breakpoint = 1;
+}
+
+message RemoveBreakpointRequest {
+  uint64 id = 1;
+}
+
+message RemoveBreakpointReply {}
+
+message SetBreakpointEnabledRequest {
+  uint64 id = 1;
+  bool enabled = 2;
+}
+
+message SetBreakpointEnabledReply {}
+
+message ListBreakpointsRequest {}
+
+message ListBreakpointsReply {
+  repeated Breakpoint breakpoints = 1;
+}
+
+message ReadMemoryRequest {
+  AddressRange range = 1;
+  // Read without side effects: I/O registers return their current value without popping FIFOs or clearing
+  // flags. Without capability memory.peek, reads of I/O may have side effects.
+  bool peek = 2;
+}
+
+message ReadMemoryReply {
+  bytes data = 1;
+  // Bytes that could not be read (unmapped), as ranges relative to the request's start; they read as zero.
+  repeated ByteSpan unreadable = 2;
+}
+
+message ByteSpan {
+  uint64 offset = 1;
+  uint64 length = 2;
+}
+
+message ReadManyRequest {
+  repeated AddressRange ranges = 1;
+  bool peek = 2;
+}
+
+message ReadManyReply {
+  repeated ReadMemoryReply results = 1;
+}
+
+message WriteMemoryRequest {
+  Address address = 1;
+  bytes data = 2;
+}
+
+message WriteMemoryReply {
+  // Bytes actually written (writes to ROM may be refused).
+  uint64 written = 1;
+}
+
+message WatchMemoryRequest {
+  repeated AddressRange ranges = 1;
+}
+
+message MemoryChange {
+  AddressRange range = 1;
+  bytes data = 2;
+  uint64 frame = 3;
+}
+
+message TranslateRequest {
+  string cpu = 1;
+  uint64 address = 2;
+  bool write = 3;
+}
+
+message TranslateReply {
+  // False when the address is not mapped (a TLB miss).
+  bool mapped = 1;
+  Address physical = 2;
+}
+
+message ReadRegistersRequest {
+  string cpu = 1;
+  // Group ids to read; empty for all.
+  repeated string groups = 2;
+}
+
+message ReadRegistersReply {
+  // By register id.
+  map<string, Value> values = 1;
+  // The instruction set the CPU is in now (ARM / Thumb).
+  string isa = 2;
+}
+
+message WriteRegisterRequest {
+  string cpu = 1;
+  string register = 2;
+  Value value = 3;
+}
+
+message WriteRegisterReply {}
+
+message DisassembleRequest {
+  string cpu = 1;
+  // Defaults to the CPU's code space.
+  Address address = 2;
+  uint32 count = 3;
+  // Disassemble as this ISA instead of the CPU's current one (Thumb on an ARM CPU).
+  string isa = 4;
+  // Also return instructions before `address` (up to this many), for scrolling up.
+  uint32 before = 5;
+  // A comment for each instruction saying what it does with the values it
+  // sees (`Instruction.hint`); none by default. Servers that cannot leave
+  // `hint` empty.
+  HintLevel hints = 6;
+  // Disassemble these bytes as if they were at `address`, instead of reading memory (a value from a snapshot, or
+  // bytes about to be written). `count` and `before` are ignored; no hints are given.
+  bytes data = 7;
+}
+
+enum HintLevel {
+  HINT_LEVEL_NONE = 0;
+  // Only hints that name a place: control flow, loads and stores, system
+  // calls, values that look like addresses.
+  HINT_LEVEL_ADDRESSES = 1;
+  // Everything: values, call arguments, stack frames as well.
+  HINT_LEVEL_FULL = 2;
+}
+
+message DisassembleReply {
+  repeated Instruction instructions = 1;
+}
+
+message CodeSearchRequest {
+  // Empty for the target's first CPU.
+  string cpu = 1;
+  // What is searched, decoded as `cpu` runs it. Servers may refuse very long ranges (Ps2Emulator: over 64 MiB).
+  AddressRange range = 2;
+  // Matched against each instruction as "<address as 8 lowercase hex digits> <mnemonic> <operands>", one space
+  // apart whatever padding Instruction.text has: "00100008 jal 0x0012a000". Empty matches nothing (only `targets`
+  // then).
+  string pattern = 3;
+  // `pattern` is a regular expression (RE2 syntax: the subset most engines share); otherwise text, matched anywhere in
+  // the line ignoring case. A bad expression is INVALID_ARGUMENT.
+  bool regex = 4;
+  // Branches, jumps and calls into these ranges match too (their `space` is ignored): a client adds the stretch each
+  // of its labels whose name matches would name ("sceCdRead+0x14"), since the server does not know them.
+  repeated AddressRange targets = 5;
+  // Matches returned, at most; 0 for the server's default (10000).
+  uint32 limit = 6;
+}
+
+message CodeSearchReply {
+  // The matching instructions' addresses, ascending.
+  repeated uint64 addresses = 1;
+  // More matched than `addresses` holds.
+  bool truncated = 2;
+}
+
+message Instruction {
+  uint64 address = 1;
+  bytes bytes = 2;
+  string mnemonic = 3;
+  string operands = 4;
+  // The whole text as the disassembler prints it.
+  string text = 5;
+  // Where a branch, jump or call goes, when known statically.
+  optional uint64 target = 6;
+  InstructionFlow flow = 7;
+  // MIPS delay slots, VLIW pairs: this instruction runs with the previous one.
+  bool in_delay_slot = 8;
+  // What the instruction does with the values it sees (see
+  // `DisassembleRequest.hints`): `a0 = 0x00301234`, `v0 <- [0x00301000] =
+  // 0x00000005`, `-> 0x00102040`, `[TAKEN]`. Empty: nothing to say.
+  string hint = 9;
+}
+
+enum InstructionFlow {
+  INSTRUCTION_FLOW_UNSPECIFIED = 0;
+  INSTRUCTION_FLOW_NORMAL = 1;
+  INSTRUCTION_FLOW_BRANCH = 2;
+  INSTRUCTION_FLOW_CALL = 3;
+  INSTRUCTION_FLOW_RETURN = 4;
+  INSTRUCTION_FLOW_JUMP = 5;
+  INSTRUCTION_FLOW_SYSCALL = 6;
+  INSTRUCTION_FLOW_INVALID = 7;
+}
+
+message AssembleRequest {
+  string isa = 1;
+  // Where the code will live (for PC-relative branches).
+  uint64 address = 2;
+  string source = 3;
+  // Labels already known (name to address), for branches outside the source.
+  map<string, uint64> symbols = 4;
+}
+
+message AssembleReply {
+  bytes data = 1;
+  repeated AssembleError errors = 2;
+  // Address of each source line, for listing views.
+  map<uint32, uint64> line_addresses = 3;
+}
+
+message AssembleError {
+  uint32 line = 1;
+  uint32 column = 2;
+  string message = 3;
+}

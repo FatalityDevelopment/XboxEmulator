@@ -196,6 +196,33 @@ impl Machine {
         }
     }
 
+    /// A byte for a debugger, without side effects: RAM, the aperture,
+    /// flash (or the MCPX ROM over it) and the NV2A's registers. `None`
+    /// for anything else.
+    pub fn peek(&mut self, addr: u32) -> Option<u8> {
+        if let Some(&b) = self.ram.get(addr as usize) {
+            return Some(b);
+        }
+        let in_aperture = (APERTURE_BASE..APERTURE_END).contains(&addr);
+        let gpu = addr.wrapping_sub(NV2A_BASE) < REGISTERS_SIZE;
+        (in_aperture || gpu || addr >= FLASH_BASE).then(|| self.slow_read8(addr))
+    }
+
+    /// Writes a byte for a debugger: RAM and the aperture only (flash is
+    /// read-only, registers have side effects). Returns whether it wrote.
+    pub fn poke(&mut self, addr: u32, v: u8) -> bool {
+        if let Some(b) = self.ram.get_mut(addr as usize) {
+            *b = v;
+            return true;
+        }
+        if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
+            let n = self.ram.len();
+            self.ram[(addr - APERTURE_BASE) as usize % n] = v;
+            return true;
+        }
+        false
+    }
+
     /// Re-drives IRQ 3 from the NV2A's interrupt line.
     pub(crate) fn update_gpu_irq(&mut self) {
         let level = self.gpu.irq();

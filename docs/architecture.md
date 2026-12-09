@@ -35,10 +35,10 @@ low-level Xbox emulator) as the closest reference: read, never copied.
 | `usb` | `xbox-usb` | Two OHCI controllers, hubs, the XID gamepad |
 | `nic` | `xbox-nic` | The nForce MAC and PHY; later a user-mode network backend as in Ps2Emulator |
 | `fatx` | `xbox-fatx` | The hard disk's FATX partitions (formatting a fresh disk, browsing saves) |
-| `debug` | `xbox-debug` | The debugger engine: execution control, breakpoints, watchpoints, memory by physical and virtual address, registers, disassembly |
-| `debug-server` | `xbox-debug-server` | The opt-in gRPC server speaking the Console Debug Protocol (`proto/consoledbg/v1`) |
+| `debug` ✱ | `xbox-debug` | The debugger engine: execution control, breakpoints, watchpoints, memory by physical and virtual address, registers, disassembly |
+| `debug-server` ✱ | `xbox-debug-server` | The opt-in gRPC server speaking the Console Debug Protocol (`proto/consoledbg/v1`) |
 | `mcp` | `xbox-mcp` | The emulator MCP server (`xbox mcp`), a client of the debug server |
-| `frontend` ✱ | `xbox` | The CLI: `xbox info` today; `xbox run`, headless screenshots, the window, `--debug-server` |
+| `frontend` ✱ | `xbox` | The CLI: `xbox info`, `xbox run` (headless screenshots, `--debug-server`), `disasm`, `bench`; the window later |
 
 Dependencies point down the table: `system` uses `cpu`, `gpu`, `apu`,
 `usb`, `nic`, `disc`; `debug` uses `system`; nothing below `debug-server`

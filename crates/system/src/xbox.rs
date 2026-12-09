@@ -49,10 +49,13 @@ pub struct Xbox {
     powered_off: bool,
     /// The next vblank, in CPU cycles.
     next_vblank: u64,
+    /// Vblanks so far: video frames.
+    frames: u64,
 }
 
-/// The time between vblanks (60 Hz).
-const VBLANK_CYCLES: u64 = CPU_HZ / 60;
+/// The time between vblanks (60 Hz): one video frame.
+pub const FRAME_CYCLES: u64 = CPU_HZ / 60;
+const VBLANK_CYCLES: u64 = FRAME_CYCLES;
 
 impl Xbox {
     /// A console in its reset state.
@@ -64,7 +67,14 @@ impl Xbox {
             timer_seen: 0,
             powered_off: false,
             next_vblank: VBLANK_CYCLES,
+            frames: 0,
         }
+    }
+
+    /// Video frames (vblanks) since power-on.
+    #[must_use]
+    pub fn frames(&self) -> u64 {
+        self.frames
     }
 
     /// Whether the SMC has switched the console off.
@@ -105,6 +115,7 @@ impl Xbox {
         let cycles = self.cpu.cycles();
         if cycles >= self.next_vblank {
             self.machine.gpu.vblank();
+            self.frames += 1;
             self.next_vblank += VBLANK_CYCLES * ((cycles - self.next_vblank) / VBLANK_CYCLES + 1);
         }
         // The PTIMER alarm is checked at event granularity.
@@ -129,6 +140,20 @@ impl Xbox {
     ///
     /// A [`CpuError`]: something the CPU cannot do yet, or a triple fault.
     pub fn run(&mut self, cycles: u64) -> Result<(), CpuError> {
+        self.run_until(cycles, |_| false).map(|_| ())
+    }
+
+    /// Like [`Xbox::run`], asking `stop` before each instruction (not while
+    /// halted); returns whether it stopped there, before running it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Xbox::run`].
+    pub fn run_until(
+        &mut self,
+        cycles: u64,
+        mut stop: impl FnMut(&Cpu) -> bool,
+    ) -> Result<bool, CpuError> {
         let end = self.cpu.cycles().saturating_add(cycles);
         let mut deadline = self.next_deadline();
         while self.cpu.cycles() < end && !self.powered_off {
@@ -141,6 +166,9 @@ impl Xbox {
                 self.cpu.advance_to(deadline.min(end));
                 continue;
             }
+            if stop(&self.cpu) {
+                return Ok(true);
+            }
             self.machine.now = self.cpu.cycles();
             self.cpu.step(&mut self.machine)?;
             if self.machine.attention {
@@ -149,7 +177,7 @@ impl Xbox {
                 deadline = self.next_deadline();
             }
         }
-        Ok(())
+        Ok(false)
     }
 }
 

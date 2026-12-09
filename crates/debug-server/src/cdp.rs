@@ -1,0 +1,757 @@
+//! The Console Debug Protocol services over the debugger engine.
+
+use std::{pin::Pin, sync::Arc, sync::atomic::Ordering};
+
+use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
+use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
+use tonic::{Request, Response, Status};
+use xbox_debug::{self as debug, CPU, Event, Flow, Kind, Pause, PauseReason};
+use xbox_system::FRAME_CYCLES;
+
+use crate::{
+    MAX_MESSAGE_BYTES, Machine,
+    proto::{
+        self as cdp,
+        breakpoints_server::{Breakpoints, BreakpointsServer},
+        code_server::{Code, CodeServer},
+        event,
+        execution_server::{Execution, ExecutionServer},
+        media_server::{Media, MediaServer},
+        memory_server::{Memory, MemoryServer},
+        registers_server::{Registers, RegistersServer},
+        session_server::{Session, SessionServer},
+        target_server::{Target, TargetServer},
+    },
+    server::{Host, Shared},
+};
+
+/// The protocol version this server speaks.
+const VERSION: &str = "1.0";
+
+/// The services served, for `Hello`.
+const SERVICES: [&str; 8] = [
+    "consoledbg.v1.Target",
+    "consoledbg.v1.Session",
+    "consoledbg.v1.Execution",
+    "consoledbg.v1.Breakpoints",
+    "consoledbg.v1.Memory",
+    "consoledbg.v1.Registers",
+    "consoledbg.v1.Code",
+    "consoledbg.v1.Media",
+];
+
+/// Optional features implemented (the protocol's capability names).
+const CAPABILITIES: [&str; 9] = [
+    "breakpoints.exec",
+    "execution.step-over",
+    "execution.run-to",
+    "execution.frame-advance",
+    "execution.reset",
+    "memory.peek",
+    "memory.translate",
+    "code.disassemble",
+    "media.screenshot",
+];
+
+/// The TV picture's id.
+const SCREEN: &str = "tv";
+/// The longest a step over a call or a frame advance runs before its
+/// reply, in frames (a call that never returns is paused after this).
+const WAIT_FRAMES: u64 = 60;
+
+/// The CDP services.
+#[derive(Debug, Clone)]
+pub(crate) struct Cdp {
+    pub(crate) host: Host,
+    pub(crate) shared: Arc<Shared>,
+}
+
+type Reply<T> = Result<Response<T>, Status>;
+type Streamed<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
+
+macro_rules! limited {
+    ($server:ident, $service:expr) => {
+        $server::new($service)
+            .max_decoding_message_size(MAX_MESSAGE_BYTES)
+            .max_encoding_message_size(MAX_MESSAGE_BYTES)
+    };
+}
+
+impl Cdp {
+    pub(crate) fn routes(self) -> tonic::service::Routes {
+        let mut routes = tonic::service::RoutesBuilder::default();
+        routes
+            .add_service(limited!(TargetServer, self.clone()))
+            .add_service(limited!(SessionServer, self.clone()))
+            .add_service(limited!(ExecutionServer, self.clone()))
+            .add_service(limited!(BreakpointsServer, self.clone()))
+            .add_service(limited!(MemoryServer, self.clone()))
+            .add_service(limited!(RegistersServer, self.clone()))
+            .add_service(limited!(CodeServer, self.clone()))
+            .add_service(limited!(MediaServer, self));
+        routes.routes()
+    }
+}
+
+// ── Conversions ─────────────────────────────────────────────────────────
+
+/// Checks a CPU id (empty means the only one).
+fn cpu(id: &str) -> Result<(), Status> {
+    if id.is_empty() || id == CPU {
+        Ok(())
+    } else {
+        Err(Status::not_found(format!("no CPU {id:?} (x86)")))
+    }
+}
+
+fn pause_info(pause: &Pause) -> cdp::PauseInfo {
+    let reason = match pause.reason {
+        PauseReason::Requested => cdp::PauseReason::Requested,
+        PauseReason::Breakpoint => cdp::PauseReason::Breakpoint,
+        PauseReason::Step => cdp::PauseReason::Step,
+        PauseReason::RunTo => cdp::PauseReason::RunTo,
+        PauseReason::FrameAdvance => cdp::PauseReason::FrameAdvance,
+        PauseReason::Exception => cdp::PauseReason::Exception,
+    };
+    cdp::PauseInfo {
+        reason: reason.into(),
+        cpu: CPU.into(),
+        pcs: [(CPU.to_string(), u64::from(pause.pc))].into(),
+        breakpoint_id: pause.breakpoint,
+        access: None,
+        message: pause.message.clone(),
+    }
+}
+
+/// A debugger event as CDP's (sequence numbers are per stream).
+pub(crate) fn event_kind(e: &Event) -> event::Kind {
+    match e {
+        Event::Paused(pause) => event::Kind::Paused(pause_info(pause)),
+        Event::Resumed => event::Kind::Resumed(cdp::Resumed {}),
+    }
+}
+
+fn breakpoint(b: &debug::Breakpoint) -> cdp::Breakpoint {
+    cdp::Breakpoint {
+        id: b.id,
+        kind: cdp::BreakpointKind::Execute.into(),
+        cpu: CPU.into(),
+        address: Some(cdp::Address { space: CPU.into(), address: u64::from(b.address) }),
+        length: 1,
+        action: cdp::BreakpointAction::Pause.into(),
+        enabled: b.enabled,
+        temporary: b.temporary,
+        hits: b.hits,
+        hit_target: b.hit_target,
+        label: b.label.clone(),
+        ..cdp::Breakpoint::default()
+    }
+}
+
+fn instruction(i: &debug::Instruction) -> cdp::Instruction {
+    let flow = match i.flow {
+        Flow::Normal => cdp::InstructionFlow::Normal,
+        Flow::Branch => cdp::InstructionFlow::Branch,
+        Flow::Call => cdp::InstructionFlow::Call,
+        Flow::Return => cdp::InstructionFlow::Return,
+        Flow::Jump => cdp::InstructionFlow::Jump,
+        Flow::Syscall => cdp::InstructionFlow::Syscall,
+        Flow::Invalid => cdp::InstructionFlow::Invalid,
+    };
+    cdp::Instruction {
+        address: u64::from(i.address),
+        bytes: i.bytes.clone(),
+        mnemonic: i.mnemonic.clone(),
+        operands: i.operands.clone(),
+        text: i.text.clone(),
+        target: i.target.map(u64::from),
+        flow: flow.into(),
+        ..cdp::Instruction::default()
+    }
+}
+
+/// A 32-bit linear address.
+fn linear(address: u64) -> Result<u32, Status> {
+    u32::try_from(address).map_err(|_| Status::invalid_argument("addresses are 32-bit"))
+}
+
+/// Runs until the debugger pauses, at most [`WAIT_FRAMES`] frames; then
+/// pauses it.
+fn settle(m: &mut Machine) -> cdp::PauseInfo {
+    let mut left = WAIT_FRAMES;
+    while m.debugger.paused().is_none() && left > 0 {
+        m.debugger.run(&mut m.xbox, FRAME_CYCLES);
+        left -= 1;
+    }
+    m.debugger.pause(&m.xbox);
+    m.debugger.paused().map(pause_info).unwrap_or_default()
+}
+
+/// The emulated time in nanoseconds.
+fn emulated_ns(m: &Machine) -> u64 {
+    debug::emulated_ns(&m.xbox)
+}
+
+/// Describe's register groups.
+fn register_groups() -> Vec<cdp::RegisterGroup> {
+    let names = [
+        ("gpr", "General"),
+        ("pc", "Program counter"),
+        ("flags", "Flags"),
+        ("segments", "Segments"),
+        ("control", "Control"),
+    ];
+    names
+        .iter()
+        .map(|&(id, name)| cdp::RegisterGroup {
+            id: id.into(),
+            name: name.into(),
+            registers: debug::REGISTERS
+                .iter()
+                .filter(|r| r.group == id)
+                .map(|r| cdp::Register {
+                    id: r.id.into(),
+                    name: r.id.into(),
+                    bits: r.bits,
+                    kind: match r.kind {
+                        Kind::General => cdp::RegisterKind::General,
+                        Kind::Pc => cdp::RegisterKind::ProgramCounter,
+                        Kind::Sp => cdp::RegisterKind::StackPointer,
+                        Kind::Flags => cdp::RegisterKind::Flags,
+                        Kind::Control => cdp::RegisterKind::Control,
+                    }
+                    .into(),
+                    // CR2 only reports the last page fault's address.
+                    writable: r.id != "cr2",
+                    fields: if r.id == "eflags" {
+                        debug::EFLAGS_FIELDS
+                            .iter()
+                            .map(|&(name, lsb)| cdp::Bitfield {
+                                name: name.into(),
+                                lsb,
+                                width: 1,
+                                ..cdp::Bitfield::default()
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    },
+                    ..cdp::Register::default()
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn describe(m: &Machine) -> cdp::TargetDescription {
+    let ram = m.xbox.machine.ram().len();
+    cdp::TargetDescription {
+        system: Some(cdp::System {
+            id: "xbox".into(),
+            name: "Xbox".into(),
+            manufacturer: "Microsoft".into(),
+            variant: if ram > 64 << 20 { "development kit" } else { "retail" }.into(),
+        }),
+        game: m.disc.as_ref().map(|path| cdp::Game { path: path.clone(), ..cdp::Game::default() }),
+        cpus: vec![cdp::Cpu {
+            id: CPU.into(),
+            name: "Pentium III".into(),
+            isa: "x86".into(),
+            big_endian: false,
+            address_bits: 32,
+            code_space: CPU.into(),
+            register_groups: register_groups(),
+            independently_steppable: false,
+            ..cdp::Cpu::default()
+        }],
+        spaces: debug::SPACES
+            .iter()
+            .map(|s| cdp::MemorySpace {
+                id: s.id.into(),
+                name: s.name.into(),
+                kind: if s.bus { cdp::SpaceKind::CpuBus } else { cdp::SpaceKind::Memory }.into(),
+                size: debug::size(&m.xbox, s.id),
+                writable: s.writable,
+                cpus: if s.bus { vec![CPU.into()] } else { Vec::new() },
+                ..cdp::MemorySpace::default()
+            })
+            .collect(),
+        screens: vec![cdp::Screen {
+            id: SCREEN.into(),
+            name: "TV".into(),
+            width: 640,
+            height: 480,
+            aspect_x: 4,
+            aspect_y: 3,
+            ..cdp::Screen::default()
+        }],
+        capabilities: CAPABILITIES.iter().map(|&c| c.into()).collect(),
+        revision: 1,
+        ..cdp::TargetDescription::default()
+    }
+}
+
+// ── Target and Session ──────────────────────────────────────────────────
+
+#[tonic::async_trait]
+impl Target for Cdp {
+    async fn hello(&self, request: Request<cdp::HelloRequest>) -> Reply<cdp::HelloReply> {
+        let asked = request.into_inner().protocol_versions;
+        if !asked.is_empty() && !asked.iter().any(|v| v.split('.').next() == Some("1")) {
+            return Err(Status::failed_precondition(format!(
+                "this server speaks protocol {VERSION}, not {}",
+                asked.join(", ")
+            )));
+        }
+        Ok(Response::new(cdp::HelloReply {
+            protocol_version: VERSION.into(),
+            emulator_name: "XboxEmulator".into(),
+            emulator_version: env!("CARGO_PKG_VERSION").into(),
+            max_message_bytes: MAX_MESSAGE_BYTES as u64,
+            services: SERVICES.iter().map(|&s| s.into()).collect(),
+        }))
+    }
+
+    async fn describe(&self, _: Request<cdp::DescribeRequest>) -> Reply<cdp::TargetDescription> {
+        Ok(Response::new(self.host.call(|m| describe(m)).await?))
+    }
+
+    async fn list_systems(
+        &self,
+        _: Request<cdp::ListSystemsRequest>,
+    ) -> Reply<cdp::ListSystemsReply> {
+        let d = self.host.call(|m| describe(m)).await?;
+        Ok(Response::new(cdp::ListSystemsReply {
+            systems: vec![cdp::SystemEntry {
+                system: d.system,
+                available: true,
+                ..cdp::SystemEntry::default()
+            }],
+            current: "xbox".into(),
+        }))
+    }
+
+    async fn select_system(
+        &self,
+        request: Request<cdp::SelectSystemRequest>,
+    ) -> Reply<cdp::SelectSystemReply> {
+        match request.into_inner().system.as_str() {
+            "" | "xbox" => Ok(Response::new(cdp::SelectSystemReply {})),
+            other => Err(Status::not_found(format!("no system {other:?} (xbox)"))),
+        }
+    }
+
+    async fn load_game(&self, _: Request<cdp::LoadGameRequest>) -> Reply<cdp::LoadGameReply> {
+        Err(Status::unimplemented("discs are given on the command line (--dvd)"))
+    }
+
+    async fn unload_game(&self, _: Request<cdp::UnloadGameRequest>) -> Reply<cdp::UnloadGameReply> {
+        Err(Status::unimplemented("discs are given on the command line (--dvd)"))
+    }
+}
+
+#[tonic::async_trait]
+impl Session for Cdp {
+    async fn status(&self, _: Request<cdp::StatusRequest>) -> Reply<cdp::StatusReply> {
+        let reply = self
+            .host
+            .call(|m| {
+                let pause = m.debugger.paused().map(pause_info);
+                cdp::StatusReply {
+                    state: if pause.is_some() {
+                        cdp::RunState::Paused
+                    } else {
+                        cdp::RunState::Running
+                    }
+                    .into(),
+                    pause,
+                    frame: m.xbox.frames(),
+                    emulated_ns: emulated_ns(m),
+                    game_loaded: true,
+                    description_revision: 1,
+                }
+            })
+            .await?;
+        Ok(Response::new(reply))
+    }
+
+    type EventsStream = Streamed<cdp::Event>;
+
+    async fn events(&self, _: Request<cdp::EventsRequest>) -> Reply<Self::EventsStream> {
+        let shared = Arc::clone(&self.shared);
+        let mut sequence = 0;
+        let mut dropped = 0;
+        let stream =
+            BroadcastStream::new(self.shared.events.subscribe()).filter_map(
+                move |item| match item {
+                    Ok(kind) => {
+                        sequence += 1;
+                        let e = cdp::Event {
+                            sequence,
+                            dropped: std::mem::take(&mut dropped),
+                            frame: shared.frame.load(Ordering::Relaxed),
+                            kind: Some(kind),
+                        };
+                        Some(Ok(e))
+                    }
+                    Err(BroadcastStreamRecvError::Lagged(n)) => {
+                        dropped += n;
+                        sequence += n;
+                        None
+                    }
+                },
+            );
+        Ok(Response::new(Box::pin(stream)))
+    }
+}
+
+// ── Execution and Breakpoints ───────────────────────────────────────────
+
+#[tonic::async_trait]
+impl Execution for Cdp {
+    async fn pause(&self, _: Request<cdp::PauseRequest>) -> Reply<cdp::PauseReply> {
+        let pause = self
+            .host
+            .call(|m| {
+                m.debugger.pause(&m.xbox);
+                m.debugger.paused().map(pause_info)
+            })
+            .await?;
+        Ok(Response::new(cdp::PauseReply { pause }))
+    }
+
+    async fn resume(&self, _: Request<cdp::ResumeRequest>) -> Reply<cdp::ResumeReply> {
+        self.host.call(|m| m.debugger.resume()).await?;
+        Ok(Response::new(cdp::ResumeReply {}))
+    }
+
+    async fn step(&self, request: Request<cdp::StepRequest>) -> Reply<cdp::StepReply> {
+        let request = request.into_inner();
+        cpu(&request.cpu)?;
+        let over = match request.kind() {
+            cdp::StepKind::Unspecified | cdp::StepKind::Into => false,
+            cdp::StepKind::Over => true,
+            cdp::StepKind::Out => return Err(Status::unimplemented("step out")),
+        };
+        let pause = self
+            .host
+            .call(move |m| {
+                m.debugger.step(&mut m.xbox, request.count, over);
+                settle(m)
+            })
+            .await?;
+        Ok(Response::new(cdp::StepReply { pause: Some(pause) }))
+    }
+
+    async fn run_to(&self, request: Request<cdp::RunToRequest>) -> Reply<cdp::RunToReply> {
+        let request = request.into_inner();
+        cpu(&request.cpu)?;
+        let address = linear(request.address)?;
+        self.host.call(move |m| m.debugger.run_to(address)).await?;
+        Ok(Response::new(cdp::RunToReply {}))
+    }
+
+    async fn frame_advance(
+        &self,
+        request: Request<cdp::FrameAdvanceRequest>,
+    ) -> Reply<cdp::FrameAdvanceReply> {
+        let count = request.into_inner().count;
+        let pause = self
+            .host
+            .call(move |m| {
+                m.debugger.frame_advance(&m.xbox, count);
+                settle(m)
+            })
+            .await?;
+        Ok(Response::new(cdp::FrameAdvanceReply { pause: Some(pause) }))
+    }
+
+    async fn reset(&self, _: Request<cdp::ResetRequest>) -> Reply<cdp::ResetReply> {
+        // Soft and hard are the same here: the console's reset line.
+        self.host.call(|m| m.xbox.reset()).await?;
+        Ok(Response::new(cdp::ResetReply {}))
+    }
+}
+
+#[tonic::async_trait]
+impl Breakpoints for Cdp {
+    async fn set(
+        &self,
+        request: Request<cdp::SetBreakpointRequest>,
+    ) -> Reply<cdp::SetBreakpointReply> {
+        let b = request
+            .into_inner()
+            .breakpoint
+            .ok_or_else(|| Status::invalid_argument("no breakpoint"))?;
+        cpu(&b.cpu)?;
+        match b.kind() {
+            cdp::BreakpointKind::Unspecified | cdp::BreakpointKind::Execute => {}
+            _ => return Err(Status::unimplemented("watchpoints")),
+        }
+        if !b.condition.is_empty() || b.action() == cdp::BreakpointAction::Log {
+            return Err(Status::unimplemented("conditions and log points"));
+        }
+        let at = b.address.ok_or_else(|| Status::invalid_argument("no address"))?;
+        if !at.space.is_empty() && at.space != CPU {
+            return Err(Status::invalid_argument("execute breakpoints are in the x86 space"));
+        }
+        let address = linear(at.address)?;
+        let set = self
+            .host
+            // A new breakpoint is armed (SetEnabled disarms it).
+            .call(move |m| m.debugger.set_breakpoint(address, b.temporary, b.hit_target, b.label))
+            .await?;
+        Ok(Response::new(cdp::SetBreakpointReply { breakpoint: Some(breakpoint(&set)) }))
+    }
+
+    async fn remove(
+        &self,
+        request: Request<cdp::RemoveBreakpointRequest>,
+    ) -> Reply<cdp::RemoveBreakpointReply> {
+        let id = request.into_inner().id;
+        if self.host.call(move |m| m.debugger.remove_breakpoint(id)).await? {
+            Ok(Response::new(cdp::RemoveBreakpointReply {}))
+        } else {
+            Err(Status::not_found(format!("no breakpoint {id}")))
+        }
+    }
+
+    async fn set_enabled(
+        &self,
+        request: Request<cdp::SetBreakpointEnabledRequest>,
+    ) -> Reply<cdp::SetBreakpointEnabledReply> {
+        let cdp::SetBreakpointEnabledRequest { id, enabled } = request.into_inner();
+        if self.host.call(move |m| m.debugger.set_breakpoint_enabled(id, enabled)).await? {
+            Ok(Response::new(cdp::SetBreakpointEnabledReply {}))
+        } else {
+            Err(Status::not_found(format!("no breakpoint {id}")))
+        }
+    }
+
+    async fn list(
+        &self,
+        _: Request<cdp::ListBreakpointsRequest>,
+    ) -> Reply<cdp::ListBreakpointsReply> {
+        let breakpoints =
+            self.host.call(|m| m.debugger.breakpoints().iter().map(breakpoint).collect()).await?;
+        Ok(Response::new(cdp::ListBreakpointsReply { breakpoints }))
+    }
+}
+
+// ── Memory, Registers and Code ──────────────────────────────────────────
+
+/// Reads one range on the emulation thread.
+fn read_range(m: &mut Machine, range: &cdp::AddressRange) -> Result<cdp::ReadMemoryReply, Status> {
+    let length = usize::try_from(range.length)
+        .ok()
+        .filter(|&n| n <= MAX_MESSAGE_BYTES - 1024)
+        .ok_or_else(|| Status::invalid_argument("too long a read"))?;
+    let (data, holes) = debug::read(&mut m.xbox, &range.space, range.address, length)
+        .ok_or_else(|| Status::not_found(format!("no memory space {:?}", range.space)))?;
+    Ok(cdp::ReadMemoryReply {
+        data,
+        unreadable: holes
+            .into_iter()
+            .map(|(offset, length)| cdp::ByteSpan { offset, length })
+            .collect(),
+    })
+}
+
+#[tonic::async_trait]
+impl Memory for Cdp {
+    async fn read(&self, request: Request<cdp::ReadMemoryRequest>) -> Reply<cdp::ReadMemoryReply> {
+        let range =
+            request.into_inner().range.ok_or_else(|| Status::invalid_argument("no range"))?;
+        Ok(Response::new(self.host.call(move |m| read_range(m, &range)).await??))
+    }
+
+    async fn read_many(&self, request: Request<cdp::ReadManyRequest>) -> Reply<cdp::ReadManyReply> {
+        let ranges = request.into_inner().ranges;
+        let results = self
+            .host
+            .call(move |m| ranges.iter().map(|r| read_range(m, r)).collect::<Result<_, _>>())
+            .await??;
+        Ok(Response::new(cdp::ReadManyReply { results }))
+    }
+
+    async fn write(
+        &self,
+        request: Request<cdp::WriteMemoryRequest>,
+    ) -> Reply<cdp::WriteMemoryReply> {
+        let cdp::WriteMemoryRequest { address, data } = request.into_inner();
+        let at = address.ok_or_else(|| Status::invalid_argument("no address"))?;
+        let written = self
+            .host
+            .call(move |m| debug::write(&mut m.xbox, &at.space, at.address, &data))
+            .await?
+            .ok_or_else(|| Status::not_found("no such memory space"))?;
+        Ok(Response::new(cdp::WriteMemoryReply { written }))
+    }
+
+    type WatchStream = Streamed<cdp::MemoryChange>;
+
+    async fn watch(&self, _: Request<cdp::WatchMemoryRequest>) -> Reply<Self::WatchStream> {
+        Err(Status::unimplemented("memory watches"))
+    }
+
+    async fn translate(
+        &self,
+        request: Request<cdp::TranslateRequest>,
+    ) -> Reply<cdp::TranslateReply> {
+        let request = request.into_inner();
+        cpu(&request.cpu)?;
+        let address = linear(request.address)?;
+        let physical = self
+            .host
+            .call(move |m| m.xbox.cpu.debug_translate(&mut m.xbox.machine, address))
+            .await?;
+        Ok(Response::new(cdp::TranslateReply {
+            mapped: physical.is_some(),
+            physical: physical
+                .map(|p| cdp::Address { space: "physical".into(), address: u64::from(p) }),
+        }))
+    }
+}
+
+#[tonic::async_trait]
+impl Registers for Cdp {
+    async fn read(
+        &self,
+        request: Request<cdp::ReadRegistersRequest>,
+    ) -> Reply<cdp::ReadRegistersReply> {
+        let request = request.into_inner();
+        cpu(&request.cpu)?;
+        let groups = request.groups;
+        let values = self
+            .host
+            .call(move |m| {
+                debug::REGISTERS
+                    .iter()
+                    .filter(|r| groups.is_empty() || groups.iter().any(|g| g == r.group))
+                    .filter_map(|r| {
+                        let v = debug::read_register(&m.xbox, r.id)?;
+                        let bytes = v.to_le_bytes()[..(r.bits / 8) as usize].to_vec();
+                        Some((r.id.to_string(), cdp::Value { bytes, u64: Some(u64::from(v)) }))
+                    })
+                    .collect()
+            })
+            .await?;
+        Ok(Response::new(cdp::ReadRegistersReply { values, isa: "x86".into() }))
+    }
+
+    async fn write(
+        &self,
+        request: Request<cdp::WriteRegisterRequest>,
+    ) -> Reply<cdp::WriteRegisterReply> {
+        let request = request.into_inner();
+        cpu(&request.cpu)?;
+        let value = request.value.ok_or_else(|| Status::invalid_argument("no value"))?;
+        let v = match value.u64 {
+            Some(v) => v,
+            None if value.bytes.len() <= 8 => {
+                let mut b = [0; 8];
+                b[..value.bytes.len()].copy_from_slice(&value.bytes);
+                u64::from_le_bytes(b)
+            }
+            None => return Err(Status::invalid_argument("registers are at most 32-bit")),
+        };
+        let v = u32::try_from(v).map_err(|_| Status::invalid_argument("registers are 32-bit"))?;
+        let id = request.register;
+        if id == "cr2" {
+            return Err(Status::invalid_argument("cr2 is read-only"));
+        }
+        let shown = id.clone();
+        if self.host.call(move |m| debug::write_register(&mut m.xbox, &id, v)).await? {
+            Ok(Response::new(cdp::WriteRegisterReply {}))
+        } else {
+            Err(Status::not_found(format!("no register {shown:?}")))
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Code for Cdp {
+    async fn disassemble(
+        &self,
+        request: Request<cdp::DisassembleRequest>,
+    ) -> Reply<cdp::DisassembleReply> {
+        let request = request.into_inner();
+        cpu(&request.cpu)?;
+        if !request.data.is_empty() {
+            return Err(Status::unimplemented("disassembling given bytes"));
+        }
+        let at = request.address.ok_or_else(|| Status::invalid_argument("no address"))?;
+        if !at.space.is_empty() && at.space != CPU {
+            return Err(Status::invalid_argument("code is in the x86 space"));
+        }
+        let address = linear(at.address)?;
+        let count = request.count.clamp(1, 4096) as usize;
+        let instructions = self
+            .host
+            .call(move |m| {
+                debug::disassemble(&mut m.xbox, address, count).iter().map(instruction).collect()
+            })
+            .await?;
+        Ok(Response::new(cdp::DisassembleReply { instructions }))
+    }
+
+    async fn assemble(&self, _: Request<cdp::AssembleRequest>) -> Reply<cdp::AssembleReply> {
+        Err(Status::unimplemented("the assembler"))
+    }
+
+    async fn search(&self, _: Request<cdp::CodeSearchRequest>) -> Reply<cdp::CodeSearchReply> {
+        Err(Status::unimplemented("code search"))
+    }
+}
+
+// ── Media ───────────────────────────────────────────────────────────────
+
+#[tonic::async_trait]
+impl Media for Cdp {
+    async fn screenshot(&self, request: Request<cdp::ScreenshotRequest>) -> Reply<cdp::Frame> {
+        let request = request.into_inner();
+        if !request.screen.is_empty() && request.screen != SCREEN {
+            return Err(Status::not_found(format!("no screen {:?} (tv)", request.screen)));
+        }
+        let format = match request.format() {
+            cdp::ImageFormat::Unspecified | cdp::ImageFormat::Png => cdp::ImageFormat::Png,
+            cdp::ImageFormat::Rgba8 => cdp::ImageFormat::Rgba8,
+            cdp::ImageFormat::Jpeg => return Err(Status::unimplemented("JPEG")),
+        };
+        let frame = self
+            .host
+            .call(move |m| {
+                let picture = m.xbox.machine.gpu.picture(m.xbox.machine.ram())?;
+                let data = if format == cdp::ImageFormat::Png {
+                    picture.to_png()
+                } else {
+                    picture.rgb.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 0xFF]).collect()
+                };
+                Some(cdp::Frame {
+                    screen: SCREEN.into(),
+                    frame: m.xbox.frames(),
+                    emulated_ns: emulated_ns(m),
+                    width: picture.width,
+                    height: picture.height,
+                    format: format.into(),
+                    data,
+                    source: String::new(),
+                })
+            })
+            .await?
+            .ok_or_else(|| Status::failed_precondition("the display is not set up yet"))?;
+        Ok(Response::new(frame))
+    }
+
+    type FramesStream = Streamed<cdp::Frame>;
+
+    async fn frames(&self, _: Request<cdp::FramesRequest>) -> Reply<Self::FramesStream> {
+        Err(Status::unimplemented("frame streams"))
+    }
+
+    type AudioStream = Streamed<cdp::AudioChunk>;
+
+    async fn audio(&self, _: Request<cdp::AudioRequest>) -> Reply<Self::AudioStream> {
+        Err(Status::unimplemented("audio"))
+    }
+}
