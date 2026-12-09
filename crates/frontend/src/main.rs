@@ -1,6 +1,7 @@
 //! `xbox`: command-line frontend for the Xbox emulator.
 
 mod args;
+mod bench;
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -24,6 +25,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Info { path, files } => info(&path, files),
+        Command::Bench { millions } => bench::bench(millions),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

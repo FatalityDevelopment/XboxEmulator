@@ -6,9 +6,14 @@ version = 4
 name = "xbox"
 version = "0.1.0"
 dependencies = [
+ "xbox-cpu",
  "xbox-disc",
  "xbox-xbe",
 ]
+
+[[package]]
+name = "xbox-cpu"
+version = "0.1.0"
 
 [[package]]
 name = "xbox-disc"

@@ -1,0 +1,42 @@
+//! The Xbox's CPU: an Intel Pentium III (Coppermine), an i686 with MMX and
+//! SSE, run by an interpreter.
+//!
+//! The interpreter covers real mode and 32-bit protected mode with
+//! segmentation, two-level paging (4 KiB and PSE 4 MiB pages) behind a
+//! software TLB, exceptions and interrupts through the IVT or IDT, port
+//! I/O, the system instructions the kernel uses (control and debug
+//! registers, descriptor tables, MSRs, CPUID, RDTSC) and the whole integer
+//! instruction set. The Xbox runs everything in ring 0, so transfers
+//! between privilege levels, task switches and virtual-8086 mode stop the
+//! run with [`CpuError::Unimplemented`]; so do x87, MMX and SSE
+//! instructions until they land.
+//!
+//! The CPU reaches memory and ports through a [`Bus`]. Faults are
+//! restartable: an instruction that faults leaves EIP, ESP and EFLAGS as
+//! they were before it, and writes its other registers only after its last
+//! access that can fault.
+//!
+//! Reference: Intel 64 and IA-32 Architectures Software Developer's Manual
+//! (volume 2 for instructions, volume 3 for system programming).
+
+mod alu;
+mod bus;
+mod cpu;
+mod cpuid;
+mod decode;
+mod error;
+mod exception;
+mod flags;
+mod mmu;
+mod msr;
+mod ops;
+mod segment;
+mod string;
+mod system;
+
+pub use bus::Bus;
+pub use cpu::{Cpu, cr0, cr4, reg};
+pub use error::CpuError;
+pub use exception::vector;
+pub use flags::eflags;
+pub use segment::{DescriptorTable, Seg, Segment, access};

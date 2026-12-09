@@ -28,7 +28,7 @@ low-level Xbox emulator) as the closest reference: read, never copied.
 |---|---|---|
 | `xbe` ✱ | `xbox-xbe` | XBE header, certificate, sections, library versions, entry point and kernel thunk decoding, kernel import ordinals |
 | `disc` ✱ | `xbox-disc` | XDVDFS on XISO and redump images: volume descriptor, directory trees, file reads |
-| `cpu` | `xbox-cpu` | `Cpu`: the x86 interpreter (integer, x87, MMX, SSE), segmentation, paging and its TLB, exceptions and interrupts, the `Bus` trait, the disassembler |
+| `cpu` ✱ | `xbox-cpu` | `Cpu`: the x86 interpreter (integer, x87, MMX, SSE), segmentation, paging and its TLB, exceptions and interrupts, the `Bus` trait, the disassembler |
 | `system` | `xbox-system` | `Xbox`: the physical map and port space, PCI configuration, flash and the MCPX ROM overlay, PICs, PIT, CMOS, ACPI timer, SMBus with the SMC, EEPROM, thermometer and video encoder, IDE (hard disk, DVD), the scheduler, LLE boot |
 | `gpu` | `xbox-gpu` | NV2A: PMC, PBUS, PTIMER, PFB, PFIFO and the push buffer, PGRAPH (fixed-function and programmable vertex, register combiners, textures, surfaces), PCRTC/PRAMDAC; a software renderer first |
 | `apu` | `xbox-apu` | APU voice processor, GP/EP DSP (Motorola 56300-family), AC'97 |

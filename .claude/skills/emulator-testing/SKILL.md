@@ -1,6 +1,6 @@
 ---
 name: emulator-testing
-description: How to test emulator components in this repo — synthetic XBE and XDVDFS images built in code, getting x86 opcodes from llvm-mc, CPU test helpers, our own flash test images, and what edge cases to cover. Use when adding tests for x86 instructions, file formats or any device, or when debugging a failing test.
+description: How to test emulator components in this repo — synthetic XBE and XDVDFS images built in code, x86 encodings from LLVM through scripts/x86-encode.py, the CPU test helpers, our own flash test images, and what edge cases to cover. Use when adding tests for x86 instructions, file formats or any device, or when debugging a failing test.
 ---
 
 # Testing the emulator
@@ -28,37 +28,42 @@ embed a real XBE, disc, Microsoft key or logo bitmap. Cover:
   `0xFFFF` padding); offsets pointing outside a directory table and
   cycles are errors; files read back byte-exact.
 
-## x86 opcodes come from llvm-mc — never hand-encode
+## x86 encodings come from LLVM — never hand-encode
 
-Install LLVM (`winget install LLVM.LLVM`, or the distro's `llvm` package).
+Install LLVM (`winget install LLVM.LLVM`, or the distro's `llvm`
+package). The Windows release has no `llvm-mc`, so
+`scripts/x86-encode.py` assembles with clang and slices the object's
+bytes at per-line labels (Intel syntax; `$` is the line's own address):
 
 ```sh
-echo 'add eax, dword ptr [ebx + 4*ecx + 8]' | llvm-mc -triple=i686 -x86-asm-syntax=intel -show-encoding
-echo 'add ax, bx' | llvm-mc -triple=i686 -x86-asm-syntax=intel -show-encoding   # 66 prefix
-echo 'mov ax, bx' | llvm-mc -triple=i386-unknown-unknown-code16 -x86-asm-syntax=intel -show-encoding   # real mode
+scripts/x86-encode.py 'add eax, dword ptr [ebx + 4*ecx + 8]' 'jne $-2'
+scripts/x86-encode.py --code16 'mov ax, word ptr [bx+si+4]'   # real mode
+scripts/x86-encode.py --expand crates/cpu/tests/alu.rs        # fill in markers
 ```
 
-`-triple=i686` assembles for 32-bit protected mode; the `-code16` triple
-gives 16-bit (real mode) encodings, where `66` selects 32-bit operands. Write the bytes in the test with the
-assembly as a trailing comment:
+Write a test program with one marker per line, `ENC("asm"),` (or
+`ENC16("asm"),` for real mode), then run `--expand` on the file: each
+marker becomes the bytes with the assembly as a trailing comment,
 `&[0x03, 0x44, 0x8b, 0x08], // add eax, dword ptr [ebx + 4*ecx + 8]`.
+Far jumps are `ljmp sel, offset`. Count instruction lengths from the
+expanded bytes, not from memory: LLVM adds `66` to `mov es, ax`, for one.
 
-## CPU tests (planned layout, `crates/cpu/tests/`)
+## CPU tests (`crates/cpu/tests/`)
 
 | File | Covers |
 |---|---|
-| `common/mod.rs` | `TestBus` (flat RAM, port log), `setup`, `run` |
-| `alu.rs` | ADD…CMP, INC/DEC, NEG, flags per size |
-| `shift.rs` | SHL/SHR/SAR/ROL/ROR/RCL/RCR/SHLD/SHRD, counts 0, 1, masked |
-| `control.rs` | JMP/CALL/RET near and far, Jcc, LOOP, INT/IRET |
-| `string.rs` | MOVS/STOS/LODS/SCAS/CMPS with REP, DF, address size |
-| `system.rs` | mode switches, descriptor loads, paging, faults |
-| `x87.rs`, `mmx.rs`, `sse.rs` | the FPU and SIMD units |
+| `common/mod.rs` | `TestBus` (4 MiB RAM, port values and write log, `irq`), `real`/`pm` setups (GDT with flat and 16-bit segments, IDT, `set_gate`, `set_vector`), `run`, `pm_exec`/`real_exec` (run until EIP leaves the program) |
+| `alu.rs` | ADD…CMP, INC/DEC, NEG, MUL/IMUL/DIV/IDIV and #DE, BCD, sign extensions |
+| `shift.rs` | shifts and rotates: CF/OF, counts 0, 1, masked, RCL/RCR, SHLD/SHRD |
+| `control.rs` | Jcc, LOOP, CALL/RET, ENTER/LEAVE, INT/IRET (IDT and IVT), faults with error codes, #UD, single step, triple fault, unimplemented stops |
+| `memory.rs` | 16/32-bit addressing, overrides, the stack, string ops and REP, XCHG/CMPXCHG/XADD/CMPXCHG8B, bit ops, CMOV, flags transfers, far pointers |
+| `system.rs` | reset, real→protected switch, limits and null selectors, paging (4 KiB/4 MiB, A/D, #PF, WP, TLB/INVLPG), CR moves, SGDT/LIDT, CPUID, MSRs/TSC, ports, HLT and INTR, STI shadow, LOCK, privilege |
 
-- Preload registers instead of long setup programs.
+- Preload registers instead of long setup programs; `pm`/`real` clear EDX
+  (which holds the CPU signature after reset).
 - Name tests after the behaviour, not the opcode.
-- Run each test in 32-bit protected mode, and in real mode where the
-  instruction is used there.
+- Handlers for faults go at `0x3000` with `bus.set_gate(vector, 0x3000,
+  false)`; check the pushed EIP and error code below `STACK`.
 
 ## Edge cases to always cover
 
