@@ -21,11 +21,16 @@ name = "xbox-disc"
 version = "0.1.0"
 
 [[package]]
+name = "xbox-gpu"
+version = "0.1.0"
+
+[[package]]
 name = "xbox-system"
 version = "0.1.0"
 dependencies = [
  "xbox-cpu",
  "xbox-disc",
+ "xbox-gpu",
 ]
 
 [[package]]

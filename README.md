@@ -19,6 +19,7 @@ hardware.
 | x86 CPU | Real and protected mode, segmentation, paging (4 KiB and 4 MiB pages, software TLB), exceptions and interrupts, every integer instruction, CR/DR/MSR/CPUID/RDTSC, the x87 FPU (exact 80-bit storage, f64 arithmetic), MMX and SSE with MXCSR exceptions and FXSAVE; about 35 MIPS (`xbox bench`) |
 | Disassembler | The whole Pentium III set in llvm-objdump's Intel syntax, checked against it (`scripts/disasm-roundtrip.py`); `xbox disasm` |
 | System | RAM, NV2A aperture, flash, the MCPX ROM overlay (hidden through the LPC bridge), PCI configuration with BAR sizing, 8259 PICs, 8254 PIT, ACPI timer, CMOS, POST codes, SMBus with the SMC, EEPROM, video encoder and thermometer, IDE with the hard disk (PIO, bus-master DMA, security lock) and the ATAPI DVD drive (XISO and redump images); `xbox run` |
+| NV2A | Chip ID, interrupts (IRQ 3), PTIMER and its alarm, vblank at 60 Hz, PRAMIN, the display mode from the CRTC, PNG screenshots (`xbox run --screenshot`); PFIFO and PGRAPH next |
 | Everything else | Planned |
 
 ## Building
@@ -35,7 +36,7 @@ cargo test --workspace
 ```sh
 xbox info <default.xbe>            # print an XBE's headers, sections and libraries
 xbox info <game.iso> [--files]     # print a disc's volume (and every file) and its default.xbe
-xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>] [--hdd <disk.img>] [--dvd <game.iso>] [--ram 64|128] [--ms N]
+xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>] [--hdd <disk.img>] [--dvd <game.iso>] [--ram 64|128] [--ms N] [--screenshot out.png]
                                    # boot headless from the reset vector, print the CPU state
 xbox disasm <default.xbe | file.bin> [--base A] [--start A] [--count N] [--16]
                                    # disassemble from the entry point (or a raw binary)

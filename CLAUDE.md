@@ -18,8 +18,9 @@ An original Xbox emulator written in Rust. The crates (see
   POST codes, the SMBus and its devices (SMC, EEPROM, video encoder,
   thermometer), the IDE channel with the hard disk (PIO, bus-master DMA,
   the security lock) and the ATAPI DVD drive, and the run loop.
-- `crates/gpu` — `xbox-gpu`: the NV2A (PMC, PFIFO, PGRAPH, PCRTC, PRAMDAC,
-  PTIMER, the push buffer), a software reference renderer, later a GPU
+- `crates/gpu` ✱ — `xbox-gpu`: the NV2A: PMC, PTIMER, PCRTC (vblank,
+  scan-out), PRAMDAC, PFB, PRAMIN and the VGA CRTC, screenshots; later
+  PFIFO and the push buffer, PGRAPH with a software renderer, then a GPU
   backend.
 - `crates/apu` — `xbox-apu`: the MCPX APU (voice processor, GP/EP DSPs)
   and AC'97.
@@ -84,7 +85,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release -p xbox -- info default.xbe            # XBE header, certificate, sections
 cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XDVDFS files), its default.xbe
-cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--dvd game.iso] [--ms N]   # boot headless (--hdd-writable to let it write)
+cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--dvd game.iso] [--ms N] [--screenshot out.png]   # boot headless (--hdd-writable to let it write)
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched

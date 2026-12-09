@@ -23,6 +23,8 @@ pub mod irq {
     pub const SMBUS: u8 = 11;
     /// The primary IDE channel.
     pub const IDE: u8 = 14;
+    /// The NV2A.
+    pub const GPU: u8 = 3;
 }
 
 /// CPU cycles to PIT ticks.
@@ -45,13 +47,24 @@ pub struct Xbox {
     timer_seen: u64,
     /// The SMC switched the console off.
     powered_off: bool,
+    /// The next vblank, in CPU cycles.
+    next_vblank: u64,
 }
+
+/// The time between vblanks (60 Hz).
+const VBLANK_CYCLES: u64 = CPU_HZ / 60;
 
 impl Xbox {
     /// A console in its reset state.
     #[must_use]
     pub fn new(machine: Machine) -> Self {
-        Self { cpu: Cpu::new(), machine, timer_seen: 0, powered_off: false }
+        Self {
+            cpu: Cpu::new(),
+            machine,
+            timer_seen: 0,
+            powered_off: false,
+            next_vblank: VBLANK_CYCLES,
+        }
     }
 
     /// Whether the SMC has switched the console off.
@@ -78,7 +91,7 @@ impl Xbox {
 
     /// The next device deadline, in CPU cycles.
     fn next_deadline(&self) -> u64 {
-        self.machine.pit.next_irq0(self.timer_seen).map_or(u64::MAX, from_pit)
+        self.machine.pit.next_irq0(self.timer_seen).map_or(u64::MAX, from_pit).min(self.next_vblank)
     }
 
     /// Fires the device events that are due. Missed timer periods collapse
@@ -89,6 +102,14 @@ impl Xbox {
             self.machine.pic.pulse(irq::TIMER);
             self.timer_seen = now;
         }
+        let cycles = self.cpu.cycles();
+        if cycles >= self.next_vblank {
+            self.machine.gpu.vblank();
+            self.next_vblank += VBLANK_CYCLES * ((cycles - self.next_vblank) / VBLANK_CYCLES + 1);
+        }
+        // The PTIMER alarm is checked at event granularity.
+        self.machine.gpu.check_alarm(cycles);
+        self.machine.update_gpu_irq();
     }
 
     /// Handles what a device flagged: a reprogrammed timer, an SMC power

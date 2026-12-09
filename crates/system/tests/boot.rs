@@ -123,9 +123,10 @@ fn the_memory_map() {
     assert_eq!(m.read32(APERTURE_BASE + 0x100), 0x1234_5678, "the NV2A aperture mirrors RAM");
     assert_eq!(m.read8(0xFF00_0000), 0x5A, "flash is mirrored over 16 MiB");
     assert_eq!(m.read8(0xFFFF_FFFF), 0x5A);
-    assert_eq!(m.read32(0xFD00_0000), 0, "NV2A registers: not modelled yet");
+    assert_eq!(m.read32(0xFD00_0000), 0x02A0_00A3, "the NV2A's chip ID");
+    assert_eq!(m.read32(0xFE80_0000), 0, "the APU: not modelled yet");
     assert_eq!(m.unhandled.memory, 4);
-    assert_eq!(m.unhandled.first.first(), Some(&(false, 0xFD00_0000)));
+    assert_eq!(m.unhandled.first.first(), Some(&(false, 0xFE80_0000)));
 }
 
 #[test]
@@ -220,4 +221,13 @@ fn rep_insw_reads_identify_data() {
     assert!(x.cpu.is_halted());
     let w60 = u16::from_le_bytes([x.machine.ram()[0x600 + 120], x.machine.ram()[0x600 + 121]]);
     assert_eq!(w60, 1000, "IDENTIFY word 60: the sector count");
+}
+
+#[test]
+fn vblank_raises_irq_3() {
+    let mut x = xbox(flash(&[]), None);
+    x.machine.write32(0xFD60_0140, 1); // PCRTC_INTR_EN_0
+    x.machine.write32(0xFD00_0140, 1); // PMC_INTR_EN_0
+    x.run(CPU_HZ / 50).unwrap(); // 20 ms: at least one vblank
+    assert_ne!(x.machine.io_read8(0x20) & 0x08, 0, "IRQ 3 requested at the master PIC");
 }
