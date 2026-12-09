@@ -358,7 +358,7 @@ fn the_composite_matrix_transforms_positions() {
 #[test]
 fn inline_arrays_follow_the_array_formats() {
     // Position: 3 floats; diffuse: a D3D colour. Stride is unused inline.
-    let mut words = vec![header(0, 0x1760, 4), 0x0000_0033, 0, 0, 0x0000_0041];
+    let mut words = vec![header(0, 0x1760, 4), 0x0000_0032, 0, 0, 0x0000_0040];
     let mut body = Vec::new();
     for (x, y) in [(0.0, 0.0), (16.0, 0.0), (0.0, 8.0), (16.0, 8.0)] {
         // INLINE_ARRAY takes its words without incrementing the method.
@@ -381,7 +381,7 @@ fn draw_arrays_and_indexed_elements_fetch_from_memory() {
     }
     let mut words = kelvin_setup();
     words.extend([header(0, 0x1720, 4), 0x3_0000, 0, 0, 0x3_1000]);
-    words.extend([header(0, 0x1760, 4), 12 << 8 | 0x33, 0, 0, 4 << 8 | 0x41]);
+    words.extend([header(0, 0x1760, 4), 12 << 8 | 0x32, 0, 0, 4 << 8 | 0x40]);
     // A fan over all four by DRAW_ARRAYS: start 0, count 4.
     words.extend(primitive(7, &[header(0, 0x1810, 1), 3 << 24]));
     push(&mut gpu, &mut ram, 0, &words);
@@ -392,7 +392,7 @@ fn draw_arrays_and_indexed_elements_fetch_from_memory() {
     ram2[0x3_0000..0x3_2000].copy_from_slice(&ram[0x3_0000..0x3_2000]);
     let mut words = kelvin_setup();
     words.extend([header(0, 0x1720, 4), 0x3_0000, 0, 0, 0x3_1000]);
-    words.extend([header(0, 0x1760, 4), 12 << 8 | 0x33, 0, 0, 4 << 8 | 0x41]);
+    words.extend([header(0, 0x1760, 4), 12 << 8 | 0x32, 0, 0, 4 << 8 | 0x40]);
     words.extend(primitive(8, &[0x4000_0000 | header(0, 0x1800, 2), 1 << 16, 3 << 16 | 2]));
     push(&mut gpu, &mut ram2, 0, &words);
     assert_eq!(pixel(&ram2, 15, 7), 0xFF80_4020);

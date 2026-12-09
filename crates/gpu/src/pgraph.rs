@@ -217,6 +217,8 @@ pub struct DrawStats {
     pub written: u64,
     /// The last vertices emitted: x, y, z, 1/w.
     pub last_vertices: Vec<[f32; 4]>,
+    /// Their input positions (attribute 0) and first texture coordinates.
+    pub last_inputs: Vec<([f32; 4], [f32; 4])>,
     /// Primitives drawn per colour surface: (address, format) -> count.
     pub targets: std::collections::BTreeMap<(u32, u32), u64>,
     /// The colour surface as now set: its address in RAM (DMA base plus
@@ -320,6 +322,32 @@ impl Default for Geometry {
 /// Unpacks four bytes to 0–1 floats (byte 0 first).
 fn unorm4(v: u32) -> [f32; 4] {
     std::array::from_fn(|i| ((v >> (8 * i)) & 0xFF) as f32 / 255.0)
+}
+
+/// Vertex attribute types (SET_VERTEX_DATA_ARRAY_FORMAT bits 3–0; size in
+/// 7–4, 0 for an unused attribute; stride in 31–8).
+mod vtype {
+    /// A D3D colour: one dword, 0xAARRGGBB.
+    pub(super) const UB_D3D: u32 = 0;
+    /// Signed shorts, normalized to −1–1.
+    pub(super) const S1: u32 = 1;
+    /// Floats.
+    pub(super) const F: u32 = 2;
+    /// Unsigned bytes, R G B A in memory order.
+    pub(super) const UB_OGL: u32 = 4;
+    /// Signed shorts, not normalized.
+    pub(super) const S32K: u32 = 5;
+    /// A packed normal: one dword of signed 11:11:10 components.
+    pub(super) const CMP: u32 = 6;
+}
+
+/// A packed normal (11:11:10 signed, x in the low bits) to xyz.
+fn cmp_normal(v: u32) -> [f32; 4] {
+    let field = |shift: u32, bits: u32| {
+        let raw = ((v >> shift) << (32 - bits)) as i32 >> (32 - bits);
+        raw as f32 / ((1 << (bits - 1)) - 1) as f32
+    };
+    [field(0, 11), field(11, 11), field(22, 10), 1.0]
 }
 
 /// A D3D colour (0xAARRGGBB) to RGBA.
@@ -455,6 +483,10 @@ impl Geometry {
             self.stats.last_vertices.remove(0);
         }
         self.stats.last_vertices.push([vertex.x, vertex.y, vertex.z, vertex.w_inv]);
+        if self.stats.last_inputs.len() == LAST_VERTICES {
+            self.stats.last_inputs.remove(0);
+        }
+        self.stats.last_inputs.push((self.attrs[attr::POSITION], self.attrs[attr::TEXTURE0]));
         self.vertices.push(vertex);
     }
 
@@ -505,7 +537,7 @@ impl Geometry {
             let bytes = |n: usize| ram.get(at..at + n);
             let mut value = [0.0, 0.0, 0.0, 1.0];
             match format & 0xF {
-                3 => {
+                vtype::F => {
                     if let Some(b) = bytes(4 * size) {
                         for (c, v) in value.iter_mut().enumerate().take(size.min(4)) {
                             *v = f32::from_le_bytes([
@@ -517,17 +549,21 @@ impl Geometry {
                         }
                     }
                 }
-                1 | 4 => {
+                vtype::UB_D3D | vtype::UB_OGL | vtype::CMP => {
                     if let Some(b) = bytes(4) {
                         let word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                        value = if format & 0xF == 1 { d3d_color(word) } else { unorm4(word) };
+                        value = match format & 0xF {
+                            vtype::UB_D3D => d3d_color(word),
+                            vtype::UB_OGL => unorm4(word),
+                            _ => cmp_normal(word),
+                        };
                     }
                 }
-                2 | 5 => {
+                vtype::S1 | vtype::S32K => {
                     if let Some(b) = bytes(2 * size) {
                         for (c, v) in value.iter_mut().enumerate().take(size.min(4)) {
                             let s = f32::from(i16::from_le_bytes([b[2 * c], b[2 * c + 1]]));
-                            *v = if format & 0xF == 2 { s / 32767.0 } else { s };
+                            *v = if format & 0xF == vtype::S1 { s / 32767.0 } else { s };
                         }
                     }
                 }
@@ -553,24 +589,28 @@ impl Geometry {
                 let mut value = [0.0, 0.0, 0.0, 1.0];
                 let word = |k: usize| words.get(i + consumed + k).copied().unwrap_or(0);
                 let n = match format & 0xF {
-                    3 => {
+                    vtype::F => {
                         for (c, v) in value.iter_mut().enumerate().take(size.min(4)) {
                             *v = f32::from_bits(word(c));
                         }
                         size
                     }
-                    1 => {
+                    vtype::UB_D3D => {
                         value = d3d_color(word(0));
                         1
                     }
-                    4 => {
+                    vtype::UB_OGL => {
                         value = unorm4(word(0));
                         1
                     }
-                    2 | 5 => {
+                    vtype::CMP => {
+                        value = cmp_normal(word(0));
+                        1
+                    }
+                    vtype::S1 | vtype::S32K => {
                         for (c, v) in value.iter_mut().enumerate().take(size.min(4)) {
                             let s = f32::from((word(c / 2) >> (16 * (c % 2))) as u16 as i16);
-                            *v = if format & 0xF == 2 { s / 32767.0 } else { s };
+                            *v = if format & 0xF == vtype::S1 { s / 32767.0 } else { s };
                         }
                         size.div_ceil(2)
                     }
@@ -955,5 +995,13 @@ mod tests {
         m(0x17FC, 0, &mut ram);
         let px = u32::from_le_bytes(ram[0x1000 + 64 + 4..0x1000 + 64 + 8].try_into().unwrap());
         assert_eq!(px, 0xFF00_FF00, "the program's constant colour, not the white diffuse");
+    }
+
+    #[test]
+    fn packed_normals_unpack_to_signed_components() {
+        // x = 1023 (1.0), y = -1023 (-1.0), z = 0.
+        let v = 1023 | ((-1023i32 as u32) & 0x7FF) << 11;
+        assert_eq!(super::cmp_normal(v), [1.0, -1.0, 0.0, 1.0]);
+        assert_eq!(super::cmp_normal(511 << 22)[2], 1.0, "z has 10 bits");
     }
 }
