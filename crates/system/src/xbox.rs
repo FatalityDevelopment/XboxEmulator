@@ -25,6 +25,8 @@ pub mod irq {
     pub const IDE: u8 = 14;
     /// The NV2A.
     pub const GPU: u8 = 3;
+    /// The APU.
+    pub const APU: u8 = 5;
 }
 
 /// CPU cycles to PIT ticks.
@@ -49,6 +51,8 @@ pub struct Xbox {
     powered_off: bool,
     /// The next vblank, in CPU cycles.
     next_vblank: u64,
+    /// The next APU audio frame, in CPU cycles.
+    next_apu_frame: u64,
     /// Vblanks so far: video frames.
     frames: u64,
 }
@@ -56,6 +60,8 @@ pub struct Xbox {
 /// The time between vblanks (60 Hz): one video frame.
 pub const FRAME_CYCLES: u64 = CPU_HZ / 60;
 const VBLANK_CYCLES: u64 = FRAME_CYCLES;
+/// The APU's audio frame.
+const APU_FRAME_CYCLES: u64 = xbox_apu::FRAME_CYCLES;
 
 impl Xbox {
     /// A console in its reset state.
@@ -67,6 +73,7 @@ impl Xbox {
             timer_seen: 0,
             powered_off: false,
             next_vblank: VBLANK_CYCLES,
+            next_apu_frame: APU_FRAME_CYCLES,
             frames: 0,
         }
     }
@@ -101,7 +108,8 @@ impl Xbox {
 
     /// The next device deadline, in CPU cycles.
     fn next_deadline(&self) -> u64 {
-        self.machine.pit.next_irq0(self.timer_seen).map_or(u64::MAX, from_pit).min(self.next_vblank)
+        let timer = self.machine.pit.next_irq0(self.timer_seen).map_or(u64::MAX, from_pit);
+        timer.min(self.next_vblank).min(self.next_apu_frame)
     }
 
     /// Fires the device events that are due. Missed timer periods collapse
@@ -117,6 +125,11 @@ impl Xbox {
             self.machine.gpu.vblank();
             self.frames += 1;
             self.next_vblank += VBLANK_CYCLES * ((cycles - self.next_vblank) / VBLANK_CYCLES + 1);
+        }
+        if cycles >= self.next_apu_frame {
+            self.machine.apu_frame();
+            self.next_apu_frame +=
+                APU_FRAME_CYCLES * ((cycles - self.next_apu_frame) / APU_FRAME_CYCLES + 1);
         }
         // The PTIMER alarm is checked at event granularity.
         self.machine.gpu.check_alarm(cycles);
