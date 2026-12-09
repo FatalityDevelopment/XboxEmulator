@@ -15,6 +15,50 @@ fn identifies_itself_and_the_memory() {
 }
 
 #[test]
+fn pfifo_and_pgraph_interrupts_are_acknowledged_by_writing_ones() {
+    let mut gpu = Nv2a::new(MIB);
+    let mut ram = vec![0; MIB];
+    // Drivers clear everything at start-up by writing all ones.
+    gpu.write32(0x40_0100, 0xFFFF_FFFF, 0, &mut ram);
+    assert_eq!(gpu.read32(0x40_0100, 0, &ram), 0, "nothing pending");
+    gpu.write32(0x40_0140, 0x1000, 0, &mut ram);
+    assert_eq!(gpu.read32(0x40_0140, 0, &ram), 0x1000);
+    assert_eq!(gpu.read32(0x00_0100, 0, &ram) & (1 << 12), 0, "PMC: PGRAPH quiet");
+    gpu.write32(0x00_2100, 0xFFFF_FFFF, 0, &mut ram);
+    assert_eq!(gpu.read32(0x00_2100, 0, &ram), 0, "PFIFO too");
+    gpu.write32(0x00_2140, 0x0100_0000, 0, &mut ram);
+    assert_eq!(gpu.read32(0x00_2140, 0, &ram), 0x0100_0000);
+}
+
+#[test]
+fn vga_input_status_shows_vertical_retrace_at_the_start_of_each_frame() {
+    let mut gpu = Nv2a::new(MIB);
+    let ram = vec![0; MIB];
+    let frame = CPU_HZ / 60;
+    for f in [0, 1, 7] {
+        let at = f * frame + 100;
+        assert_eq!(gpu.read8(0x60_13DA, at, &ram) & 0x09, 0x09, "retrace and blank in frame {f}");
+    }
+    let mid = frame / 2;
+    assert_eq!(gpu.read8(0x60_13DA, mid, &ram) & 0x08, 0, "no retrace mid-frame");
+    let line = frame / 525;
+    let visible = 300 * line;
+    assert_eq!(gpu.read8(0x60_13DA, visible, &ram) & 1, 0, "drawing a line");
+    assert_eq!(gpu.read8(0x60_13DA, visible + line - 10, &ram) & 1, 1, "horizontal blank");
+    assert_eq!(gpu.read32(0x60_13D8, 100, &ram) >> 16 & 0x08, 0x08, "the dword holds it in byte 2");
+}
+
+#[test]
+fn a_write_back_cache_flush_finishes_at_once() {
+    let mut gpu = Nv2a::new(MIB);
+    let mut ram = vec![0; MIB];
+    gpu.write32(0x10_0410, 0x0001_0003, 0, &mut ram);
+    assert_eq!(gpu.read32(0x10_0410, 0, &ram), 0x3, "not busy; the other bits stay");
+    assert_eq!(gpu.read32(0x00_3214, 0, &ram) & 0x10, 0x10, "the command cache is empty");
+    assert_eq!(gpu.read32(0x00_2400, 0, &ram) & 0x10, 0x10, "and the runout FIFO");
+}
+
+#[test]
 fn ptimer_counts_at_the_core_clock_times_the_ratio() {
     let mut gpu = Nv2a::new(MIB);
     let mut ram = vec![0; MIB];

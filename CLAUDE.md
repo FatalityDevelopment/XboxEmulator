@@ -28,8 +28,9 @@ An original Xbox emulator written in Rust. The crates (see
   vertex programs (the MAC/ILU microcode interpreter), the register
   combiners, mipmaps (nearest-level and trilinear), fog, points and
   lines; later texture shader modes, then a GPU backend.
-- `crates/apu` — `xbox-apu`: the MCPX APU (voice processor, GP/EP DSPs)
-  and AC'97.
+- `crates/apu` ✱ — `xbox-apu`: the MCPX APU at `0xFE80_0000`: a register
+  file today (the voice processor's PIO FIFO reports itself free); the
+  voice processor, GP/EP DSPs and AC'97 to come.
 - `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.
 - `crates/nic` — `xbox-nic`: the nForce Ethernet controller.
 - `crates/debug` ✱ — `xbox-debug`: the debugger engine: pause, resume,

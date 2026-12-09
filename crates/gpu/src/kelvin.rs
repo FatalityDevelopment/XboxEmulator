@@ -9,10 +9,13 @@
 //! | 0x0194 | SET_CONTEXT_DMA_COLOR (an instance, after the puller's lookup) |
 //! | 0x0198 | SET_CONTEXT_DMA_ZETA |
 //! | 0x019C / 0x01A0 | SET_CONTEXT_DMA_VERTEX_A / B |
+//! | 0x01A4 | SET_CONTEXT_DMA_SEMAPHORE |
 //! | 0x0200 / 0x0204 | SET_SURFACE_CLIP_HORIZONTAL / VERTICAL: x or y \| size << 16 |
 //! | 0x0208 | SET_SURFACE_FORMAT: colour format in bits 3–0, zeta (1 Z16, 2 Z24S8) in bits 7–4 |
 //! | 0x020C | SET_SURFACE_PITCH: colour pitch in bits 15–0, zeta pitch in 31–16 |
 //! | 0x0210 / 0x0214 | SET_SURFACE_COLOR_OFFSET / ZETA_OFFSET |
+//! | 0x1D6C | SET_SEMAPHORE_OFFSET |
+//! | 0x1D70 | BACK_END_WRITE_SEMAPHORE_RELEASE: writes the dword at the semaphore (drivers wait on it as a fence) |
 //! | 0x1D8C | SET_ZSTENCIL_CLEAR_VALUE (depth << 8 \| stencil for Z24S8) |
 //! | 0x1D90 | SET_COLOR_CLEAR_VALUE (A8R8G8B8) |
 //! | 0x1D94 | CLEAR_SURFACE: bits 7–4 select A, B, G, R; bit 0 depth, bit 1 stencil |
@@ -43,6 +46,8 @@ pub(crate) struct Kelvin {
     clear_value: u32,
     clear_h: u32,
     clear_v: u32,
+    dma_semaphore: u32,
+    semaphore_offset: u32,
     geometry: Geometry,
 }
 
@@ -62,6 +67,9 @@ impl Kelvin {
                 self.zeta_pitch = v >> 16;
             }
             0x0210 => self.color_offset = v,
+            0x01A4 => self.dma_semaphore = v,
+            0x1D6C => self.semaphore_offset = v,
+            0x1D70 => self.release_semaphore(v, ram),
             0x1D90 => self.clear_value = v,
             0x1D94 => self.clear(v, ram),
             0x1D98 => self.clear_h = v,
@@ -100,6 +108,19 @@ impl Kelvin {
                 let st = (flags & 2 != 0).then_some(stencil);
                 s.write_zeta(ram, x, y, d, st);
             }
+        }
+    }
+
+    /// Writes `v` at the semaphore: drawing is done by the time a method
+    /// runs, so the release happens at once.
+    fn release_semaphore(&self, v: u32, ram: &mut [u8]) {
+        let dma = dma_object(ram, self.dma_semaphore);
+        if self.semaphore_offset.saturating_add(3) > dma.limit {
+            return;
+        }
+        let at = dma.base.wrapping_add(self.semaphore_offset) as usize;
+        if let Some(d) = ram.get_mut(at..at + 4) {
+            d.copy_from_slice(&v.to_le_bytes());
         }
     }
 

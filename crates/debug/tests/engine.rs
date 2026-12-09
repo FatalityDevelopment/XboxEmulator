@@ -135,8 +135,8 @@ fn memory_spaces() {
         "paging off: linear is physical"
     );
     assert_eq!(write(&mut x, "flash", 0, &[0]), Some(0), "flash is read-only");
-    let (_, holes) = read(&mut x, "physical", 0xFE80_0000, 4).unwrap();
-    assert_eq!(holes, [(0, 4)], "the APU: unreadable");
+    let (_, holes) = read(&mut x, "physical", 0xFEF0_0000, 4).unwrap();
+    assert_eq!(holes, [(0, 4)], "the NIC: unreadable");
     assert_eq!(read(&mut x, "eeprom", 0, 256).unwrap().0.len(), 256);
     assert!(read(&mut x, "nowhere", 0, 1).is_none());
 }
