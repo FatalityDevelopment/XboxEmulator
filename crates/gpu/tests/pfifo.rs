@@ -613,3 +613,30 @@ fn textures_modulate_the_diffuse_colour() {
     w.extend(textured_quad(0xFF80_4020, 1.0, 1.0));
     assert_eq!(pixel(&draw_textured(&texels, &w), 3, 3), 0xFF80_4020);
 }
+
+#[test]
+fn programmed_combiners_make_the_colour() {
+    // One stage that does nothing; the final combiner outputs factor 0
+    // (D = register 1), alpha from it too (G).
+    let mut w = vec![
+        header(0, 0x1E60, 1),
+        1,
+        header(0, 0x0A60, 1),
+        0xFF12_3456,
+        header(0, 0x0288, 2),
+        1,                  // D = constant 0
+        1 << 8 | 0x10 << 8, // G = constant 0's alpha
+    ];
+    w.extend(quad_plain(0xFFFF_FFFF));
+    let ram = draw(&w);
+    assert_eq!(pixel(&ram, 3, 3), 0xFF12_3456);
+}
+
+/// A full-surface quad with no zeta setup.
+fn quad_plain(argb: u32) -> Vec<u32> {
+    let mut body = vec![header(0, 0x156C, 1), argb];
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+        body.extend([header(0, 0x1500, 3), f(x), f(y), f(0.0)]);
+    }
+    primitive(8, &body)
+}

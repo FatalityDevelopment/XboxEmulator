@@ -25,10 +25,12 @@
 //! to the clip range. Fragments then go through [`crate::fragment`]: the
 //! alpha, stencil and depth tests, blending and the colour write mask.
 //!
-//! Texture coordinates (attributes 9–12) are interpolated perspective
-//! correctly like the colour. Until the register combiners land, an
-//! enabled texture unit 0 is modulated with the diffuse colour (the D3D
-//! default stage): a temporary stand-in.
+//! Texture coordinates (attributes 9–12) and the secondary colour are
+//! interpolated perspective correctly like the diffuse colour. Every
+//! enabled texture unit is sampled and the register combiners
+//! ([`crate::combiner`]) make the fragment's colour; until a driver
+//! programs them, an enabled unit 0 modulates the diffuse colour (the D3D
+//! default stage).
 //!
 //! Culling (0x0308 enable, 0x039C face, 0x03A0 front face: 0x900 CW, 0x901
 //! CCW) judges winding in y-down screen space; check the convention
@@ -37,6 +39,7 @@
 //! Reference: NV097 method names from nxdk's and xemu's `nv2a_regs.h`;
 //! envytools "NV20 3D"; the D3D8 vertex formats.
 
+use crate::combiner::{Combiners, Inputs};
 use crate::fragment::Fragment;
 use crate::pfifo::dma_object;
 use crate::texture::{UNITS, Unit};
@@ -46,6 +49,7 @@ use crate::vsh::VertexProgram;
 pub(crate) mod attr {
     pub(crate) const POSITION: usize = 0;
     pub(crate) const DIFFUSE: usize = 3;
+    pub(crate) const SPECULAR: usize = 4;
     pub(crate) const TEXTURE0: usize = 9;
     pub(crate) const COUNT: usize = 16;
 }
@@ -70,6 +74,8 @@ pub(crate) struct Vertex {
     pub(crate) w_inv: f32,
     /// RGBA, 0–1.
     pub(crate) color: [f32; 4],
+    /// The secondary (specular) colour.
+    pub(crate) specular: [f32; 4],
     /// Texture coordinates (s, t) per unit.
     pub(crate) tex: [[f32; 2]; UNITS],
 }
@@ -164,6 +170,7 @@ pub(crate) struct Geometry {
     vertices: Vec<Vertex>,
     inline: Vec<u32>,
     pub(crate) fragment: Fragment,
+    combiners: Combiners,
     program: VertexProgram,
     units: [Unit; UNITS],
     /// The texture context DMA objects A and B.
@@ -194,6 +201,7 @@ impl Default for Geometry {
             vertices: Vec::new(),
             inline: Vec::new(),
             fragment: Fragment::default(),
+            combiners: Combiners::default(),
             program: VertexProgram::default(),
             units: [Unit::default(); UNITS],
             dma_texture: [0; 2],
@@ -221,7 +229,10 @@ impl Geometry {
     /// A geometry method; `surface` is where triangles go.
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], surface: &Surface) {
         let f = f32::from_bits(v);
-        if self.fragment.method(method, v) || self.program.method(method, v) {
+        if self.fragment.method(method, v)
+            || self.program.method(method, v)
+            || self.combiners.method(method, v)
+        {
             return;
         }
         match method {
@@ -310,6 +321,7 @@ impl Geometry {
                 z: p[2],
                 w_inv,
                 color: out[attr::DIFFUSE],
+                specular: out[attr::SPECULAR],
                 tex: std::array::from_fn(|u| {
                     let t = out[attr::TEXTURE0 + u];
                     [t[0], t[1]]
@@ -327,6 +339,7 @@ impl Geometry {
                 z: row(2) / w,
                 w_inv: 1.0 / w,
                 color: self.attrs[attr::DIFFUSE],
+                specular: self.attrs[attr::SPECULAR],
                 tex: std::array::from_fn(|u| {
                     let t = self.attrs[attr::TEXTURE0 + u];
                     [t[0], t[1]]
@@ -523,10 +536,24 @@ impl Geometry {
                 };
                 let mut color: [f32; 4] =
                     std::array::from_fn(|i| a.color[i] * p0 + b.color[i] * p1 + c.color[i] * p2);
-                if self.units[0].enabled() {
-                    let st = |k: usize| a.tex[0][k] * p0 + b.tex[0][k] * p1 + c.tex[0][k] * p2;
-                    let texel = self.units[0].sample(ram, self.dma_texture, st(0), st(1));
-                    for (c, t) in color.iter_mut().zip(texel) {
+                let lerp = |f: &dyn Fn(&Vertex) -> f32| f(a) * p0 + f(b) * p1 + f(c) * p2;
+                let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
+                    if self.units[u].enabled() {
+                        let (s0, t0) = (lerp(&|v| v.tex[u][0]), lerp(&|v| v.tex[u][1]));
+                        self.units[u].sample(ram, self.dma_texture, s0, t0)
+                    } else {
+                        [0.0, 0.0, 0.0, 1.0]
+                    }
+                });
+                if self.combiners.programmed {
+                    let specular = std::array::from_fn(|i| lerp(&|v| v.specular[i]));
+                    color = self.combiners.run(&Inputs {
+                        primary: color,
+                        secondary: specular,
+                        textures,
+                    });
+                } else if self.units[0].enabled() {
+                    for (c, t) in color.iter_mut().zip(textures[0]) {
                         *c *= t;
                     }
                 }
