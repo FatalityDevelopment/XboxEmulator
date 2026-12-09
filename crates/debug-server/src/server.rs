@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, watch};
 use tonic::{Status, transport::server::TcpIncoming};
 use xbox_debug::Debugger;
 use xbox_system::Xbox;
@@ -61,7 +61,23 @@ pub(crate) struct Shared {
     pub(crate) events: broadcast::Sender<event::Kind>,
     /// The last frame published.
     pub(crate) frame: AtomicU64,
+    /// The latest picture, for `Frames` streams (sent only while one is
+    /// open).
+    pub(crate) pictures: watch::Sender<Option<Arc<Picture>>>,
 }
+
+/// A frame's picture, as RGBA.
+#[derive(Debug)]
+pub(crate) struct Picture {
+    pub(crate) frame: u64,
+    pub(crate) emulated_ns: u64,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+}
+
+/// What the TV shows while the display is not set up: black, 640×480.
+const BLANK: (u32, u32) = (640, 480);
 
 /// The handlers' way to the emulation thread.
 #[derive(Debug, Clone)]
@@ -104,6 +120,8 @@ pub struct Server {
     thread: Option<JoinHandle<()>>,
     /// When the last request was served.
     last_request: Option<Instant>,
+    /// The last frame sent to `Frames` streams.
+    published_frame: Option<u64>,
 }
 
 impl std::fmt::Debug for Server {
@@ -128,6 +146,7 @@ impl Server {
         let shared = Arc::new(Shared {
             events: broadcast::channel(EVENT_BACKLOG).0,
             frame: AtomicU64::new(0),
+            pictures: watch::channel(None).0,
         });
         let service = Cdp {
             host: Host { jobs: jobs_in, pending: Arc::clone(&pending) },
@@ -168,6 +187,7 @@ impl Server {
             shutdown: Some(shutdown),
             thread: Some(thread),
             last_request: None,
+            published_frame: None,
         })
     }
 
@@ -210,13 +230,33 @@ impl Server {
         self.last_request = Some(Instant::now());
     }
 
-    /// Sends the debugger's events to `Events` subscribers.
+    /// Sends the debugger's events to `Events` subscribers and, when a
+    /// new frame is done and `Frames` streams are open, its picture.
     fn publish(&mut self, machine: &mut Machine) {
-        self.shared.frame.store(machine.xbox.frames(), Ordering::Relaxed);
+        let frame = machine.xbox.frames();
+        self.shared.frame.store(frame, Ordering::Relaxed);
         for e in machine.debugger.take_events() {
             // No subscriber is not an error.
             let _ = self.shared.events.send(crate::cdp::event_kind(&e));
         }
+        if self.published_frame == Some(frame) || self.shared.pictures.receiver_count() == 0 {
+            return;
+        }
+        self.published_frame = Some(frame);
+        let x = &machine.xbox;
+        let (width, height, rgba) = match x.machine.gpu.picture(x.machine.ram()) {
+            Some(p) => {
+                let rgba = p.rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 0xFF]).collect();
+                (p.width, p.height, rgba)
+            }
+            None => {
+                let (w, h) = BLANK;
+                (w, h, [0, 0, 0, 0xFF].repeat((w * h) as usize))
+            }
+        };
+        let emulated_ns = xbox_debug::emulated_ns(x);
+        let picture = Picture { frame, emulated_ns, width, height, rgba };
+        self.shared.pictures.send_replace(Some(Arc::new(picture)));
     }
 }
 

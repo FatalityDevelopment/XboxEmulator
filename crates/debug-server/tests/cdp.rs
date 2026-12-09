@@ -192,6 +192,22 @@ async fn a_client_debugs_the_console() {
     let texts: Vec<&str> = listing.iter().map(|i| i.text.as_str()).collect();
     assert_eq!(texts, ["mov ax, 0x0", "inc ax", "inc ax", "jmp 0x3"]);
 
+    // Frames stream even before the display is set up: black, at 640x480.
+    let mut frames = media
+        .frames(cdp::FramesRequest {
+            format: cdp::ImageFormat::Rgba8.into(),
+            max_fps: 30,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let first = frames.next().await.unwrap().unwrap();
+    assert_eq!((first.screen.as_str(), first.width, first.height), ("tv", 640, 480));
+    assert_eq!(first.data.len(), 640 * 480 * 4);
+    assert_eq!(&first.data[..4], &[0, 0, 0, 0xFF]);
+    drop(frames);
+
     let shot = media.screenshot(cdp::ScreenshotRequest::default()).await.unwrap_err();
     assert_eq!(shot.code(), Code::FailedPrecondition, "no display mode yet");
 

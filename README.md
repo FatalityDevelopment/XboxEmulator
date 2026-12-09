@@ -53,7 +53,10 @@ server speaking the Console Debug Protocol, the protocol Code Designer
 Studio drives every emulator with (as Ps2Emulator and NdsEmulator do):
 pause, step, run-to, frame advance, execute breakpoints, memory, registers,
 disassembly and screenshots. `--port-file` writes the port as JSON for a
-debugger that launched it; `--paused` waits at the reset vector. The same
+debugger that launched it; `--paused` waits at the reset vector. Code
+Designer Studio's Xbox pack launches it this way and shows the TV picture;
+`tests/flash/demo.bin`, our own flash image, draws something without a
+BIOS (see the doc below). The same
 debugger will be served as MCP tools for AI assistants. See
 [docs/codedesigner-plugin.md](docs/codedesigner-plugin.md).
 

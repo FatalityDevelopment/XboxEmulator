@@ -22,7 +22,7 @@ use crate::{
         session_server::{Session, SessionServer},
         target_server::{Target, TargetServer},
     },
-    server::{Host, Shared},
+    server::{Host, Picture, Shared},
 };
 
 /// The protocol version this server speaks.
@@ -41,7 +41,7 @@ const SERVICES: [&str; 8] = [
 ];
 
 /// Optional features implemented (the protocol's capability names).
-const CAPABILITIES: [&str; 9] = [
+const CAPABILITIES: [&str; 10] = [
     "breakpoints.exec",
     "execution.step-over",
     "execution.run-to",
@@ -51,6 +51,7 @@ const CAPABILITIES: [&str; 9] = [
     "memory.translate",
     "code.disassemble",
     "media.screenshot",
+    "media.frames.png",
 ];
 
 /// The TV picture's id.
@@ -706,6 +707,27 @@ impl Code for Cdp {
 
 // ── Media ───────────────────────────────────────────────────────────────
 
+/// A published picture as a `Frame`.
+fn frame_message(p: &Picture, png: bool) -> cdp::Frame {
+    let (format, data) = if png {
+        let rgb = p.rgba.chunks_exact(4).flat_map(|c| [c[0], c[1], c[2]]).collect();
+        let picture = xbox_system::gpu::Picture { width: p.width, height: p.height, rgb };
+        (cdp::ImageFormat::Png, picture.to_png())
+    } else {
+        (cdp::ImageFormat::Rgba8, p.rgba.clone())
+    };
+    cdp::Frame {
+        screen: SCREEN.into(),
+        frame: p.frame,
+        emulated_ns: p.emulated_ns,
+        width: p.width,
+        height: p.height,
+        format: format.into(),
+        data,
+        source: String::new(),
+    }
+}
+
 #[tonic::async_trait]
 impl Media for Cdp {
     async fn screenshot(&self, request: Request<cdp::ScreenshotRequest>) -> Reply<cdp::Frame> {
@@ -745,8 +767,31 @@ impl Media for Cdp {
 
     type FramesStream = Streamed<cdp::Frame>;
 
-    async fn frames(&self, _: Request<cdp::FramesRequest>) -> Reply<Self::FramesStream> {
-        Err(Status::unimplemented("frame streams"))
+    async fn frames(&self, request: Request<cdp::FramesRequest>) -> Reply<Self::FramesStream> {
+        let request = request.into_inner();
+        if !request.screens.is_empty() && !request.screens.iter().any(|s| s == SCREEN) {
+            return Err(Status::not_found("no such screen (tv)"));
+        }
+        let png = match request.format() {
+            cdp::ImageFormat::Unspecified | cdp::ImageFormat::Rgba8 => false,
+            cdp::ImageFormat::Png => true,
+            cdp::ImageFormat::Jpeg => return Err(Status::unimplemented("JPEG")),
+        };
+        // At most max_fps pictures a second (wall time), the latest each time.
+        let gap = (request.max_fps > 0)
+            .then(|| std::time::Duration::from_secs_f64(1.0 / f64::from(request.max_fps)));
+        let mut last: Option<tokio::time::Instant> = None;
+        let pictures = tokio_stream::wrappers::WatchStream::new(self.shared.pictures.subscribe());
+        let stream = pictures.filter_map(move |p| {
+            let p = p?;
+            let now = tokio::time::Instant::now();
+            if gap.is_some_and(|g| last.is_some_and(|at| now - at < g)) {
+                return None;
+            }
+            last = Some(now);
+            Some(Ok(frame_message(&p, png)))
+        });
+        Ok(Response::new(Box::pin(stream)))
     }
 
     type AudioStream = Streamed<cdp::AudioChunk>;
