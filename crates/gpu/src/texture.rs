@@ -9,15 +9,16 @@
 //! | 0x08 | ADDRESS: U mode (3–0), V mode (11–8): 1 wrap, 2 mirror, 3 clamp to edge, 4 border, 5 clamp |
 //! | 0x0C | CONTROL0: enable (bit 30) |
 //! | 0x10 | CONTROL1: the linear pitch (31–16) |
-//! | 0x14 | FILTER: minify (23–16), magnify (27–24): 1 nearest, 2 linear |
+//! | 0x14 | FILTER: LOD bias (12–0, signed, 1/256), minify (23–16): 1 box and 2 tent on level 0, 3/4 box/tent on the nearest level, 5/6 box/tent blending two levels; magnify (27–24): 1 box, 2 tent |
 //! | 0x1C | IMAGE_RECT: a linear texture's width (31–16) and height (15–0) |
 //! | 0x20 | PALETTE: DMA (bit 0) and address (31–6) |
 //! | 0x24 | BORDER_COLOR (A8R8G8B8) |
 //!
 //! Swizzled formats store texels in Morton order (the bits of x and y
 //! interleaved, x first); linear (LU_IMAGE) ones are rows at the pitch and
-//! take unnormalized coordinates; DXT ones are 4×4 blocks in rows. Only
-//! the top mip level is sampled for now.
+//! take unnormalized coordinates and have no mip levels; DXT ones are 4×4
+//! blocks in rows. Mip levels follow each other, each half the size (at
+//! least one texel, or one DXT block).
 //!
 //! Reference: NV097 method and format names from nxdk's and xemu's
 //! `nv2a_regs.h`; the S3TC (DXT) block formats.
@@ -224,9 +225,46 @@ impl Unit {
         })
     }
 
-    /// The texel at integer coordinates, after the address modes.
-    fn texel(&self, ram: &[u8], dma: [DmaObject; 2], x: i64, y: i64) -> [f32; 4] {
+    /// The number of mip levels.
+    fn levels(&self) -> u32 {
+        if self.unnormalized() { 1 } else { ((self.format >> 16) & 0xF).max(1) }
+    }
+
+    /// The size of a level, and its byte offset from level 0.
+    fn level(&self, level: u32) -> (u32, u32, usize) {
         let (w, h) = self.size();
+        let Some((kind, bpp)) = layout(self.color()) else { return (w, h, 0) };
+        let bytes = |w: u32, h: u32| -> usize {
+            if kind == Layout::Compressed {
+                let block = if self.color() == 0x0C { 8 } else { 16 };
+                (w.div_ceil(4) * h.div_ceil(4)) as usize * block
+            } else {
+                (w * h * bpp) as usize
+            }
+        };
+        let mut offset = 0;
+        let (mut lw, mut lh) = (w, h);
+        for _ in 0..level {
+            offset += bytes(lw, lh);
+            lw = (lw / 2).max(1);
+            lh = (lh / 2).max(1);
+        }
+        (lw, lh, offset)
+    }
+
+    /// Level 0's size, the scale from coordinates to texels (1 for linear
+    /// textures, whose coordinates are texels already).
+    pub(crate) fn scale(&self) -> (f32, f32) {
+        if self.unnormalized() {
+            return (1.0, 1.0);
+        }
+        let (w, h) = self.size();
+        (w as f32, h as f32)
+    }
+
+    /// The texel at integer coordinates of a level, after the address modes.
+    fn texel(&self, ram: &[u8], dma: [DmaObject; 2], level: u32, x: i64, y: i64) -> [f32; 4] {
+        let (w, h, level_offset) = self.level(level);
         let (Some(x), Some(y)) = (
             Self::address(self.address & 0xF, x, w),
             Self::address((self.address >> 8) & 0xF, y, h),
@@ -234,7 +272,7 @@ impl Unit {
             return border(self.border);
         };
         let d = dma[usize::from(self.format & 3 == 2)];
-        let base = d.base.wrapping_add(self.offset) as usize;
+        let base = d.base.wrapping_add(self.offset) as usize + level_offset;
         let color = self.color();
         let Some((kind, bpp)) = layout(color) else { return [0.0; 4] };
         if kind == Layout::Compressed {
@@ -257,29 +295,70 @@ impl Unit {
         decode(color, raw)
     }
 
-    /// Samples at (s, t): normalized, or in texels for linear formats.
-    pub(crate) fn sample(&self, ram: &[u8], dma_handles: [u32; 2], s: f32, t: f32) -> [f32; 4] {
-        let dma = [dma_object(ram, dma_handles[0]), dma_object(ram, dma_handles[1])];
-        let (w, h) = self.size();
+    /// Samples one level, nearest (box) or bilinear (tent).
+    fn sample_level(
+        &self,
+        ram: &[u8],
+        dma: [DmaObject; 2],
+        level: u32,
+        s: f32,
+        t: f32,
+        tent: bool,
+    ) -> [f32; 4] {
+        let (w, h, _) = self.level(level);
         let (u, v) = if self.unnormalized() { (s, t) } else { (s * w as f32, t * h as f32) };
-        // Magnification's filter decides (no level of detail yet).
-        let linear = (self.filter >> 24) & 0xF == 2;
-        if !linear {
-            return self.texel(ram, dma, u.floor() as i64, v.floor() as i64);
+        if !tent {
+            return self.texel(ram, dma, level, u.floor() as i64, v.floor() as i64);
         }
         let (u, v) = (u - 0.5, v - 0.5);
         let (x0, y0) = (u.floor(), v.floor());
         let (fx, fy) = (u - x0, v - y0);
         let (x0, y0) = (x0 as i64, y0 as i64);
-        let t00 = self.texel(ram, dma, x0, y0);
-        let t10 = self.texel(ram, dma, x0 + 1, y0);
-        let t01 = self.texel(ram, dma, x0, y0 + 1);
-        let t11 = self.texel(ram, dma, x0 + 1, y0 + 1);
+        let t00 = self.texel(ram, dma, level, x0, y0);
+        let t10 = self.texel(ram, dma, level, x0 + 1, y0);
+        let t01 = self.texel(ram, dma, level, x0, y0 + 1);
+        let t11 = self.texel(ram, dma, level, x0 + 1, y0 + 1);
         std::array::from_fn(|i| {
             let top = t00[i] + (t10[i] - t00[i]) * fx;
             let bottom = t01[i] + (t11[i] - t01[i]) * fx;
             top + (bottom - top) * fy
         })
+    }
+
+    /// Samples at (s, t) — normalized, or in texels for linear formats —
+    /// at level of detail `lod` (log2 of texels per pixel).
+    pub(crate) fn sample(
+        &self,
+        ram: &[u8],
+        dma_handles: [u32; 2],
+        s: f32,
+        t: f32,
+        lod: f32,
+    ) -> [f32; 4] {
+        let dma = [dma_object(ram, dma_handles[0]), dma_object(ram, dma_handles[1])];
+        let bias = ((self.filter & 0x1FFF) << 19) as i32 >> 19;
+        let lod = lod + bias as f32 / 256.0;
+        if lod <= 0.0 {
+            return self.sample_level(ram, dma, 0, s, t, (self.filter >> 24) & 0xF == 2);
+        }
+        let last = self.levels() - 1;
+        let min = (self.filter >> 16) & 0xFF;
+        let tent = matches!(min, 2 | 4 | 6 | 7);
+        match min {
+            3 | 4 => {
+                let level = (lod.round() as u32).min(last);
+                self.sample_level(ram, dma, level, s, t, tent)
+            }
+            5 | 6 => {
+                let l0 = (lod.floor() as u32).min(last);
+                let l1 = (l0 + 1).min(last);
+                let frac = if l0 == l1 { 0.0 } else { lod - lod.floor() };
+                let a = self.sample_level(ram, dma, l0, s, t, tent);
+                let b = self.sample_level(ram, dma, l1, s, t, tent);
+                std::array::from_fn(|i| a[i] + (b[i] - a[i]) * frac)
+            }
+            _ => self.sample_level(ram, dma, 0, s, t, tent),
+        }
     }
 }
 

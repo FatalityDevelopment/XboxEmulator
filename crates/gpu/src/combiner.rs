@@ -34,6 +34,8 @@ pub(crate) struct Inputs {
     pub(crate) primary: C4,
     pub(crate) secondary: C4,
     pub(crate) textures: [C4; 4],
+    /// The fog factor (the fog register's alpha).
+    pub(crate) fog: f32,
 }
 
 /// An A8R8G8B8 word to RGBA.
@@ -99,6 +101,11 @@ impl Combiners {
         true
     }
 
+    /// The fog colour (RGB; alpha unused).
+    pub(crate) fn fog_color(&self) -> C4 {
+        argb(self.fog)
+    }
+
     /// Reads input byte `b` of the RGB portion: three channels.
     fn rgb_input(regs: &[C4; 16], b: u32) -> [f32; 3] {
         let r = regs[(b & 0xF) as usize];
@@ -139,6 +146,7 @@ impl Combiners {
     pub(crate) fn run(&self, input: &Inputs) -> C4 {
         let mut regs = [[0.0f32; 4]; 16];
         regs[3] = argb(self.fog);
+        regs[3][3] = input.fog;
         regs[4] = input.primary;
         regs[5] = input.secondary;
         regs[8..12].copy_from_slice(&input.textures);
@@ -249,7 +257,12 @@ mod tests {
     }
 
     fn input(primary: [f32; 4], tex0: [f32; 4]) -> Inputs {
-        Inputs { primary, secondary: [0.0; 4], textures: [tex0, [0.0; 4], [0.0; 4], [0.0; 4]] }
+        Inputs {
+            primary,
+            secondary: [0.0; 4],
+            textures: [tex0, [0.0; 4], [0.0; 4], [0.0; 4]],
+            fog: 1.0,
+        }
     }
 
     /// One stage, its outputs, and a final stage that shows spare0.

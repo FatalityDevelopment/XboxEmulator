@@ -24,7 +24,8 @@
 | NV2A: textures (formats, swizzle, DXT, palette, addressing, filtering) | ✅ Done | Top mip level; unit 0 modulates diffuse until combiners |
 | NV2A: vertex programs | ✅ Done | Microcode layout as Cxbx/xemu decode it (verify against xemu) |
 | NV2A: register combiners | ✅ Done | Bit positions to verify against xemu's psh.c |
-| NV2A: mipmaps, texture shader modes, fog, points and lines | ⏳ | Next |
+| NV2A: mipmaps, fog, points and lines | ✅ Done | Exponential fog forms to verify against xemu |
+| NV2A: texture shader modes (dependent reads, bump mapping, cube maps) | ⏳ | |
 | Debugger engine + Console Debug Protocol server | ⏳ | For Code Designer Studio, see `codedesigner-plugin.md` |
 | NV2A PGRAPH: software renderer | ⏳ | |
 | USB, XID gamepad | ⏳ | |

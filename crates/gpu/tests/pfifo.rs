@@ -640,3 +640,83 @@ fn quad_plain(argb: u32) -> Vec<u32> {
     }
     primitive(8, &body)
 }
+
+// ---- mipmaps, fog, points, lines ----
+
+/// A 4x4 A8R8G8B8 texture with three levels: red, then green (2x2), then
+/// blue (1x1).
+fn mip_texels() -> Vec<u8> {
+    let mut t = Vec::new();
+    t.extend((0..16).flat_map(|_| 0xFFFF_0000u32.to_le_bytes()));
+    t.extend((0..4).flat_map(|_| 0xFF00_FF00u32.to_le_bytes()));
+    t.extend(0xFF00_00FFu32.to_le_bytes());
+    t
+}
+
+fn mip_draw(min_filter: u32, s1: f32) -> u32 {
+    let format = 0x06 << 8 | size(4, 4) | 3 << 16;
+    let mut w = texture_unit(format, 0x0101, min_filter << 16, 0, 0);
+    w.extend(textured_quad(0xFFFF_FFFF, s1, s1 / 2.0));
+    pixel(&draw_textured(&mip_texels(), &w), 6, 3)
+}
+
+#[test]
+fn mip_levels_follow_the_texel_density() {
+    // 4 texels over 16 pixels: magnified, level 0.
+    assert_eq!(mip_draw(3, 1.0), 0xFFFF_0000);
+    // 2 texels per pixel: level 1; 4 texels per pixel: level 2.
+    assert_eq!(mip_draw(3, 8.0), 0xFF00_FF00);
+    assert_eq!(mip_draw(3, 16.0), 0xFF00_00FF);
+}
+
+#[test]
+fn trilinear_blends_two_levels() {
+    // 2^1.5 texels per pixel: halfway between levels 1 and 2.
+    let p = mip_draw(5, 2f32.powf(1.5) * 4.0);
+    let (g, b) = ((p >> 8) & 0xFF, p & 0xFF);
+    assert!((100..=155).contains(&g) && (100..=155).contains(&b), "{p:#010x}");
+}
+
+#[test]
+fn linear_fog_mixes_in_the_fog_colour() {
+    let mut w = vec![
+        header(0, 0x029C, 1),
+        0x2601, // linear
+        header(0, 0x02A4, 2),
+        1,           // enable
+        0xFFFF_FFFF, // fog colour: white
+        header(0, 0x09C0, 2),
+        f(0.0),
+        f(1.0), // factor = the fog coordinate
+    ];
+    // Fog coordinate 0.25 (attribute 5), then a black quad.
+    w.extend([header(0, 0x1A50, 4), f(0.25), 0, 0, f(1.0)]);
+    w.extend(quad_plain(0xFF00_0000));
+    let p = pixel(&draw(&w), 3, 3) & 0xFF;
+    assert!((0xBE..=0xC0).contains(&p), "{p:#x}: 25% black over white fog");
+}
+
+#[test]
+fn points_are_squares_of_the_point_size() {
+    let mut w = vec![header(0, 0x043C, 1), 16, header(0, 0x156C, 1), 0xFFFF_0000]; // 2 pixels
+    w.extend(primitive(1, &vertex3f(5.0, 5.0)));
+    let ram = draw(&w);
+    for (x, y) in [(4, 4), (5, 4), (4, 5), (5, 5)] {
+        assert_eq!(pixel(&ram, x, y), 0xFFFF_0000, "({x}, {y})");
+    }
+    assert_eq!(pixel(&ram, 6, 5), 0);
+    assert_eq!(pixel(&ram, 3, 4), 0);
+}
+
+#[test]
+fn line_strips_draw_connected_segments() {
+    let mut body = vec![header(0, 0x156C, 1), 0xFF00_FF00];
+    for (x, y) in [(0.0, 0.5), (8.0, 0.5), (8.5, 6.0)] {
+        body.extend(vertex3f(x, y));
+    }
+    let ram = draw(&primitive(4, &body));
+    assert_eq!(pixel(&ram, 0, 0), 0xFF00_FF00);
+    assert_eq!(pixel(&ram, 7, 0), 0xFF00_FF00);
+    assert_eq!(pixel(&ram, 8, 3), 0xFF00_FF00);
+    assert_eq!(pixel(&ram, 3, 3), 0, "nothing off the line");
+}
