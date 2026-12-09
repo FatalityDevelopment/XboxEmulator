@@ -31,6 +31,8 @@ pub struct Address {
 
 /// The LPC bridge (it carries the MCPX ROM control register).
 pub const LPC: Address = Address { bus: 0, device: 1, function: 0 };
+/// The NV2A, behind the AGP bridge: its BAR0 places its registers.
+pub const NV2A: Address = Address { bus: 1, device: 0, function: 0 };
 
 struct Device {
     at: Address,
@@ -89,7 +91,25 @@ impl Pci {
             Device::new(a(0, 30, 0), 0x01B7, 0x06_04_00, none), // AGP bridge
             Device::new(a(1, 0, 0), 0x02A0, 0x03_00_00, mem(0x100_0000)), // NV2A
         ];
-        Self { address: 0, devices }
+        let mut pci = Self { address: 0, devices };
+        // The NV2A's registers start where the kernel expects them; boot
+        // code moves them (the MCPX's init table uses 0x0F000000 for a
+        // while) by writing BAR0.
+        if let Some((d, _)) = pci.find(NV2A) {
+            d.config[0x10..0x14].copy_from_slice(&crate::NV2A_BASE.to_le_bytes());
+        }
+        pci
+    }
+
+    fn find(&mut self, at: Address) -> Option<(&mut Device, usize)> {
+        self.devices.iter_mut().find(|d| d.at == at).map(|d| (d, 0))
+    }
+
+    /// Where a device's memory BAR points (its address bits).
+    #[must_use]
+    pub fn memory_bar(&self, at: Address, bar: u8) -> u32 {
+        let r = 0x10 + 4 * bar;
+        u32::from_le_bytes([0, 1, 2, 3].map(|i| self.config(at, r + i))) & !0xF
     }
 
     fn selected(&mut self) -> Option<(&mut Device, usize)> {

@@ -48,6 +48,15 @@ pub const EEPROM: u8 = 0x54;
 /// The SMC's version string, read one character per access.
 const SMC_VERSION: &[u8] = b"P01";
 
+/// The boot challenge, SMC registers 0x1C–0x1F. A retail SMC makes up four
+/// random bytes at power-on and resets the console unless the boot code
+/// answers with their hash in 0x20/0x21 within about 250 ms; only a debug
+/// kit's SMC (version "DXB") reads zeros there. A retail boot loader
+/// halts on an all-zero challenge, so ours is non-zero: fixed bytes of our
+/// own (boots stay reproducible), and the countdown is not modelled, so
+/// the answer is stored and not checked. (xboxdevwiki "PIC".)
+const SMC_CHALLENGE: [u8; 4] = [0x5A, 0x3C, 0xA7, 0x19];
+
 /// Something the SMC asked the system to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SmcRequest {
@@ -75,6 +84,7 @@ impl Smc {
         regs[0x04] = 0x06;
         regs[0x09] = 40; // CPU temperature, °C
         regs[0x0A] = 35; // board temperature, °C
+        regs[0x1C..0x20].copy_from_slice(&SMC_CHALLENGE);
         Self { version_index: 0, regs, request: None }
     }
 
@@ -92,6 +102,8 @@ impl Smc {
     fn write(&mut self, cmd: u8, v: u8) {
         match cmd {
             0x01 => self.version_index = 0,
+            // The challenge is the SMC's own.
+            0x1C..=0x1F => {}
             0x02 => {
                 self.request = match v {
                     0x01 => Some(SmcRequest::Reset),
@@ -151,6 +163,17 @@ impl SmBus {
     #[must_use]
     pub fn eeprom(&self) -> &[u8; 256] {
         &self.eeprom
+    }
+
+    /// An SMC register as last written or set (the version register's
+    /// current character for 0x01), without the side effects of an SMBus
+    /// read: for debuggers.
+    #[must_use]
+    pub fn smc_register(&self, reg: u8) -> u8 {
+        if reg == 0x01 {
+            return SMC_VERSION[self.smc.version_index % SMC_VERSION.len()];
+        }
+        self.smc.regs[usize::from(reg)]
     }
 
     /// Takes the SMC's pending power request, if any.
@@ -252,6 +275,21 @@ mod tests {
         assert_eq!(v, b"P01");
         assert_eq!(transact(&mut bus, 0x54, true, 0x34, 0, 2), 0xAB);
         assert_eq!(u16::from(bus.read(0)) & status::DONE, status::DONE);
+    }
+
+    #[test]
+    fn a_retail_smc_sets_a_boot_challenge_and_takes_the_answer() {
+        let mut bus = SmBus::new(None);
+        let challenge: Vec<u8> =
+            (0x1C..0x20).map(|r| transact(&mut bus, SMC, true, r, 0, 2)).collect();
+        assert!(challenge.iter().any(|&b| b != 0), "zeros mean a debug kit");
+        transact(&mut bus, SMC, false, 0x1C, 0, 2);
+        assert_eq!(transact(&mut bus, SMC, true, 0x1C, 0, 2), challenge[0], "read-only");
+        transact(&mut bus, SMC, false, 0x20, 0x12, 2);
+        transact(&mut bus, SMC, false, 0x21, 0x34, 2);
+        assert_eq!(transact(&mut bus, SMC, true, 0x21, 0, 2), 0x34);
+        assert_eq!(bus.smc_register(0x21), 0x34, "a debugger's peek");
+        assert_eq!(bus.smc_register(0x1C), challenge[0]);
     }
 
     #[test]

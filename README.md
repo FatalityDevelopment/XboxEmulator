@@ -36,7 +36,7 @@ cargo test --workspace
 ```sh
 xbox info <default.xbe>            # print an XBE's headers, sections and libraries
 xbox info <game.iso> [--files]     # print a disc's volume (and every file) and its default.xbe
-xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>] [--hdd <disk.img>] [--dvd <game.iso>] [--ram 64|128] [--ms N] [--screenshot out.png]
+xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>] [--hdd <disk.img|disk.qcow2>] [--dvd <game.iso>] [--ram 64|128] [--ms N] [--screenshot out.png]
              [--debug-server [ADDR:]PORT [--port-file p.json] [--paused]]   # under a debug server
                                    # boot headless from the reset vector, print the CPU state
 xbox disasm <default.xbe | file.bin> [--base A] [--start A] [--count N] [--16]

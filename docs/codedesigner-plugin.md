@@ -12,8 +12,12 @@ Code Designer Studio (`../CodeDesignerStudio`) has an Xbox pack
    `target/release/xbox.exe`.
 3. Settings → Xbox: the Flash BIOS and, for a retail or modded flash, the
    MCPX Boot ROM (`mcpx_1.0.bin`): the console starts in it, and it
-   decrypts and runs the flash. EEPROM, Hard Disk (a raw image; qcow2 is
-   not read yet) and RAM are optional. `tests/flash/demo.bin` (our own,
+   decrypts and runs the flash. EEPROM, Hard Disk (a raw image, or xemu's
+   qcow2, read-only: the console's writes stay in memory) and RAM are
+   optional. A retail kernel checks the EEPROM's signature and stops
+   with a fast red LED on a blank one, so use your console's
+   `eeprom.bin` (we cannot make a valid one: it is signed with
+   Microsoft's key). `tests/flash/demo.bin` (our own,
    built by `tools/testflash/build.py`) needs no MCPX ROM or BIOS: it sets
    up a 640×480 display and draws a moving pattern.
 4. Run and Debug → Start Emulator… → "XboxEmulator: files from Settings"
