@@ -130,6 +130,32 @@ fn the_memory_map() {
 }
 
 #[test]
+fn the_nv2a_registers_follow_its_bar0() {
+    let mut m = Machine::new(64, vec![0; FLASH], None);
+    // The MCPX's init table moves them to 0x0F000000 for a while.
+    m.io_write32(0xCF8, 0x8001_0010); // bus 1, device 0 (NV2A), BAR0
+    m.io_write32(0xCFC, 0x0F00_0000);
+    m.io_write32(0xCF8, 0x8001_0010);
+    assert_eq!(m.io_read32(0xCFC), 0x0F00_0000);
+    assert_eq!(m.read32(0x0F00_0000), 0x02A0_00A3, "the chip ID at the new base");
+    assert_eq!(m.read32(0xFD00_0000), 0, "nothing at the old one");
+    m.io_write32(0xCF8, 0x8001_0010);
+    m.io_write32(0xCFC, 0xFD00_0000);
+    assert_eq!(m.read32(0xFD00_0000), 0x02A0_00A3, "and back");
+}
+
+#[test]
+fn unhandled_accesses_are_listed_once_per_port_and_page() {
+    let mut m = Machine::new(64, vec![0; FLASH], None);
+    for a in [0xFE80_0000, 0xFE80_0004, 0xFE80_1000, 0xFE80_0008] {
+        m.read32(a);
+    }
+    m.io_read8(0x2E);
+    m.io_read8(0x2E);
+    assert_eq!(m.unhandled.first, [(false, 0xFE80_0000), (false, 0xFE80_1000), (true, 0x2E)]);
+}
+
+#[test]
 fn smbus_reads_the_smc_and_the_acpi_timer_counts() {
     let mut x = xbox(
         flash(&[

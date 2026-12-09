@@ -99,7 +99,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release -p xbox -- info default.xbe            # XBE header, certificate, sections
 cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XDVDFS files), its default.xbe
-cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--dvd game.iso] [--ms N] [--screenshot out.png]   # boot headless (--hdd-writable to let it write)
+cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--dvd game.iso] [--ms N] [--screenshot out.png]   # boot headless (--hdd: raw or qcow2; --hdd-writable lets a raw image be written)
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
 cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed

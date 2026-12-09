@@ -3,7 +3,7 @@
 
 use xbox_system::atapi::{ImageMedium, Medium};
 use xbox_system::cpu::{Seg, disassemble};
-use xbox_system::disk::FileDisk;
+use xbox_system::disk;
 use xbox_system::{CPU_HZ, Machine, Xbox};
 
 /// What to run.
@@ -58,8 +58,8 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
         machine = machine.with_eeprom(&e);
     }
     if let Some((p, writable)) = &o.hdd {
-        let disk = FileDisk::open(p, *writable).map_err(|e| format!("opening {p}: {e}"))?;
-        machine = machine.with_disk(Box::new(disk));
+        let disk = disk::open(p, *writable).map_err(|e| format!("opening {p}: {e}"))?;
+        machine = machine.with_disk(disk);
     }
     // The drive is always there; the disc is optional.
     let disc: Option<Box<dyn Medium>> = match &o.dvd {

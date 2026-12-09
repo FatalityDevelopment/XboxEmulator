@@ -24,7 +24,7 @@ use xbox_gpu::{Nv2a, REGISTERS_SIZE};
 use crate::atapi::{Atapi, Medium};
 use crate::disk::Disk;
 use crate::ide::Ide;
-use crate::pci::{LPC, LPC_ROM_CONTROL, Pci};
+use crate::pci::{self, LPC, LPC_ROM_CONTROL, Pci};
 use crate::pic::Pic;
 use crate::pit::Pit;
 use crate::smbus::SmBus;
@@ -56,7 +56,8 @@ pub struct Unhandled {
     pub memory: u64,
     /// Port reads and writes no device claims.
     pub ports: u64,
-    /// The first unhandled addresses and ports, for diagnostics.
+    /// The first 64 distinct unhandled ports and 4 KiB pages (each as
+    /// the first address touched in it), for diagnostics: (port, address).
     pub first: Vec<(bool, u32)>,
 }
 
@@ -66,6 +67,8 @@ pub struct Machine {
     flash: Vec<u8>,
     mcpx: Option<Vec<u8>>,
     mcpx_visible: bool,
+    /// Where the NV2A's registers are: its PCI BAR0.
+    nv2a_base: u32,
     /// The interrupt controllers.
     pub pic: Pic,
     /// The interval timer.
@@ -104,6 +107,7 @@ impl Machine {
             ram: vec![0; ram_mib << 20],
             flash,
             mcpx_visible: mcpx.is_some(),
+            nv2a_base: NV2A_BASE,
             mcpx,
             pic: Pic::default(),
             pit: Pit::default(),
@@ -158,6 +162,7 @@ impl Machine {
         self.pic = Pic::default();
         self.pit = Pit::default();
         self.pci = Pci::new();
+        self.nv2a_base = NV2A_BASE;
         self.gpu = Nv2a::new(self.ram.len());
     }
 
@@ -191,7 +196,9 @@ impl Machine {
         } else {
             self.unhandled.memory += 1;
         }
-        if self.unhandled.first.len() < 64 {
+        let same =
+            |&(p, a): &(bool, u32)| p == port && (if port { a == at } else { a >> 12 == at >> 12 });
+        if self.unhandled.first.len() < 64 && !self.unhandled.first.iter().any(same) {
             self.unhandled.first.push((port, at));
         }
     }
@@ -204,7 +211,7 @@ impl Machine {
             return Some(b);
         }
         let in_aperture = (APERTURE_BASE..APERTURE_END).contains(&addr);
-        let gpu = addr.wrapping_sub(NV2A_BASE) < REGISTERS_SIZE;
+        let gpu = addr.wrapping_sub(self.nv2a_base) < REGISTERS_SIZE;
         (in_aperture || gpu || addr >= FLASH_BASE).then(|| self.slow_read8(addr))
     }
 
@@ -231,12 +238,12 @@ impl Machine {
 
     /// A 32-bit access to the NV2A, if `addr` is in its registers.
     fn gpu_read32(&mut self, addr: u32) -> Option<u32> {
-        let off = addr.wrapping_sub(NV2A_BASE);
+        let off = addr.wrapping_sub(self.nv2a_base);
         (off < REGISTERS_SIZE && addr & 3 == 0).then(|| self.gpu.read32(off, self.now, &self.ram))
     }
 
     fn gpu_write32(&mut self, addr: u32, v: u32) -> bool {
-        let off = addr.wrapping_sub(NV2A_BASE);
+        let off = addr.wrapping_sub(self.nv2a_base);
         if off >= REGISTERS_SIZE || addr & 3 != 0 {
             return false;
         }
@@ -248,7 +255,7 @@ impl Machine {
     /// A byte outside RAM.
     #[inline(never)]
     fn slow_read8(&mut self, addr: u32) -> u8 {
-        let gpu = addr.wrapping_sub(NV2A_BASE);
+        let gpu = addr.wrapping_sub(self.nv2a_base);
         if gpu < REGISTERS_SIZE {
             return self.gpu.read8(gpu, self.now, &self.ram);
         }
@@ -272,7 +279,7 @@ impl Machine {
 
     #[inline(never)]
     fn slow_write8(&mut self, addr: u32, v: u8) {
-        let gpu = addr.wrapping_sub(NV2A_BASE);
+        let gpu = addr.wrapping_sub(self.nv2a_base);
         if gpu < REGISTERS_SIZE {
             self.gpu.write8(gpu, v, self.now, &mut self.ram);
             return self.update_gpu_irq();
@@ -350,6 +357,9 @@ impl Machine {
         if let Some((at, reg, value)) = self.pci.write(port, v, width) {
             if at == LPC && reg == LPC_ROM_CONTROL && value & 2 != 0 {
                 self.mcpx_visible = false;
+            }
+            if at == pci::NV2A && (0x10..0x14).contains(&reg) {
+                self.nv2a_base = self.pci.memory_bar(pci::NV2A, 0);
             }
         }
     }

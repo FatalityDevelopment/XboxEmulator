@@ -39,7 +39,7 @@ usage:
                     print an XBE's headers, or a disc image's volume (with
                     --files, every file) and its default.xbe
   xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>]
-           [--hdd <disk.img> | --hdd-writable <disk.img>] [--dvd <game.iso>]
+           [--hdd <disk.img|disk.qcow2> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
            [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
                     boot from the reset vector for N ms (default 100) and
