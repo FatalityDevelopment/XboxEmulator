@@ -28,6 +28,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
+mod combiner;
 mod display;
 mod fragment;
 mod kelvin;
