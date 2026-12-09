@@ -1,0 +1,110 @@
+//! Kelvin (class 0x97), the NV2A's 3D object: so far its colour surface
+//! setup and CLEAR_SURFACE, which is enough for a filled screen. The rest
+//! of its methods are recorded and otherwise ignored until PGRAPH's
+//! renderer lands.
+//!
+//! | Method | Name |
+//! |---|---|
+//! | 0x0194 | SET_CONTEXT_DMA_COLOR (an instance, after the puller's lookup) |
+//! | 0x0200 / 0x0204 | SET_SURFACE_CLIP_HORIZONTAL / VERTICAL: x or y \| size << 16 |
+//! | 0x0208 | SET_SURFACE_FORMAT: colour format in bits 3–0 |
+//! | 0x020C | SET_SURFACE_PITCH: colour pitch in bits 15–0 |
+//! | 0x0210 | SET_SURFACE_COLOR_OFFSET |
+//! | 0x1D90 | SET_COLOR_CLEAR_VALUE (A8R8G8B8) |
+//! | 0x1D94 | CLEAR_SURFACE: bits 7–4 select A, B, G, R |
+//! | 0x1D98 / 0x1D9C | SET_CLEAR_RECT_HORIZONTAL / VERTICAL: min \| max << 16, inclusive |
+//!
+//! Reference: nxdk's and xemu's `nv2a_regs.h` method names (names only);
+//! envytools "NV20 3D".
+
+use crate::pfifo::dma_object;
+
+/// Kelvin's class.
+pub const KELVIN: u32 = 0x97;
+
+/// Kelvin's surface and clear state.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Kelvin {
+    dma_color: u32,
+    clip_h: u32,
+    clip_v: u32,
+    format: u32,
+    pitch: u32,
+    color_offset: u32,
+    clear_value: u32,
+    clear_h: u32,
+    clear_v: u32,
+}
+
+impl Kelvin {
+    /// A method with its (translated) parameter.
+    pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8]) {
+        match method {
+            0x0194 => self.dma_color = v,
+            0x0200 => self.clip_h = v,
+            0x0204 => self.clip_v = v,
+            0x0208 => self.format = v,
+            0x020C => self.pitch = v & 0xFFFF,
+            0x0210 => self.color_offset = v,
+            0x1D90 => self.clear_value = v,
+            0x1D94 => self.clear(v, ram),
+            0x1D98 => self.clear_h = v,
+            0x1D9C => self.clear_v = v,
+            _ => {}
+        }
+    }
+
+    /// The colour surface's bytes per pixel.
+    fn bytes_per_pixel(&self) -> u32 {
+        match self.format & 0xF {
+            1..=3 => 2,
+            _ => 4,
+        }
+    }
+
+    /// CLEAR_SURFACE: fills the clear rectangle (within the clip) of the
+    /// colour surface with the clear value, in the selected channels.
+    fn clear(&self, flags: u32, ram: &mut [u8]) {
+        let channels = (flags >> 4) & 0xF; // R, G, B, A in bits 0-3
+        if channels == 0 || self.pitch == 0 {
+            return;
+        }
+        let dma = dma_object(ram, self.dma_color);
+        let span = |clip: u32, rect: u32| {
+            let (lo, size) = (clip & 0xFFFF, clip >> 16);
+            let (a, b) = (rect & 0xFFFF, rect >> 16);
+            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
+            (a.max(lo), b.min(hi))
+        };
+        let (x0, x1) = span(self.clip_h, self.clear_h);
+        let (y0, y1) = span(self.clip_v, self.clear_v);
+        let bpp = self.bytes_per_pixel();
+        let v = self.clear_value;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let off = self.color_offset + y * self.pitch + x * bpp;
+                if off.saturating_add(bpp - 1) > dma.limit {
+                    continue;
+                }
+                let at = dma.base.wrapping_add(off) as usize;
+                let Some(px) = ram.get_mut(at..at + bpp as usize) else { continue };
+                if bpp == 4 {
+                    // Bytes B, G, R, A against channel bits B=2, G=1, R=0, A=3.
+                    for (i, bit) in [(0, 2), (1, 1), (2, 0), (3, 3)] {
+                        if channels & (1 << bit) != 0 {
+                            px[i] = (v >> (8 * i)) as u8;
+                        }
+                    }
+                } else {
+                    let (r, g, b) = ((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+                    let p = if self.format & 0xF == 3 {
+                        (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
+                    } else {
+                        (r >> 3) << 10 | (g >> 3) << 5 | b >> 3
+                    };
+                    px.copy_from_slice(&(p as u16).to_le_bytes());
+                }
+            }
+        }
+    }
+}

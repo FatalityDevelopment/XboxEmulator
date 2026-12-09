@@ -19,9 +19,9 @@ An original Xbox emulator written in Rust. The crates (see
   thermometer), the IDE channel with the hard disk (PIO, bus-master DMA,
   the security lock) and the ATAPI DVD drive, and the run loop.
 - `crates/gpu` ✱ — `xbox-gpu`: the NV2A: PMC, PTIMER, PCRTC (vblank,
-  scan-out), PRAMDAC, PFB, PRAMIN and the VGA CRTC, screenshots; later
-  PFIFO and the push buffer, PGRAPH with a software renderer, then a GPU
-  backend.
+  scan-out), PRAMDAC, PFB, PRAMIN and the VGA CRTC, screenshots, PFIFO
+  (the push buffer, RAMHT, object binding) and Kelvin's surface clear;
+  later PGRAPH's software renderer, then a GPU backend.
 - `crates/apu` — `xbox-apu`: the MCPX APU (voice processor, GP/EP DSPs)
   and AC'97.
 - `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.

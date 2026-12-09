@@ -18,7 +18,8 @@
 | IDE: DVD drive (ATAPI) | ✅ Done | Security check reported as passed; `--dvd` |
 | FATX | ⏳ | Browsing and formatting hard disk images |
 | NV2A: PMC, PTIMER, PCRTC, scan-out, screenshots | ✅ Done | `xbox run --screenshot` |
-| NV2A: PFIFO and the push buffer | ⏳ | Next: what draws the boot animation |
+| NV2A: PFIFO and the push buffer | ✅ Done | RAMHT binding; Kelvin's surface clear draws |
+| NV2A: PGRAPH renderer (Kelvin: vertices, combiners, textures) | ⏳ | Next: the boot animation |
 | Debugger engine + Console Debug Protocol server | ⏳ | For Code Designer Studio, see `codedesigner-plugin.md` |
 | NV2A PGRAPH: software renderer | ⏳ | |
 | USB, XID gamepad | ⏳ | |

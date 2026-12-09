@@ -6,15 +6,16 @@
 //! |---|---|
 //! | `0x00_0000` | PMC: chip ID, master interrupt status and enable |
 //! | `0x00_1000` | PBUS |
-//! | `0x00_2000` | PFIFO (the push buffer: not yet) |
+//! | `0x00_2000` | PFIFO: the push buffer, RAMHT, the puller |
 //! | `0x00_9000` | PTIMER |
 //! | `0x0C_0000` | PRMVIO (VGA sequencer and graphics registers) |
 //! | `0x10_0000` | PFB: memory configuration |
-//! | `0x40_0000` | PGRAPH (not yet) |
+//! | `0x40_0000` | PGRAPH (methods reach Kelvin; the renderer is not yet) |
 //! | `0x60_0000` | PCRTC: interrupts, framebuffer start |
 //! | `0x60_1000` | PRMCIO: VGA CRTC registers (index 0x3D4, data 0x3D5) |
 //! | `0x68_0000` | PRAMDAC: PLLs |
 //! | `0x70_0000` | PRAMIN: 1 MiB of instance memory |
+//! | `0x80_0000` | USER: channel 0's PUT, GET and REF |
 //!
 //! Registers without behaviour yet are plain storage, so the kernel reads
 //! back what it wrote. PRAMIN is the last megabyte of RAM (the NV2A has no
@@ -25,11 +26,21 @@
 //! Reference: envytools (rnndb) for the NV20 register names; xboxdevwiki
 //! "NV2A".
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 mod display;
+mod kelvin;
+mod pfifo;
 
 pub use display::{Mode, Picture};
+pub use kelvin::KELVIN;
+pub use pfifo::{DmaObject, Method, dma_object};
+
+use kelvin::Kelvin;
+use pfifo::Pfifo;
+
+/// How many recent methods the chip remembers (for diagnostics).
+const METHOD_LOG: usize = 4096;
 
 /// The size of BAR0.
 pub const REGISTERS_SIZE: u32 = 0x100_0000;
@@ -102,6 +113,10 @@ pub struct Nv2a {
     crtc_index: u8,
     crtc: [u8; 256],
     ram_size: u32,
+    pfifo: Pfifo,
+    kelvin: Kelvin,
+    methods: VecDeque<Method>,
+    method_count: u64,
 }
 
 impl Nv2a {
@@ -126,6 +141,10 @@ impl Nv2a {
             crtc_index: 0,
             crtc: [0; 256],
             ram_size: ram_size as u32,
+            pfifo: Pfifo::default(),
+            kelvin: Kelvin::default(),
+            methods: VecDeque::new(),
+            method_count: 0,
         }
     }
 
@@ -212,6 +231,15 @@ impl Nv2a {
             reg::PCRTC_INTR_EN_0 => self.pcrtc_intr_en,
             reg::PCRTC_START => self.start,
             reg::PRAMDAC_NVPLL => self.nvpll,
+            pfifo::reg::RAMHT => self.pfifo.ramht,
+            pfifo::reg::CACHE1_PUSH0 => self.pfifo.push0,
+            pfifo::reg::CACHE1_PUSH1 => self.pfifo.push1,
+            pfifo::reg::CACHE1_DMA_PUSH => self.pfifo.dma_push,
+            pfifo::reg::CACHE1_DMA_INSTANCE => self.pfifo.dma_instance >> 4,
+            pfifo::reg::CACHE1_DMA_PUT | pfifo::reg::USER_PUT => self.pfifo.put,
+            pfifo::reg::CACHE1_DMA_GET | pfifo::reg::USER_GET => self.pfifo.get,
+            pfifo::reg::CACHE1_REF | pfifo::reg::USER_REF => self.pfifo.reference,
+            pfifo::reg::CACHE1_DMA_SUBROUTINE => self.pfifo.subroutine.map_or(0, |r| r | 1),
             // The dword at 0x3D4: the index in byte 0, its data in byte 1.
             reg::PRMCIO_CRX => {
                 u32::from(self.crtc_index) | u32::from(self.crtc[usize::from(self.crtc_index)]) << 8
@@ -261,6 +289,17 @@ impl Nv2a {
                 self.rebase(now);
                 self.nvpll = v;
             }
+            pfifo::reg::RAMHT => self.pfifo.ramht = v,
+            pfifo::reg::CACHE1_PUSH0 => self.pfifo.push0 = v,
+            pfifo::reg::CACHE1_PUSH1 => self.pfifo.push1 = v,
+            pfifo::reg::CACHE1_DMA_PUSH => self.pfifo.dma_push = v,
+            pfifo::reg::CACHE1_DMA_INSTANCE => self.pfifo.dma_instance = (v & 0xFFFF) << 4,
+            pfifo::reg::CACHE1_DMA_PUT | pfifo::reg::USER_PUT => {
+                self.pfifo.put = v & !3;
+                self.push(ram);
+            }
+            pfifo::reg::CACHE1_DMA_GET => self.pfifo.get = v & !3,
+            pfifo::reg::CACHE1_REF => self.pfifo.reference = v,
             reg::PRMCIO_CRX => {
                 self.crtc_index = v as u8;
                 self.crtc[usize::from(self.crtc_index)] = (v >> 8) as u8;
@@ -303,6 +342,51 @@ impl Nv2a {
     /// PRAMIN's place in RAM: the last megabyte.
     fn pramin(&self, offset: u32, ram_len: usize) -> usize {
         ram_len.saturating_sub(PRAMIN_SIZE) + (offset - reg::PRAMIN) as usize
+    }
+
+    /// The most recent methods the puller delivered (oldest first), and
+    /// how many there have been in all.
+    #[must_use]
+    pub fn methods(&self) -> (&VecDeque<Method>, u64) {
+        (&self.methods, self.method_count)
+    }
+
+    /// Runs the push buffer up to PUT and hands the methods out.
+    fn push(&mut self, ram: &mut [u8]) {
+        let Self { pfifo, kelvin, methods, method_count, .. } = self;
+        pfifo.run(ram, |fifo, ram, m| {
+            let sub = usize::from(m.subchannel);
+            match m.method {
+                // Bind an object to the subchannel.
+                0x0000 => {
+                    if let Some(instance) = fifo.lookup(ram, m.param) {
+                        let class = pfifo::ramin(ram, instance) & 0xFF;
+                        fifo.bound[sub] = (m.param, class, instance);
+                    }
+                }
+                // SET_REFERENCE.
+                0x0050 => fifo.reference = m.param,
+                // Other PFIFO methods (semaphores): not yet.
+                0x0004..=0x00FC => {}
+                _ => {
+                    let class = fifo.bound[sub].1;
+                    // Context methods carry object handles.
+                    let param = if (0x0180..0x0200).contains(&m.method) {
+                        fifo.lookup(ram, m.param).unwrap_or(0)
+                    } else {
+                        m.param
+                    };
+                    if methods.len() == METHOD_LOG {
+                        methods.pop_front();
+                    }
+                    methods.push_back(Method { class, param, ..m });
+                    *method_count += 1;
+                    if class == KELVIN {
+                        kelvin.method(m.method, param, ram);
+                    }
+                }
+            }
+        });
     }
 
     /// A VGA CRTC register.
