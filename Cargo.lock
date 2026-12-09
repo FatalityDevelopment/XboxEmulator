@@ -25,6 +25,7 @@ name = "xbox-system"
 version = "0.1.0"
 dependencies = [
  "xbox-cpu",
+ "xbox-disc",
 ]
 
 [[package]]

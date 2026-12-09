@@ -19,6 +19,7 @@
 
 use xbox_cpu::Bus;
 
+use crate::atapi::{Atapi, Medium};
 use crate::disk::Disk;
 use crate::ide::Ide;
 use crate::pci::{LPC, LPC_ROM_CONTROL, Pci};
@@ -102,7 +103,7 @@ impl Machine {
             pit: Pit::default(),
             pci: Pci::new(),
             smbus: SmBus::new(None),
-            ide: Ide::new(None),
+            ide: Ide::new(None, None),
             cmos,
             cmos_index: 0,
             port_b: 0,
@@ -123,7 +124,14 @@ impl Machine {
     /// Attaches a hard disk to the IDE master.
     #[must_use]
     pub fn with_disk(mut self, disk: Box<dyn Disk>) -> Self {
-        self.ide = Ide::new(Some(disk));
+        self.ide.set_disk(disk);
+        self
+    }
+
+    /// Puts a DVD drive with this disc (or none) on the IDE slave.
+    #[must_use]
+    pub fn with_dvd(mut self, medium: Option<Box<dyn Medium>>) -> Self {
+        self.ide.set_dvd(Atapi::new(medium));
         self
     }
 

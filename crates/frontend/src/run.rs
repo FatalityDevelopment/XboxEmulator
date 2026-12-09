@@ -1,6 +1,7 @@
 //! `xbox run`: boots a flash image (and the MCPX ROM, if given) headless
 //! for a while and reports where the CPU got to.
 
+use xbox_system::atapi::{ImageMedium, Medium};
 use xbox_system::cpu::{Seg, disassemble};
 use xbox_system::disk::FileDisk;
 use xbox_system::{CPU_HZ, Machine, Xbox};
@@ -16,6 +17,8 @@ pub(crate) struct Options {
     pub(crate) eeprom: Option<String>,
     /// A raw hard disk image, and whether the guest may write it.
     pub(crate) hdd: Option<(String, bool)>,
+    /// A disc image (XISO or redump) in the DVD drive.
+    pub(crate) dvd: Option<String>,
     /// RAM in MiB (64, or 128 for a development kit).
     pub(crate) ram: usize,
     /// How long to run, in milliseconds of console time.
@@ -50,6 +53,12 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
         let disk = FileDisk::open(p, *writable).map_err(|e| format!("opening {p}: {e}"))?;
         machine = machine.with_disk(Box::new(disk));
     }
+    // The drive is always there; the disc is optional.
+    let disc: Option<Box<dyn Medium>> = match &o.dvd {
+        Some(p) => Some(Box::new(ImageMedium::open(p)?)),
+        None => None,
+    };
+    machine = machine.with_dvd(disc);
     let mut x = Xbox::new(machine);
     let result = x.run(o.ms * (CPU_HZ / 1000));
     report(&mut x);

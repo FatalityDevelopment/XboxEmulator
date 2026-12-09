@@ -31,7 +31,8 @@ usage:
                     print an XBE's headers, or a disc image's volume (with
                     --files, every file) and its default.xbe
   xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>]
-           [--hdd <disk.img> | --hdd-writable <disk.img>] [--ram 64|128] [--ms N]
+           [--hdd <disk.img> | --hdd-writable <disk.img>] [--dvd <game.iso>]
+           [--ram 64|128] [--ms N]
                     boot from the reset vector for N ms (default 100) and
                     print the CPU state, POST codes and unhandled accesses
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
@@ -67,6 +68,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 mcpx: None,
                 eeprom: None,
                 hdd: None,
+                dvd: None,
                 ram: 64,
                 ms: 100,
             };
@@ -78,6 +80,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--eeprom" => o.eeprom = Some(value()?),
                     "--hdd" => o.hdd = Some((value()?, false)),
                     "--hdd-writable" => o.hdd = Some((value()?, true)),
+                    "--dvd" => o.dvd = Some(value()?),
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,
