@@ -1,4 +1,4 @@
-﻿//! Xbox game disc images and their file system, XDVDFS.
+//! Xbox game disc images and their file system, XDVDFS.
 //!
 //! An Xbox game disc (XGD) has a small DVD-video partition at the start
 //! and the game partition after it. Images come either as the whole disc
