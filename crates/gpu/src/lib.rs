@@ -10,7 +10,7 @@
 //! | `0x00_9000` | PTIMER |
 //! | `0x0C_0000` | PRMVIO (VGA sequencer and graphics registers) |
 //! | `0x10_0000` | PFB: memory configuration |
-//! | `0x40_0000` | PGRAPH (methods reach Kelvin; the renderer is not yet) |
+//! | `0x40_0000` | PGRAPH (Kelvin's methods: surface clears and triangles) |
 //! | `0x60_0000` | PCRTC: interrupts, framebuffer start |
 //! | `0x60_1000` | PRMCIO: VGA CRTC registers (index 0x3D4, data 0x3D5) |
 //! | `0x68_0000` | PRAMDAC: PLLs |
@@ -31,6 +31,7 @@ use std::collections::{HashMap, VecDeque};
 mod display;
 mod kelvin;
 mod pfifo;
+mod pgraph;
 
 pub use display::{Mode, Picture};
 pub use kelvin::KELVIN;
