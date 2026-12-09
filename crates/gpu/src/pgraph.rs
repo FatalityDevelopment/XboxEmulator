@@ -17,8 +17,8 @@
 //! perspective correction; oD0 and oT0–oT3 give the colour and texture
 //! coordinates.
 //!
-//! Rasterization: triangles only (points and lines are recorded and
-//! skipped), with face culling, edge functions and the top-left fill rule,
+//! Rasterization: triangles, points (squares of the point size, 0x043C in
+//! eighths) and one-pixel lines (strips and loops too), with face culling, edge functions and the top-left fill rule,
 //! pixel centres at +0.5. The diffuse colour is interpolated perspective
 //! correctly (through 1/w); depth linearly in screen space, in depth
 //! buffer units as the Xbox's D3D composite matrix produces them, clamped
@@ -30,7 +30,11 @@
 //! enabled texture unit is sampled and the register combiners
 //! ([`crate::combiner`]) make the fragment's colour; until a driver
 //! programs them, an enabled unit 0 modulates the diffuse colour (the D3D
-//! default stage).
+//! default stage). Texture levels of detail come from the coordinates'
+//! change across neighbouring pixel centres. Fog (0x029C mode, 0x02A4
+//! enable, 0x09C0 parameters) turns the interpolated fog coordinate into a
+//! factor the combiners read as the fog register's alpha; the unprogrammed
+//! path mixes the fog colour in itself.
 //!
 //! Culling (0x0308 enable, 0x039C face, 0x03A0 front face: 0x900 CW, 0x901
 //! CCW) judges winding in y-down screen space; check the convention
@@ -50,12 +54,17 @@ pub(crate) mod attr {
     pub(crate) const POSITION: usize = 0;
     pub(crate) const DIFFUSE: usize = 3;
     pub(crate) const SPECULAR: usize = 4;
+    pub(crate) const FOG: usize = 5;
     pub(crate) const TEXTURE0: usize = 9;
     pub(crate) const COUNT: usize = 16;
 }
 
 /// Primitive types (SET_BEGIN_END).
 mod prim {
+    pub(super) const POINTS: u32 = 1;
+    pub(super) const LINES: u32 = 2;
+    pub(super) const LINE_LOOP: u32 = 3;
+    pub(super) const LINE_STRIP: u32 = 4;
     pub(super) const TRIANGLES: u32 = 5;
     pub(super) const TRIANGLE_STRIP: u32 = 6;
     pub(super) const TRIANGLE_FAN: u32 = 7;
@@ -78,6 +87,8 @@ pub(crate) struct Vertex {
     pub(crate) specular: [f32; 4],
     /// Texture coordinates (s, t) per unit.
     pub(crate) tex: [[f32; 2]; UNITS],
+    /// The fog coordinate.
+    pub(crate) fog: f32,
 }
 
 /// Where and how to draw: the colour surface.
@@ -175,6 +186,10 @@ pub(crate) struct Geometry {
     units: [Unit; UNITS],
     /// The texture context DMA objects A and B.
     pub(crate) dma_texture: [u32; 2],
+    fog_enabled: bool,
+    fog_mode: u32,
+    fog_params: [f32; 3],
+    point_size: f32,
     cull: bool,
     cull_face: u32,
     front_face: u32,
@@ -205,6 +220,10 @@ impl Default for Geometry {
             program: VertexProgram::default(),
             units: [Unit::default(); UNITS],
             dma_texture: [0; 2],
+            fog_enabled: false,
+            fog_mode: 0x2601,
+            fog_params: [0.0, 0.0, 0.0],
+            point_size: 1.0,
             cull: false,
             cull_face: 0x405,
             front_face: 0x901,
@@ -240,6 +259,10 @@ impl Geometry {
                 let unit = ((method - 0x1B00) / 0x40) as usize;
                 self.units[unit].write((method - 0x1B00) % 0x40, v);
             }
+            0x029C => self.fog_mode = v,
+            0x02A4 => self.fog_enabled = v != 0,
+            0x09C0..=0x09C8 => self.fog_params[((method - 0x09C0) / 4) as usize] = f,
+            0x043C => self.point_size = (v as f32 / 8.0).max(1.0),
             0x0308 => self.cull = v != 0,
             0x039C => self.cull_face = v,
             0x03A0 => self.front_face = v,
@@ -322,6 +345,7 @@ impl Geometry {
                 w_inv,
                 color: out[attr::DIFFUSE],
                 specular: out[attr::SPECULAR],
+                fog: out[attr::FOG][0],
                 tex: std::array::from_fn(|u| {
                     let t = out[attr::TEXTURE0 + u];
                     [t[0], t[1]]
@@ -340,6 +364,7 @@ impl Geometry {
                 w_inv: 1.0 / w,
                 color: self.attrs[attr::DIFFUSE],
                 specular: self.attrs[attr::SPECULAR],
+                fog: self.attrs[attr::FOG][0],
                 tex: std::array::from_fn(|u| {
                     let t = self.attrs[attr::TEXTURE0 + u];
                     [t[0], t[1]]
@@ -459,27 +484,77 @@ impl Geometry {
             self.decode_inline();
         }
         let vs = std::mem::take(&mut self.vertices);
-        let tris: Vec<[usize; 3]> = match self.primitive {
-            prim::TRIANGLES => (0..vs.len() / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
-            prim::TRIANGLE_STRIP => (2..vs.len())
-                .map(|i| if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] })
-                .collect(),
-            prim::TRIANGLE_FAN | prim::POLYGON => (2..vs.len()).map(|i| [0, i - 1, i]).collect(),
-            prim::QUADS => (0..vs.len() / 4)
-                .flat_map(|q| [[4 * q, 4 * q + 1, 4 * q + 2], [4 * q, 4 * q + 2, 4 * q + 3]])
-                .collect(),
-            prim::QUAD_STRIP => (0..vs.len().saturating_sub(2) / 2)
-                .flat_map(|q| {
-                    let b = 2 * q;
-                    [[b, b + 1, b + 3], [b, b + 3, b + 2]]
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
-        for [a, b, c] in tris {
-            self.triangle(&vs[a], &vs[b], &vs[c], ram, surface);
+        let n = vs.len();
+        match self.primitive {
+            prim::POINTS => {
+                for v in &vs {
+                    self.point(v, ram, surface);
+                }
+            }
+            prim::LINES | prim::LINE_STRIP | prim::LINE_LOOP => {
+                let mut segments: Vec<(usize, usize)> = if self.primitive == prim::LINES {
+                    (0..n / 2).map(|i| (2 * i, 2 * i + 1)).collect()
+                } else {
+                    (1..n).map(|i| (i - 1, i)).collect()
+                };
+                if self.primitive == prim::LINE_LOOP && n > 2 {
+                    segments.push((n - 1, 0));
+                }
+                for (a, b) in segments {
+                    self.line(&vs[a], &vs[b], ram, surface);
+                }
+            }
+            _ => {
+                let tris: Vec<[usize; 3]> = match self.primitive {
+                    prim::TRIANGLES => (0..n / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
+                    prim::TRIANGLE_STRIP => (2..n)
+                        .map(|i| if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] })
+                        .collect(),
+                    prim::TRIANGLE_FAN | prim::POLYGON => (2..n).map(|i| [0, i - 1, i]).collect(),
+                    prim::QUADS => (0..n / 4)
+                        .flat_map(|q| {
+                            [[4 * q, 4 * q + 1, 4 * q + 2], [4 * q, 4 * q + 2, 4 * q + 3]]
+                        })
+                        .collect(),
+                    prim::QUAD_STRIP => (0..n.saturating_sub(2) / 2)
+                        .flat_map(|q| {
+                            let b = 2 * q;
+                            [[b, b + 1, b + 3], [b, b + 3, b + 2]]
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                for [a, b, c] in tris {
+                    self.triangle(&vs[a], &vs[b], &vs[c], ram, surface);
+                }
+            }
         }
         self.primitive = 0;
+    }
+}
+
+/// A fragment's interpolated values.
+#[derive(Debug, Clone, Copy)]
+struct Frag {
+    color: [f32; 4],
+    specular: [f32; 4],
+    tex: [[f32; 2]; UNITS],
+    /// The level of detail per unit (0 for points and lines).
+    lod: [f32; UNITS],
+    fog: f32,
+    z: f32,
+}
+
+/// The values at weights (w0, w1, w2) of three vertices.
+fn blend3(v: [&Vertex; 3], w: [f32; 3]) -> Frag {
+    let mix = |f: &dyn Fn(&Vertex) -> f32| f(v[0]) * w[0] + f(v[1]) * w[1] + f(v[2]) * w[2];
+    Frag {
+        color: std::array::from_fn(|i| mix(&|x| x.color[i])),
+        specular: std::array::from_fn(|i| mix(&|x| x.specular[i])),
+        tex: std::array::from_fn(|u| [mix(&|x| x.tex[u][0]), mix(&|x| x.tex[u][1])]),
+        lod: [0.0; UNITS],
+        fog: mix(&|x| x.fog),
+        z: 0.0,
     }
 }
 
@@ -516,61 +591,141 @@ impl Geometry {
         // only for top and left edges.
         let top_left = |p: &Vertex, q: &Vertex| (p.y == q.y && q.x < p.x) || q.y < p.y;
         let inside = |w: f32, p: &Vertex, q: &Vertex| w > 0.0 || (w == 0.0 && top_left(p, q));
-        let z_max = self.clip_max.unwrap_or(s.depth_max() as f32);
+        // Screen-space and perspective-correct weights at a point.
+        let weights = |px: f32, py: f32| {
+            let l =
+                [edge(b, c, px, py) / area, edge(c, a, px, py) / area, edge(a, b, px, py) / area];
+            let q = l[0] * a.w_inv + l[1] * b.w_inv + l[2] * c.w_inv;
+            let p = if q != 0.0 {
+                [l[0] * a.w_inv / q, l[1] * b.w_inv / q, l[2] * c.w_inv / q]
+            } else {
+                l
+            };
+            (l, p)
+        };
         for y in min_y..=max_y {
             for x in min_x..=max_x {
                 let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                let w0 = edge(b, c, px, py);
-                let w1 = edge(c, a, px, py);
-                let w2 = edge(a, b, px, py);
-                if !(inside(w0, b, c) && inside(w1, c, a) && inside(w2, a, b)) {
+                if !(inside(edge(b, c, px, py), b, c)
+                    && inside(edge(c, a, px, py), c, a)
+                    && inside(edge(a, b, px, py), a, b))
+                {
                     continue;
                 }
-                let (l0, l1, l2) = (w0 / area, w1 / area, w2 / area);
-                // Perspective-correct weights for the colour.
-                let q = l0 * a.w_inv + l1 * b.w_inv + l2 * c.w_inv;
-                let (p0, p1, p2) = if q != 0.0 {
-                    (l0 * a.w_inv / q, l1 * b.w_inv / q, l2 * c.w_inv / q)
-                } else {
-                    (l0, l1, l2)
-                };
-                let mut color: [f32; 4] =
-                    std::array::from_fn(|i| a.color[i] * p0 + b.color[i] * p1 + c.color[i] * p2);
-                let lerp = |f: &dyn Fn(&Vertex) -> f32| f(a) * p0 + f(b) * p1 + f(c) * p2;
-                let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
+                let (l, p) = weights(px, py);
+                let mut f = blend3([a, b, c], p);
+                f.z = a.z * l[0] + b.z * l[1] + c.z * l[2];
+                // The level of detail from the coordinates one pixel across
+                // and one down.
+                let (_, px1) = weights(px + 1.0, py);
+                let (_, py1) = weights(px, py + 1.0);
+                let (fx, fy) = (blend3([a, b, c], px1), blend3([a, b, c], py1));
+                for u in 0..UNITS {
                     if self.units[u].enabled() {
-                        let (s0, t0) = (lerp(&|v| v.tex[u][0]), lerp(&|v| v.tex[u][1]));
-                        self.units[u].sample(ram, self.dma_texture, s0, t0)
-                    } else {
-                        [0.0, 0.0, 0.0, 1.0]
-                    }
-                });
-                if self.combiners.programmed {
-                    let specular = std::array::from_fn(|i| lerp(&|v| v.specular[i]));
-                    color = self.combiners.run(&Inputs {
-                        primary: color,
-                        secondary: specular,
-                        textures,
-                    });
-                } else if self.units[0].enabled() {
-                    for (c, t) in color.iter_mut().zip(textures[0]) {
-                        *c *= t;
+                        let (w, h) = self.units[u].scale();
+                        let d = |g: &Frag| {
+                            ((g.tex[u][0] - f.tex[u][0]) * w).hypot((g.tex[u][1] - f.tex[u][1]) * h)
+                        };
+                        f.lod[u] = d(&fx).max(d(&fy)).max(1e-12).log2();
                     }
                 }
-                let z = (a.z * l0 + b.z * l1 + c.z * l2).clamp(self.clip_min, z_max).round() as u32;
-                let zeta = s.read_zeta(ram, x, y);
-                let out = self.fragment.test(color, z, zeta);
-                if out.depth.is_some() || out.stencil.is_some() {
-                    s.write_zeta(ram, x, y, out.depth, out.stencil);
-                }
-                let Some(src) = out.color else { continue };
-                let dst = read_pixel(ram, s, x, y);
-                let blended = self.fragment.blend(src, dst);
-                let writes = self.fragment.writes();
-                let color = std::array::from_fn(|i| if writes[i] { blended[i] } else { dst[i] });
-                write_pixel(ram, s, x, y, color);
+                self.shade(x, y, &f, ram, s);
             }
         }
+    }
+
+    /// Draws a point as a square of the point size around its vertex.
+    fn point(&self, v: &Vertex, ram: &mut [u8], s: &Surface) {
+        let half = self.point_size / 2.0;
+        let (x0, x1) = ((v.x - half).round() as i32, (v.x + half).round() as i32 - 1);
+        let (y0, y1) = ((v.y - half).round() as i32, (v.y + half).round() as i32 - 1);
+        let mut f = blend3([v, v, v], [1.0, 0.0, 0.0]);
+        f.z = v.z;
+        for y in y0.max(s.y0)..=y1.min(s.y1) {
+            for x in x0.max(s.x0)..=x1.min(s.x1) {
+                self.shade(x, y, &f, ram, s);
+            }
+        }
+    }
+
+    /// Draws a one-pixel line from `a` to `b` (the end pixel excluded, so
+    /// strips do not draw shared ends twice).
+    fn line(&self, a: &Vertex, b: &Vertex, ram: &mut [u8], s: &Surface) {
+        let (dx, dy) = (b.x - a.x, b.y - a.y);
+        let steps = dx.abs().max(dy.abs()).round() as i32;
+        for i in 0..steps {
+            let t = (i as f32 + 0.5) / steps as f32;
+            let (x, y) = ((a.x + dx * t).floor() as i32, (a.y + dy * t).floor() as i32);
+            if x < s.x0 || x > s.x1 || y < s.y0 || y > s.y1 {
+                continue;
+            }
+            // Perspective-correct weight along the line.
+            let q = (1.0 - t) * a.w_inv + t * b.w_inv;
+            let pt = if q != 0.0 { t * b.w_inv / q } else { t };
+            let mut f = blend3([a, b, a], [1.0 - pt, pt, 0.0]);
+            f.z = a.z + (b.z - a.z) * t;
+            self.shade(x, y, &f, ram, s);
+        }
+    }
+
+    /// The fog factor (1 = no fog) of a fog coordinate. Linear is
+    /// p0 + c × p1; the exponential modes are exp2 of that (squared for
+    /// EXP2); the _ABS modes use |c|. Check the exponential forms against
+    /// xemu.
+    fn fog_factor(&self, c: f32) -> f32 {
+        let c = if matches!(self.fog_mode, 0x802..=0x804) { c.abs() } else { c };
+        let x = self.fog_params[0] + c * self.fog_params[1];
+        let f = match self.fog_mode {
+            0x800 | 0x802 => x.exp2(),
+            0x801 | 0x803 => (-(x * x)).exp2(),
+            _ => x,
+        };
+        f.clamp(0.0, 1.0)
+    }
+
+    /// Shades one fragment: textures, fog, the combiners, then the tests,
+    /// blending and the write.
+    fn shade(&self, x: i32, y: i32, f: &Frag, ram: &mut [u8], s: &Surface) {
+        let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
+            if self.units[u].enabled() {
+                self.units[u].sample(ram, self.dma_texture, f.tex[u][0], f.tex[u][1], f.lod[u])
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        });
+        let fog = if self.fog_enabled { self.fog_factor(f.fog) } else { 1.0 };
+        let mut color = f.color;
+        if self.combiners.programmed {
+            color = self.combiners.run(&Inputs {
+                primary: color,
+                secondary: f.specular,
+                textures,
+                fog,
+            });
+        } else {
+            if self.units[0].enabled() {
+                for (c, t) in color.iter_mut().zip(textures[0]) {
+                    *c *= t;
+                }
+            }
+            let fog_color = self.combiners.fog_color();
+            for i in 0..3 {
+                color[i] = fog_color[i] + (color[i] - fog_color[i]) * fog;
+            }
+        }
+        let z_max = self.clip_max.unwrap_or(s.depth_max() as f32);
+        let z = f.z.clamp(self.clip_min, z_max).round() as u32;
+        let zeta = s.read_zeta(ram, x, y);
+        let out = self.fragment.test(color, z, zeta);
+        if out.depth.is_some() || out.stencil.is_some() {
+            s.write_zeta(ram, x, y, out.depth, out.stencil);
+        }
+        let Some(src) = out.color else { return };
+        let dst = read_pixel(ram, s, x, y);
+        let blended = self.fragment.blend(src, dst);
+        let writes = self.fragment.writes();
+        let color = std::array::from_fn(|i| if writes[i] { blended[i] } else { dst[i] });
+        write_pixel(ram, s, x, y, color);
     }
 }
 
