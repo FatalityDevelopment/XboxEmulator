@@ -103,6 +103,9 @@ pub(crate) struct Pfifo {
     pub(crate) subroutine: Option<u32>,
     /// Subchannel → (handle, class, instance).
     pub(crate) bound: [(u32, u32, u32); 8],
+    /// The method run in progress: (subchannel, method, words left,
+    /// incrementing). Kept here so a stall between its words loses nothing.
+    pub(crate) run: Option<(u8, u32, u32, bool)>,
 }
 
 impl Pfifo {
@@ -145,20 +148,20 @@ impl Pfifo {
         self.push0 & 1 != 0 && self.dma_push & 1 != 0
     }
 
-    /// Runs the push buffer from GET to PUT, delivering methods.
+    /// Runs the push buffer from GET to PUT, delivering methods, until
+    /// `deliver` asks to stop (PGRAPH stalled: a trap, a flip): GET then
+    /// points after the method that stalled it.
     pub(crate) fn run(
         &mut self,
         ram: &mut [u8],
         pramin: &[u8],
-        mut deliver: impl FnMut(&mut Self, &mut [u8], Method),
+        mut deliver: impl FnMut(&mut Self, &mut [u8], Method) -> bool,
     ) {
         if !self.enabled() {
             return;
         }
         let dma = dma_object(pramin, self.dma_instance);
         let mut budget = BUDGET;
-        // The current method run: (subchannel, method, remaining, increment).
-        let mut run: Option<(u8, u32, u32, bool)> = None;
         while self.get != self.put && budget > 0 {
             budget -= 1;
             if self.get > dma.limit {
@@ -168,11 +171,13 @@ impl Pfifo {
             let Some(b) = ram.get(at..at + 4) else { break };
             let word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             self.get = self.get.wrapping_add(4);
-            if let Some((sub, method, left, inc)) = run {
-                let class = self.bound[usize::from(sub)].1;
-                deliver(self, ram, Method { subchannel: sub, class, method, param: word });
-                run =
+            if let Some((sub, method, left, inc)) = self.run {
+                self.run =
                     (left > 1).then(|| (sub, if inc { method + 4 } else { method }, left - 1, inc));
+                let class = self.bound[usize::from(sub)].1;
+                if deliver(self, ram, Method { subchannel: sub, class, method, param: word }) {
+                    return;
+                }
                 continue;
             }
             if word & 0xE000_0003 == 0x2000_0000 {
@@ -192,7 +197,7 @@ impl Pfifo {
                 let method = word & 0x1FFC;
                 let inc = word & 0x4000_0000 == 0;
                 if count > 0 {
-                    run = Some((sub, method, count, inc));
+                    self.run = Some((sub, method, count, inc));
                 }
             }
             // Anything else is not a valid command: skipped.

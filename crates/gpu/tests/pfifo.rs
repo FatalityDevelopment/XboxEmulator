@@ -92,6 +92,87 @@ fn binds_kelvin_and_clears_a_rectangle() {
 }
 
 #[test]
+fn a_swizzled_surface_is_written_in_morton_order() {
+    let (mut gpu, mut ram) = setup();
+    let words = [
+        header(0, 0x0000, 1),
+        1,
+        header(0, 0x0194, 1),
+        2,
+        header(0, 0x0200, 5),
+        16 << 16,
+        8 << 16,
+        0x8 | 2 << 8 | 4 << 16 | 3 << 24, // A8R8G8B8, swizzled, 16x8
+        0,                                // the pitch is not used
+        SURFACE as u32,
+        header(0, 0x1D90, 1),
+        0xFF11_2233,
+        header(0, 0x1D98, 2),
+        3 | 3 << 16, // x 3
+        2 | 2 << 16, // y 2
+        header(0, 0x1D94, 1),
+        0xF0,
+    ];
+    push(&mut gpu, &mut ram, 0, &words);
+    // x 3 = 0b11, y 2 = 0b10: bits x0 y0 x1 y1 -> 0b1101 = 13.
+    let at = SURFACE + 13 * 4;
+    assert_eq!(&ram[at..at + 4], &[0x33, 0x22, 0x11, 0xFF]);
+    let linear = SURFACE + 2 * 64 + 3 * 4;
+    assert_eq!(&ram[linear..linear + 4], &[0; 4], "not where a linear surface would put it");
+}
+
+#[test]
+fn a_no_operation_with_a_parameter_traps_until_acknowledged() {
+    let (mut gpu, mut ram) = setup();
+    let words = [
+        header(0, 0x0000, 1),
+        1,
+        header(0, 0x1D8C, 1),
+        0x0362_8000, // the zeta clear value carries a callback's argument
+        header(0, 0x0100, 1),
+        0x1234, // trap
+        header(0, 0x0050, 1),
+        0x55, // SET_REFERENCE, held back
+    ];
+    push(&mut gpu, &mut ram, 0, &words);
+    assert_eq!(gpu.read32(0x80_0044, 0, &ram), 24, "GET stops after the trapped method");
+    assert_eq!(gpu.read32(0x40_1A88, 0, &ram), 0x0362_8000, "PGRAPH shows the clear value");
+    assert_eq!(gpu.read32(0x40_0100, 0, &ram), 1 << 20, "PGRAPH ERROR");
+    assert_eq!(gpu.read32(0x40_0704, 0, &ram), 0x0100, "the method");
+    assert_eq!(gpu.read32(0x40_0708, 0, &ram), 0x1234, "its parameter");
+    assert_eq!(gpu.read32(0x80_0048, 0, &ram), 0, "the reference is not set yet");
+    gpu.write32(0x40_0100, 1 << 20, 0, &mut ram);
+    assert_eq!(gpu.read32(0x80_0048, 0, &ram), 0x55, "acknowledged: the FIFO went on");
+    assert_eq!(gpu.read32(0x80_0044, 0, &ram), 32);
+}
+
+#[test]
+fn flip_stall_waits_for_the_read_counter() {
+    let (mut gpu, mut ram) = setup();
+    let words = [
+        header(0, 0x0000, 1),
+        1,
+        header(0, 0x0128, 1),
+        2, // modulo 2
+        header(0, 0x012C, 1),
+        0, // write 0 -> 1
+        header(0, 0x0130, 1),
+        0, // stall: read 0 != write 1, so no wait
+        header(0, 0x012C, 1),
+        0, // write 1 -> 0, now equal to read 0
+        header(0, 0x0130, 1),
+        0, // stall
+        header(0, 0x0050, 1),
+        0x77,
+    ];
+    push(&mut gpu, &mut ram, 0, &words);
+    assert_eq!(gpu.read32(0x80_0048, 0, &ram), 0, "stalled");
+    gpu.write32(0x40_071C, 2, 0, &mut ram); // vblank: read 0 -> 1
+    assert_eq!(gpu.read32(0x80_0048, 0, &ram), 0x77, "the flip came: on it goes");
+    assert_eq!(gpu.read32(0x40_0710, 0, &ram), 2 << 28 | 1 << 24, "modulo 2, read 1, write 0");
+}
+
+#[test]
 fn a_semaphore_release_writes_its_value() {
     let (mut gpu, mut ram) = setup();
     // Handle 2's DMA object covers RAM from 0 with a limit of 0xFFFFFF.
@@ -529,6 +610,8 @@ fn texture_unit(format: u32, address: u32, filter: u32, pitch: u32, rect: u32) -
         filter,
         0,
         rect,
+        header(0, 0x1E70, 1),
+        1, // SET_SHADER_STAGE_PROGRAM: stage 0 samples a 2D texture
     ]
 }
 
@@ -635,6 +718,33 @@ fn textures_modulate_the_diffuse_colour() {
     let mut w = texture_unit(0x06 << 8 | size(1, 1), 0x0303, 0, 0, 0);
     w.extend(textured_quad(0xFF80_4020, 1.0, 1.0));
     assert_eq!(pixel(&draw_textured(&texels, &w), 3, 3), 0xFF80_4020);
+}
+
+#[test]
+fn a_passthru_stage_hands_the_combiners_its_texture_coordinates() {
+    // No texture at all: stage 0 in PASSTHRU, the final combiner shows T0.
+    let mut w = vec![
+        header(0, 0x1E70, 1),
+        4, // stage 0: PASSTHRU
+        header(0, 0x1E60, 1),
+        1,
+        header(0, 0x0288, 2),
+        8,                  // D = T0
+        8 << 8 | 0x10 << 8, // G = T0's alpha (q = 1)
+    ];
+    w.extend(textured_quad(0xFFFF_FFFF, 1.0, 2.0));
+    let ram = draw_textured(&[], &w);
+    // Pixel (8, 2): s = 8.5 / 16, t = 2 * 2.5 / 8 = 0.625 (red, green).
+    let p = pixel(&ram, 8, 2);
+    let (r, g, b) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF, p & 0xFF);
+    assert!((r as f32 - 0.531 * 255.0).abs() < 2.0, "s as red: {p:08x}");
+    assert!((g as f32 - 0.625 * 255.0).abs() < 2.0, "t as green: {p:08x}");
+    assert_eq!(b, 0, "r = 0");
+    // Pixel (8, 6): t = 1.625, clamped to 1.
+    assert_eq!((pixel(&ram, 8, 6) >> 8) & 0xFF, 0xFF);
+    // With stage 0 in NONE, T0 reads as black.
+    w[1] = 0;
+    assert_eq!(pixel(&draw_textured(&[], &w), 8, 2) & 0x00FF_FFFF, 0);
 }
 
 #[test]

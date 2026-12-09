@@ -8,7 +8,7 @@
 //! | 0x0AA0 + 4i / 0x1E40 + 4i | stage i's alpha / colour outputs |
 //! | 0x0A60 + 4i / 0x0A80 + 4i | stage i's constant colours 0 and 1 (A8R8G8B8) |
 //! | 0x1E60 | control: stage count (7–0), mux on spare0.a's MSB (8), one factor 0 / 1 for all stages (12 / 16) |
-//! | 0x0288 / 0x028C | final combiner: A B C D / E F G |
+//! | 0x0288 / 0x028C | final combiner: A B C D / E F G, then flags (7–0): clamp V1+R0 (7), complement V1 (6) and R0 (5) in it |
 //! | 0x02A8 | fog colour |
 //!
 //! An input byte: register (3–0), take the alpha (4), mapping (7–5). An
@@ -228,7 +228,14 @@ impl Combiners {
         let e = read(regs, (self.final1 >> 24) & 0xFF);
         let f = read(regs, (self.final1 >> 16) & 0xFF);
         regs[15] = std::array::from_fn(|i| e[i] * f[i]);
-        regs[14] = std::array::from_fn(|i| (regs[12][i] + regs[5][i]).clamp(0.0, 1.0));
+        // V1 + R0, each complemented if asked, clamped if asked (the final
+        // stage reads its inputs clamped to 0–1 in any case).
+        let flags = self.final1 & 0xFF;
+        let complement = |x: f32, bit: u32| if flags & bit != 0 { 1.0 - x } else { x };
+        regs[14] = std::array::from_fn(|i| {
+            let sum = complement(regs[5][i], 0x40) + complement(regs[12][i], 0x20);
+            if flags & 0x80 != 0 { sum.clamp(0.0, 1.0) } else { sum }
+        });
         let [a, b, c, d] = [24, 16, 8, 0].map(|sh| read(regs, (self.final0 >> sh) & 0xFF));
         let g = read(regs, (self.final1 >> 8) & 0xFF | 0x10);
         let rgb: [f32; 3] =
@@ -341,5 +348,22 @@ mod tests {
         let c = one_stage(inputs(PRIMARY, ZERO | INVERT, ZERO, ZERO), SPARE0 << 4 | 4 << 15, 0, 0);
         let out = c.run(&input([0.1, 0.4, 0.0, 1.0], [0.0; 4]));
         assert!(close([out[0], out[1], out[2], 0.0], [0.4, 1.0, 0.0, 0.0]), "{out:?}");
+    }
+
+    #[test]
+    fn the_final_combiner_complements_v1_and_r0() {
+        const V1R0: u32 = 14;
+        let run = |flags: u32| {
+            let mut c = Combiners::default();
+            c.method(0x1E60, 1); // one stage that writes nothing
+            c.method(0x0288, inputs(ZERO, ZERO, ZERO, V1R0)); // rgb = D
+            c.method(0x028C, SPARE0 << 8 | flags);
+            let mut i = input([0.0; 4], [0.0; 4]);
+            i.secondary = [0.25, 0.5, 0.0, 1.0];
+            c.run(&i)
+        };
+        assert_eq!(&run(0)[..3], &[0.25, 0.5, 0.0], "V1 + R0 (spare0 starts black)");
+        assert_eq!(&run(0x40)[..3], &[0.75, 0.5, 1.0], "1 - V1");
+        assert_eq!(&run(0x20 | 0x80)[..3], &[1.0, 1.0, 1.0], "V1 + (1 - R0), clamped");
     }
 }
