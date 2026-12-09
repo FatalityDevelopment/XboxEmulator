@@ -485,3 +485,131 @@ fn colour_is_perspective_correct() {
     let (r, g) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF);
     assert!(r > 150 && g < 100, "red {r}, green {g}");
 }
+
+// ---- textures ----
+
+/// Texture data, through context DMA A (object 2, base 0); below PRAMIN.
+const TEX: usize = 0x18_0000;
+
+/// Texture unit 0: `format` (colour format, log2 sizes, DMA A), `address`
+/// modes, `filter`, and for linear textures the pitch and rect.
+fn texture_unit(format: u32, address: u32, filter: u32, pitch: u32, rect: u32) -> Vec<u32> {
+    vec![
+        header(0, 0x0184, 1),
+        2, // SET_CONTEXT_DMA_A
+        header(0, 0x1B00, 8),
+        TEX as u32,
+        format | 1,
+        address,
+        1 << 30, // enable
+        pitch << 16,
+        filter,
+        0,
+        rect,
+    ]
+}
+
+/// A full-surface quad with texture coordinates from (s0, t0) to (s1, t1).
+fn textured_quad(diffuse: u32, s1: f32, t1: f32) -> Vec<u32> {
+    let mut body = vec![header(0, 0x156C, 1), diffuse];
+    for (x, y, s, t) in
+        [(0.0, 0.0, 0.0, 0.0), (16.0, 0.0, s1, 0.0), (16.0, 8.0, s1, t1), (0.0, 8.0, 0.0, t1)]
+    {
+        body.extend([header(0, 0x18C8, 2), f(s), f(t)]); // texture coordinate 0
+        body.extend([header(0, 0x1500, 3), f(x), f(y), f(0.0)]);
+    }
+    primitive(8, &body)
+}
+
+fn draw_textured(texels: &[u8], words: &[u32]) -> Vec<u8> {
+    let (mut gpu, mut ram) = setup();
+    ram[TEX..TEX + texels.len()].copy_from_slice(texels);
+    let mut all = kelvin_setup();
+    all.extend_from_slice(words);
+    push(&mut gpu, &mut ram, 0, &all);
+    ram
+}
+
+/// log2 sizes in FORMAT.
+fn size(w: u32, h: u32) -> u32 {
+    w.trailing_zeros() << 20 | h.trailing_zeros() << 24
+}
+
+#[test]
+fn swizzled_textures_are_addressed_in_morton_order() {
+    // A 4x4 A8R8G8B8 texture whose texel at swizzled offset k is 0xFF0000kk.
+    let texels: Vec<u8> = (0..16u32).flat_map(|k| (0xFF00_0000 | k).to_le_bytes()).collect();
+    let mut w = texture_unit(0x06 << 8 | size(4, 4), 0x0303, 0, 0, 0);
+    w.extend(textured_quad(0xFFFF_FFFF, 1.0, 1.0));
+    let ram = draw_textured(&texels, &w);
+    // Pixel (9, 0) samples texel (2, 0), which is at swizzled offset 4.
+    assert_eq!(pixel(&ram, 9, 0), 0xFF00_0004);
+    // Pixel (15, 7) samples texel (3, 3): offset 15.
+    assert_eq!(pixel(&ram, 15, 7), 0xFF00_000F);
+}
+
+#[test]
+fn linear_textures_take_texel_coordinates() {
+    // A 4x2 R5G6B5 texture, pitch 8: texel (x, y) is pure red when x == 3.
+    let mut texels = vec![0u8; 16];
+    texels[6..8].copy_from_slice(&0xF800u16.to_le_bytes());
+    texels[14..16].copy_from_slice(&0xF800u16.to_le_bytes());
+    let mut w = texture_unit(0x11 << 8, 0x0303, 0, 8, 4 << 16 | 2);
+    w.extend(textured_quad(0xFFFF_FFFF, 4.0, 2.0));
+    let ram = draw_textured(&texels, &w);
+    assert_eq!(pixel(&ram, 13, 1), 0xFFFF_0000, "texel (3, 0)");
+    assert_eq!(pixel(&ram, 9, 1) & 0x00FF_FFFF, 0, "texel (2, 0)");
+}
+
+#[test]
+fn wrap_and_clamp() {
+    // A 4x1 texture: texel x is 0xFF0000xx.
+    let texels: Vec<u8> = (0..4u32).flat_map(|k| (0xFF00_0000 | k).to_le_bytes()).collect();
+    let run = |address: u32| {
+        let mut w = texture_unit(0x06 << 8 | size(4, 1), address, 0, 0, 0);
+        w.extend(textured_quad(0xFFFF_FFFF, 2.0, 1.0));
+        pixel(&draw_textured(&texels, &w), 12, 0) & 0xFF
+    };
+    // s = 12.5 / 16 * 2 = 1.5625 → texel 6.25: wraps to 2, clamps to 3.
+    assert_eq!(run(0x0101), 2);
+    assert_eq!(run(0x0303), 3);
+}
+
+#[test]
+fn bilinear_filtering_blends_neighbours() {
+    // A 2x1 texture: black, white. With wrap, sample at the middle.
+    let texels = [0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+    let mut w = texture_unit(0x06 << 8 | size(2, 1), 0x0303, 2 << 24, 0, 0);
+    w.extend(textured_quad(0xFFFF_FFFF, 1.0, 1.0));
+    let ram = draw_textured(&texels, &w);
+    // Pixel 7 (s = 7.5/16) lies between the two texel centres.
+    let g = (pixel(&ram, 7, 0) >> 8) & 0xFF;
+    assert!((100..=150).contains(&g), "{g}");
+}
+
+#[test]
+fn dxt1_and_palette_textures() {
+    // DXT1: one 4x4 block, every texel colour 0 = pure red.
+    let block = [0x00, 0xF8, 0x00, 0x00, 0, 0, 0, 0];
+    let mut w = texture_unit(0x0C << 8 | size(4, 4), 0x0303, 0, 0, 0);
+    w.extend(textured_quad(0xFFFF_FFFF, 1.0, 1.0));
+    assert_eq!(pixel(&draw_textured(&block, &w), 5, 5), 0xFFFF_0000);
+
+    // I8 with a palette 0x100 bytes after the indices: index 1 is green.
+    let mut texels = vec![1u8; 4];
+    texels.resize(0x100, 0);
+    texels.extend(0xFF00_0000u32.to_le_bytes());
+    texels.extend(0xFF00_FF00u32.to_le_bytes());
+    let mut w = texture_unit(0x0B << 8 | size(2, 2), 0x0303, 0, 0, 0);
+    w.extend([header(0, 0x1B20, 1), (TEX + 0x100) as u32]); // palette, DMA A
+    w.extend(textured_quad(0xFFFF_FFFF, 1.0, 1.0));
+    assert_eq!(pixel(&draw_textured(&texels, &w), 5, 5), 0xFF00_FF00);
+}
+
+#[test]
+fn textures_modulate_the_diffuse_colour() {
+    let texels = 0xFFFF_FFFFu32.to_le_bytes();
+    let mut w = texture_unit(0x06 << 8 | size(1, 1), 0x0303, 0, 0, 0);
+    w.extend(textured_quad(0xFF80_4020, 1.0, 1.0));
+    assert_eq!(pixel(&draw_textured(&texels, &w), 3, 3), 0xFF80_4020);
+}

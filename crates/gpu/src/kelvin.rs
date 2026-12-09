@@ -5,6 +5,7 @@
 //!
 //! | Method | Name |
 //! |---|---|
+//! | 0x0184 / 0x0188 | SET_CONTEXT_DMA_A / B (textures) |
 //! | 0x0194 | SET_CONTEXT_DMA_COLOR (an instance, after the puller's lookup) |
 //! | 0x0198 | SET_CONTEXT_DMA_ZETA |
 //! | 0x019C / 0x01A0 | SET_CONTEXT_DMA_VERTEX_A / B |
@@ -65,6 +66,8 @@ impl Kelvin {
             0x1D94 => self.clear(v, ram),
             0x1D98 => self.clear_h = v,
             0x1D9C => self.clear_v = v,
+            0x0184 => self.geometry.dma_texture[0] = v,
+            0x0188 => self.geometry.dma_texture[1] = v,
             0x019C => self.geometry.dma_vertex[0] = v,
             0x01A0 => self.geometry.dma_vertex[1] = v,
             _ => {

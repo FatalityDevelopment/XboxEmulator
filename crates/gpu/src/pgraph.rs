@@ -21,8 +21,12 @@
 //! correctly (through 1/w); depth linearly in screen space, in depth
 //! buffer units as the Xbox's D3D composite matrix produces them, clamped
 //! to the clip range. Fragments then go through [`crate::fragment`]: the
-//! alpha, stencil and depth tests, blending and the colour write mask. No
-//! texturing yet.
+//! alpha, stencil and depth tests, blending and the colour write mask.
+//!
+//! Texture coordinates (attributes 9–12) are interpolated perspective
+//! correctly like the colour. Until the register combiners land, an
+//! enabled texture unit 0 is modulated with the diffuse colour (the D3D
+//! default stage): a temporary stand-in.
 //!
 //! Culling (0x0308 enable, 0x039C face, 0x03A0 front face: 0x900 CW, 0x901
 //! CCW) judges winding in y-down screen space; check the convention
@@ -33,11 +37,13 @@
 
 use crate::fragment::Fragment;
 use crate::pfifo::dma_object;
+use crate::texture::{UNITS, Unit};
 
 /// Attribute slots.
 pub(crate) mod attr {
     pub(crate) const POSITION: usize = 0;
     pub(crate) const DIFFUSE: usize = 3;
+    pub(crate) const TEXTURE0: usize = 9;
     pub(crate) const COUNT: usize = 16;
 }
 
@@ -61,6 +67,8 @@ pub(crate) struct Vertex {
     pub(crate) w_inv: f32,
     /// RGBA, 0–1.
     pub(crate) color: [f32; 4],
+    /// Texture coordinates (s, t) per unit.
+    pub(crate) tex: [[f32; 2]; UNITS],
 }
 
 /// Where and how to draw: the colour surface.
@@ -153,6 +161,9 @@ pub(crate) struct Geometry {
     vertices: Vec<Vertex>,
     inline: Vec<u32>,
     pub(crate) fragment: Fragment,
+    units: [Unit; UNITS],
+    /// The texture context DMA objects A and B.
+    pub(crate) dma_texture: [u32; 2],
     cull: bool,
     cull_face: u32,
     front_face: u32,
@@ -179,6 +190,8 @@ impl Default for Geometry {
             vertices: Vec::new(),
             inline: Vec::new(),
             fragment: Fragment::default(),
+            units: [Unit::default(); UNITS],
+            dma_texture: [0; 2],
             cull: false,
             cull_face: 0x405,
             front_face: 0x901,
@@ -207,6 +220,10 @@ impl Geometry {
             return;
         }
         match method {
+            0x1B00..=0x1BFC => {
+                let unit = ((method - 0x1B00) / 0x40) as usize;
+                self.units[unit].write((method - 0x1B00) % 0x40, v);
+            }
             0x0308 => self.cull = v != 0,
             0x039C => self.cull_face = v,
             0x03A0 => self.front_face = v,
@@ -289,7 +306,11 @@ impl Geometry {
             (row(0) / w, row(1) / w, row(2) / w, 1.0 / w)
         };
         let color = self.attrs[attr::DIFFUSE];
-        self.vertices.push(Vertex { x, y, z, w_inv, color });
+        let tex = std::array::from_fn(|u| {
+            let t = self.attrs[attr::TEXTURE0 + u];
+            [t[0], t[1]]
+        });
+        self.vertices.push(Vertex { x, y, z, w_inv, color, tex });
     }
 
     /// Fetches vertex `index` from the vertex arrays and emits it.
@@ -477,8 +498,15 @@ impl Geometry {
                 } else {
                     (l0, l1, l2)
                 };
-                let color: [f32; 4] =
+                let mut color: [f32; 4] =
                     std::array::from_fn(|i| a.color[i] * p0 + b.color[i] * p1 + c.color[i] * p2);
+                if self.units[0].enabled() {
+                    let st = |k: usize| a.tex[0][k] * p0 + b.tex[0][k] * p1 + c.tex[0][k] * p2;
+                    let texel = self.units[0].sample(ram, self.dma_texture, st(0), st(1));
+                    for (c, t) in color.iter_mut().zip(texel) {
+                        *c *= t;
+                    }
+                }
                 let z = (a.z * l0 + b.z * l1 + c.z * l2).clamp(self.clip_min, z_max).round() as u32;
                 let zeta = s.read_zeta(ram, x, y);
                 let out = self.fragment.test(color, z, zeta);
