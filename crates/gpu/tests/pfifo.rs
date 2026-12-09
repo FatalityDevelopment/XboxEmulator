@@ -4,8 +4,8 @@
 use xbox_gpu::{KELVIN, Nv2a};
 
 const MIB: usize = 1 << 20;
-/// PRAMIN is the last megabyte of the 4 MiB of RAM.
-const PRAMIN: usize = 3 * MIB;
+/// PRAMIN, the NV2A's own instance memory, through its register window.
+const PRAMIN: u32 = 0x70_0000;
 /// The push buffer, through its DMA object.
 const PUSHBUF: usize = 0x10_0000;
 /// The colour surface.
@@ -20,19 +20,20 @@ fn put(ram: &mut [u8], at: usize, v: u32) {
 /// push buffer's DMA object and a colour DMA object (handle 2).
 fn setup() -> (Nv2a, Vec<u8>) {
     let mut ram = vec![0; 4 * MIB];
+    let mut gpu = Nv2a::new(4 * MIB);
+    let mut pramin = |at: u32, v: u32| gpu.write32(PRAMIN + at, v, 0, &mut ram);
     // Objects.
-    put(&mut ram, PRAMIN + 0x1000, KELVIN);
-    for (at, base) in [(0x2000, PUSHBUF), (0x2010, 0)] {
-        put(&mut ram, PRAMIN + at, 0x3D | ((base as u32 & 0xFFF) << 20));
-        put(&mut ram, PRAMIN + at + 4, 0x00FF_FFFF);
-        put(&mut ram, PRAMIN + at + 8, base as u32 & 0xFFFF_F000);
+    pramin(0x1000, KELVIN);
+    for (at, base) in [(0x2000, PUSHBUF as u32), (0x2010, 0)] {
+        pramin(at, 0x3D | ((base & 0xFFF) << 20));
+        pramin(at + 4, 0x00FF_FFFF);
+        pramin(at + 8, base & 0xFFFF_F000);
     }
     // RAMHT: 512 entries, so the hash of a small handle is the handle.
     for (handle, instance) in [(1u32, 0x1000u32), (2, 0x2010)] {
-        put(&mut ram, PRAMIN + handle as usize * 8, handle);
-        put(&mut ram, PRAMIN + handle as usize * 8 + 4, 0x8000_0000 | (instance >> 4));
+        pramin(handle * 8, handle);
+        pramin(handle * 8 + 4, 0x8000_0000 | (instance >> 4));
     }
-    let mut gpu = Nv2a::new(4 * MIB);
     for (r, v) in [(0x2210, 0), (0x3200, 1), (0x3220, 1), (0x322C, 0x2000 >> 4), (0x3244, 0)] {
         gpu.write32(r, v, 0, &mut ram);
     }

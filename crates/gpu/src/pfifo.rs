@@ -50,7 +50,7 @@ pub(crate) mod reg {
 const BUDGET: u32 = 1 << 20;
 
 /// A DMA object: a window of memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DmaObject {
     /// Its class (0x02, 0x03, 0x3D: in memory).
     pub class: u32,
@@ -60,18 +60,19 @@ pub struct DmaObject {
     pub limit: u32,
 }
 
-/// Reads a dword of PRAMIN (the last megabyte of RAM).
-pub(crate) fn ramin(ram: &[u8], addr: u32) -> u32 {
-    let at = ram.len().saturating_sub(crate::PRAMIN_SIZE) + addr as usize;
-    ram.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+/// Reads a dword of PRAMIN, the NV2A's own instance memory.
+pub(crate) fn ramin(pramin: &[u8], addr: u32) -> u32 {
+    let at = addr as usize;
+    pramin.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-/// The DMA object at PRAMIN address `instance`.
+/// The DMA object at PRAMIN address `instance` (in the NV2A's instance
+/// memory, see [`crate::Nv2a`]).
 #[must_use]
-pub fn dma_object(ram: &[u8], instance: u32) -> DmaObject {
-    let w0 = ramin(ram, instance);
-    let limit = ramin(ram, instance + 4);
-    let frame = ramin(ram, instance + 8);
+pub fn dma_object(pramin: &[u8], instance: u32) -> DmaObject {
+    let w0 = ramin(pramin, instance);
+    let limit = ramin(pramin, instance + 4);
+    let frame = ramin(pramin, instance + 8);
     DmaObject { class: w0 & 0xFFF, base: (frame & 0xFFFF_F000) | (w0 >> 20), limit }
 }
 
@@ -127,14 +128,14 @@ impl Pfifo {
     }
 
     /// Looks a handle up in RAMHT: the object's PRAMIN instance address.
-    pub(crate) fn lookup(&self, ram: &[u8], handle: u32) -> Option<u32> {
+    pub(crate) fn lookup(&self, pramin: &[u8], handle: u32) -> Option<u32> {
         let (base, size) = self.ramht_area();
         let entries = size / 8;
         let start = self.hash(handle);
         // Collisions probe the following entries.
         (0..entries).map(|i| (start + i) % entries).find_map(|slot| {
             let at = base + slot * 8;
-            let (h, context) = (ramin(ram, at), ramin(ram, at + 4));
+            let (h, context) = (ramin(pramin, at), ramin(pramin, at + 4));
             (h == handle && context & 0x8000_0000 != 0).then_some((context & 0xFFFF) << 4)
         })
     }
@@ -148,12 +149,13 @@ impl Pfifo {
     pub(crate) fn run(
         &mut self,
         ram: &mut [u8],
+        pramin: &[u8],
         mut deliver: impl FnMut(&mut Self, &mut [u8], Method),
     ) {
         if !self.enabled() {
             return;
         }
-        let dma = dma_object(ram, self.dma_instance);
+        let dma = dma_object(pramin, self.dma_instance);
         let mut budget = BUDGET;
         // The current method run: (subchannel, method, remaining, increment).
         let mut run: Option<(u8, u32, u32, bool)> = None;

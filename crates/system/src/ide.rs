@@ -117,7 +117,14 @@ pub struct Ide {
     dma: Option<Dma>,
     /// An interrupt edge for IRQ 14 is pending.
     pub(crate) irq: bool,
+    /// The last commands, for diagnostics: (drive, command, LBA, sector
+    /// count), drive 0 the disk and 1 the DVD drive (an ATAPI packet's
+    /// opcode is logged as its command, with 0xA0 dropped).
+    pub commands: std::collections::VecDeque<(u8, u8, u32, u8)>,
 }
+
+/// How many commands [`Ide::commands`] keeps.
+const COMMAND_LOG: usize = 64;
 
 impl Ide {
     /// A channel with a hard disk on the master and a DVD drive on the
@@ -152,6 +159,7 @@ impl Ide {
             bm_prd: 0,
             dma: None,
             irq: false,
+            commands: std::collections::VecDeque::new(),
         }
     }
 
@@ -517,6 +525,14 @@ impl Ide {
             return;
         }
         self.error = 0;
+        if cmd != 0xA0 {
+            if self.commands.len() == COMMAND_LOG {
+                self.commands.pop_front();
+            }
+            let lba =
+                u32::from_le_bytes([self.lba[0], self.lba[1], self.lba[2], self.device & 0xF]);
+            self.commands.push_back((self.drive() as u8, cmd, lba, self.count));
+        }
         if self.drive() == 0 { self.ata_command(cmd) } else { self.atapi_command(cmd) }
     }
 

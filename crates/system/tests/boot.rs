@@ -127,6 +127,8 @@ fn the_memory_map() {
     m.write32(0xFE80_202C, 0x55AA);
     assert_eq!(m.read32(0xFE80_202C), 0x55AA, "the APU's registers");
     assert_eq!(m.read32(0xFE82_0010), 0x80, "its voice processor's FIFO is free");
+    m.write32(0xFEC0_012C, 2);
+    assert_eq!(m.read32(0xFEC0_0130) & 0x100, 0x100, "the AC'97 codec comes up");
     assert_eq!(m.read32(0xFEF0_0000), 0, "the NIC: not modelled yet");
     assert_eq!(m.unhandled.memory, 4);
     assert_eq!(m.unhandled.first.first(), Some(&(false, 0xFEF0_0000)));

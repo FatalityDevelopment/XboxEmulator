@@ -1,6 +1,6 @@
 [package]
 name = "xbox-apu"
-description = "The MCPX audio processing unit of the Xbox emulator: its registers (the voice processor and DSPs to come)"
+description = "The MCPX audio of the Xbox emulator: the APU's and the AC'97 controller's registers (sound to come)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

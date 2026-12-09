@@ -21,8 +21,8 @@ pub mod smbus;
 mod xbox;
 
 pub use machine::{
-    ACPI_TIMER_HZ, APERTURE_BASE, APU_BASE, FLASH_BASE, MCPX_BASE, MCPX_SIZE, Machine, NV2A_BASE,
-    Unhandled,
+    ACI_BASE, ACPI_TIMER_HZ, APERTURE_BASE, APU_BASE, FLASH_BASE, MCPX_BASE, MCPX_SIZE, Machine,
+    NV2A_BASE, Unhandled,
 };
 pub use pic::Pic;
 pub use pit::{PIT_HZ, Pit};

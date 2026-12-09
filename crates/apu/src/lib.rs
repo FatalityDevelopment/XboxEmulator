@@ -12,6 +12,10 @@
 //!
 //! Reference: xboxdevwiki "APU"; xemu's `hw/xbox/mcpx/apu` for the
 //! register layout (behaviour only).
+//!
+//! The AC'97 controller beside it is [`ac97::Aci`].
+
+pub mod ac97;
 
 /// The size of the APU's register window.
 pub const APU_SIZE: u32 = 0x8_0000;

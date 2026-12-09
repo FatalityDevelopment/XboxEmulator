@@ -23,7 +23,7 @@
 //! Reference: NV097 method and format names from nxdk's and xemu's
 //! `nv2a_regs.h`; the S3TC (DXT) block formats.
 
-use crate::pfifo::{DmaObject, dma_object};
+use crate::pfifo::DmaObject;
 
 /// Texture units.
 pub(crate) const UNITS: usize = 4;
@@ -330,12 +330,11 @@ impl Unit {
     pub(crate) fn sample(
         &self,
         ram: &[u8],
-        dma_handles: [u32; 2],
+        dma: [DmaObject; 2],
         s: f32,
         t: f32,
         lod: f32,
     ) -> [f32; 4] {
-        let dma = [dma_object(ram, dma_handles[0]), dma_object(ram, dma_handles[1])];
         let bias = ((self.filter & 0x1FFF) << 19) as i32 >> 19;
         let lod = lod + bias as f32 / 256.0;
         if lod <= 0.0 {

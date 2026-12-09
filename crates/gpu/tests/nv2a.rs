@@ -103,11 +103,17 @@ fn the_alarm_fires_once() {
 }
 
 #[test]
-fn pramin_is_the_last_megabyte_of_ram() {
+fn pramin_is_the_chips_own_memory() {
     let mut gpu = Nv2a::new(4 * MIB);
     let mut ram = vec![0; 4 * MIB];
     gpu.write32(0x70_0010, 0xCAFE_F00D, 0, &mut ram);
-    assert_eq!(&ram[3 * MIB + 0x10..3 * MIB + 0x14], &0xCAFE_F00Du32.to_le_bytes());
+    assert_eq!(gpu.read32(0x70_0010, 0, &ram), 0xCAFE_F00D);
+    assert!(
+        ram.iter().all(|&b| b == 0),
+        "system RAM untouched (the kernel's push buffer lives there)"
+    );
+    gpu.write32(0x7F_FFFC, 7, 0, &mut ram);
+    assert_eq!(gpu.read32(0x7F_FFFC, 0, &ram), 7, "all of its megabyte");
 }
 
 #[test]
