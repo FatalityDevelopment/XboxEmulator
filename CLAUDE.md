@@ -39,7 +39,9 @@ An original Xbox emulator written in Rust. The crates (see
 - `crates/debug-server` ✱ — `xbox-debug-server`: the Console Debug
   Protocol (`proto/consoledbg/v1`, gRPC via tonic, compiled by protox):
   Target, Session, Execution, Breakpoints, Memory, Registers, Code and
-  Media; requests run as jobs on the emulation thread, as in NdsEmulator.
+  Media (screenshots and the `Frames` stream); requests run as jobs on the
+  emulation thread, as in NdsEmulator. Code Designer Studio drives it
+  through its `packs/xbox` pack (see `docs/codedesigner-plugin.md`).
 - `crates/mcp` — `xbox-mcp`: the MCP server, a client of the debug server.
 - `crates/frontend` ✱ — the `xbox` CLI (`info`, `run`, `disasm`, `bench`).
 
@@ -101,6 +103,7 @@ cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
 cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed
+python tools/testflash/build.py                            # rebuild tests/flash/demo.bin (our own demo flash: draws a moving pattern)
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched
 scripts/x86-encode.py 'add eax, ebx' [--code16]            # x86 encodings for tests (LLVM)
 scripts/x86-encode.py --expand crates/cpu/tests/alu.rs     # fill in ENC("...") markers

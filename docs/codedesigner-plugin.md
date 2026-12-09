@@ -1,11 +1,35 @@
-# Code Designer Studio integration (plan)
+# Code Designer Studio integration
+
+## Using it
+
+Code Designer Studio (`../CodeDesignerStudio`) has an Xbox pack
+(`packs/xbox/console.json`) that starts this emulator as
+`xbox run --flash … [--mcpx …] [--eeprom …] [--hdd …] [--dvd game.iso]
+--debug-server 0 --port-file …` and connects to it:
+
+1. Build the emulator: `cargo build --release -p xbox`.
+2. In Studio, Consoles → Xbox → Use Existing… and pick
+   `target/release/xbox.exe`.
+3. New Workspace…: the game disc, the MCPX ROM, EEPROM and hard disk are
+   optional; the flash image is not. `tests/flash/demo.bin` (our own,
+   built by `tools/testflash/build.py`) needs no BIOS: it sets up a 640×480
+   display and draws a moving pattern.
+4. Start (F5): the Game tab shows the TV picture (the `Frames` stream), and
+   Run and Debug pauses, steps, sets breakpoints in the Disassembly margin,
+   and shows registers and memory.
+
+Not served yet (Studio greys them out or reports UNIMPLEMENTED):
+watchpoints, conditions and log points, step out, the assembler, code
+search, input, audio, storage, searches and snapshots.
+
+## The plan
 
 Code Designer Studio drives every emulator through the Console Debug
 Protocol (`consoledbg.v1`), an opt-in gRPC server the emulator only starts
 when asked. Ps2Emulator and NdsEmulator both speak it; this emulator will
 too, with the Xbox described in the protocol's generic terms.
 
-## In this repository
+### In this repository
 
 1. **`crates/debug`** — the debugger engine, no networking: pause, resume,
    step (into, over, out), run to, frame advance; breakpoints (execute,
@@ -33,7 +57,7 @@ too, with the Xbox described in the protocol's generic terms.
 3. **`crates/debug-server`** — tonic/prost server, loopback by default.
 4. **`crates/mcp`** — `xbox mcp`, so an assistant can drive the debugger too.
 
-## In Code Designer Studio
+### In Code Designer Studio
 
 A new feature folder, `web/src/contrib/xbox/` (plus a host route in
 `server/src/emulators/` to install and start the emulator), that only uses
@@ -41,7 +65,7 @@ the `platform/` registries, as the rules there require: run and debug
 views, memory editors per address space, an x86 disassembly editor, the
 screen with gamepad input, and an XBE/disc browser.
 
-## Order
+### Order
 
 1. x86 interpreter, disassembler, system crate, LLE boot to our test
    images (the emulator has to run code before there is anything to debug).
