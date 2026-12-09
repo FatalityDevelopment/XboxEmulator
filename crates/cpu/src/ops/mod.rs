@@ -27,7 +27,10 @@ impl Cpu {
                 0x3E => self.p.seg = Some(Seg::Ds),
                 0x64 => self.p.seg = Some(Seg::Fs),
                 0x65 => self.p.seg = Some(Seg::Gs),
-                0x66 => self.p.opsize32 = !code32,
+                0x66 => {
+                    self.p.opsize32 = !code32;
+                    self.p.has66 = true;
+                }
                 0x67 => self.p.addr32 = !code32,
                 0xF0 => self.p.lock = true,
                 0xF2 => self.p.rep = Rep::Repne,

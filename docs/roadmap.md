@@ -13,7 +13,7 @@
 | System: physical map, PCI, flash/MCPX ROM, PIC, PIT, CMOS, ACPI, scheduler | ⏳ | First milestone that runs our test images |
 | SMBus devices (SMC, EEPROM, thermometer, video encoder) | ⏳ | |
 | x87 | ✅ Done | Exact 80-bit storage and conversions; arithmetic in f64 |
-| MMX, SSE | ⏳ | Next |
+| MMX, SSE | ✅ Done | Pentium III set: SSE2 encodings raise #UD |
 | IDE: hard disk, DVD drive, FATX | ⏳ | LLE boot to the kernel |
 | NV2A: PMC, PTIMER, PFIFO, PCRTC, scan-out | ⏳ | First picture (boot animation) |
 | Debugger engine + Console Debug Protocol server | ⏳ | For Code Designer Studio, see `codedesigner-plugin.md` |

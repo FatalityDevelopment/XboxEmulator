@@ -4,10 +4,10 @@
 
 use crate::cpu::{cr0, reg};
 use crate::decode::{Operand, Size};
-use crate::error::{Fault, Result, ud, unimplemented};
+use crate::error::{Result, ud, unimplemented};
 use crate::mmu::require_ring0;
 use crate::segment::Seg;
-use crate::{Bus, Cpu, vector};
+use crate::{Bus, Cpu};
 
 impl Cpu {
     /// The `0F xx` opcode map.
@@ -179,13 +179,7 @@ impl Cpu {
             }
             // MMX and SSE.
             0x10..=0x17 | 0x28..=0x2F | 0x50..=0x7F | 0xAE | 0xC2..=0xC6 | 0xD1..=0xFE => {
-                if self.cr0 & cr0::EM != 0 {
-                    return ud();
-                }
-                if self.cr0 & cr0::TS != 0 {
-                    return Err(Fault::Exception(vector::NM, None));
-                }
-                return unimplemented("MMX/SSE instruction");
+                return self.simd(bus, op);
             }
             _ => return ud(),
         }

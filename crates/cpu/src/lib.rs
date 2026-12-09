@@ -31,6 +31,7 @@ mod mmu;
 mod msr;
 mod ops;
 mod segment;
+mod simd;
 mod string;
 mod system;
 mod x87;

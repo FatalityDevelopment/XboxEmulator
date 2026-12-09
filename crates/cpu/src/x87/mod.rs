@@ -188,6 +188,52 @@ impl Fpu {
         self.empty = (0..8).filter(|p| (tw >> (2 * p)) & 3 == 3).fold(0, |a, p| a | (1 << p));
     }
 
+    /// The abridged tag (one bit per physical register, set = valid)
+    /// FXSAVE stores.
+    pub(crate) fn abridged_tag(&self) -> u8 {
+        !self.empty
+    }
+
+    /// Sets the tags from FXRSTOR's abridged tag.
+    pub(crate) fn set_abridged_tag(&mut self, tag: u8) {
+        self.empty = !tag;
+    }
+
+    /// The last-instruction pointers FXSAVE stores: FOP, FIP, FCS, FDP, FDS.
+    pub(crate) fn pointers(&self) -> (u16, u32, u16, u32, u16) {
+        (self.fop, self.fip, self.fcs, self.fdp, self.fds)
+    }
+
+    /// Restores the pointers and the control and status words (FXRSTOR).
+    pub(crate) fn restore_fx(&mut self, cw: u16, status: u16, pointers: (u16, u32, u16, u32, u16)) {
+        let (fop, fip, fcs, fdp, fds) = pointers;
+        (self.fop, self.fip, self.fcs, self.fdp, self.fds) = (fop & 0x7FF, fip, fcs, fdp, fds);
+        self.cw = cw;
+        self.set_status(status);
+    }
+
+    /// Enters MMX mode (every MMX instruction but EMMS): TOP = 0, all tags
+    /// valid.
+    pub(crate) fn mmx_enter(&mut self) {
+        self.top = 0;
+        self.empty = 0;
+    }
+
+    /// EMMS: every tag empty.
+    pub(crate) fn emms(&mut self) {
+        self.empty = 0xFF;
+    }
+
+    /// MMn: the significand of physical register n.
+    pub(crate) fn mm(&self, n: u8) -> u64 {
+        self.regs[usize::from(n & 7)].m
+    }
+
+    /// Writes MMn; the exponent and sign become all ones.
+    pub(crate) fn set_mm(&mut self, n: u8, v: u64) {
+        self.regs[usize::from(n & 7)] = F80 { se: 0xFFFF, m: v };
+    }
+
     /// ST(i) whatever its tag (FSAVE, FXAM of an empty register).
     pub(crate) fn st_raw(&self, i: u8) -> F80 {
         self.regs[self.phys(i)]
