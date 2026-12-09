@@ -115,6 +115,14 @@ fn report(x: &mut Xbox) {
         ),
         None => println!("display off"),
     }
+    let (methods, count) = x.machine.gpu.methods();
+    if count > 0 {
+        let mut classes: Vec<u32> = methods.iter().map(|m| m.class).collect();
+        classes.sort_unstable();
+        classes.dedup();
+        let names: Vec<String> = classes.iter().map(|c| format!("{c:#04x}")).collect();
+        println!("gpu methods {count}; recent classes: {}", names.join(", "));
+    }
     let u = &x.machine.unhandled;
     if u.memory + u.ports > 0 {
         let first: Vec<String> = u
