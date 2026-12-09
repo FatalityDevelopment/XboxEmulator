@@ -34,6 +34,7 @@ mod kelvin;
 mod pfifo;
 mod pgraph;
 mod texture;
+mod vsh;
 
 pub use display::{Mode, Picture};
 pub use kelvin::KELVIN;
