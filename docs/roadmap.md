@@ -22,7 +22,8 @@
 | NV2A: vertex input, primitives, fixed-function transform, Gouraud triangles | ✅ Done | Software rasterizer, top-left fill rule |
 | NV2A: depth, stencil, alpha test, blending, culling, perspective-correct colour | ✅ Done | Z16 and Z24S8 |
 | NV2A: textures (formats, swizzle, DXT, palette, addressing, filtering) | ✅ Done | Top mip level; unit 0 modulates diffuse until combiners |
-| NV2A: vertex programs, register combiners, mipmaps | ⏳ | Next: the boot animation needs them |
+| NV2A: vertex programs | ✅ Done | Microcode layout as Cxbx/xemu decode it (verify against xemu) |
+| NV2A: register combiners, mipmaps | ⏳ | Next: the boot animation needs them |
 | Debugger engine + Console Debug Protocol server | ⏳ | For Code Designer Studio, see `codedesigner-plugin.md` |
 | NV2A PGRAPH: software renderer | ⏳ | |
 | USB, XID gamepad | ⏳ | |

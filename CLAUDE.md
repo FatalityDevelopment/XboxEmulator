@@ -24,9 +24,9 @@ An original Xbox emulator written in Rust. The crates (see
   surface clears, vertex input (immediate, inline, arrays), fixed-function
   transform, perspective-correct Gouraud triangles, culling, the depth,
   stencil and alpha tests, blending and write masks, textures (swizzled,
-  linear, DXT, palette; wrap/mirror/clamp/border; nearest and bilinear);
-  later vertex programs, register combiners and mipmaps, then a GPU
-  backend.
+  linear, DXT, palette; wrap/mirror/clamp/border; nearest and bilinear),
+  vertex programs (the MAC/ILU microcode interpreter); later register
+  combiners and mipmaps, then a GPU backend.
 - `crates/apu` — `xbox-apu`: the MCPX APU (voice processor, GP/EP DSPs)
   and AC'97.
 - `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.

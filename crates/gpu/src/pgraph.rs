@@ -11,9 +11,11 @@
 //! Transform: in fixed-function mode the position is multiplied by the
 //! composite matrix (16 floats, row-major, column vector on the right;
 //! check the layout against xemu) and divided by w, giving screen
-//! coordinates. In program mode positions pass through as screen
-//! coordinates until the vertex-program interpreter lands: a temporary
-//! divergence.
+//! coordinates. In program mode the vertex program ([`crate::vsh`]) runs
+//! on the attributes; its oPos is already in screen space (XDK programs
+//! end with their own viewport transform) and its w only weights
+//! perspective correction; oD0 and oT0–oT3 give the colour and texture
+//! coordinates.
 //!
 //! Rasterization: triangles only (points and lines are recorded and
 //! skipped), with face culling, edge functions and the top-left fill rule,
@@ -38,6 +40,7 @@
 use crate::fragment::Fragment;
 use crate::pfifo::dma_object;
 use crate::texture::{UNITS, Unit};
+use crate::vsh::VertexProgram;
 
 /// Attribute slots.
 pub(crate) mod attr {
@@ -161,6 +164,7 @@ pub(crate) struct Geometry {
     vertices: Vec<Vertex>,
     inline: Vec<u32>,
     pub(crate) fragment: Fragment,
+    program: VertexProgram,
     units: [Unit; UNITS],
     /// The texture context DMA objects A and B.
     pub(crate) dma_texture: [u32; 2],
@@ -190,6 +194,7 @@ impl Default for Geometry {
             vertices: Vec::new(),
             inline: Vec::new(),
             fragment: Fragment::default(),
+            program: VertexProgram::default(),
             units: [Unit::default(); UNITS],
             dma_texture: [0; 2],
             cull: false,
@@ -216,7 +221,7 @@ impl Geometry {
     /// A geometry method; `surface` is where triangles go.
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], surface: &Surface) {
         let f = f32::from_bits(v);
-        if self.fragment.method(method, v) {
+        if self.fragment.method(method, v) || self.program.method(method, v) {
             return;
         }
         match method {
@@ -295,22 +300,40 @@ impl Geometry {
 
     /// The current attributes as a transformed vertex.
     fn emit(&mut self) {
-        let p = self.attrs[attr::POSITION];
-        let (x, y, z, w_inv) = if self.program_mode {
-            (p[0], p[1], p[2], 1.0)
+        let vertex = if self.program_mode {
+            let out = self.program.run(&self.attrs);
+            let p = out[attr::POSITION];
+            let w_inv = if p[3] == 0.0 { 1.0 } else { 1.0 / p[3] };
+            Vertex {
+                x: p[0],
+                y: p[1],
+                z: p[2],
+                w_inv,
+                color: out[attr::DIFFUSE],
+                tex: std::array::from_fn(|u| {
+                    let t = out[attr::TEXTURE0 + u];
+                    [t[0], t[1]]
+                }),
+            }
         } else {
+            let p = self.attrs[attr::POSITION];
             let m = &self.composite;
             let row = |r: usize| (0..4).map(|c| m[r * 4 + c] * p[c]).sum::<f32>();
             let w = row(3);
             let w = if w == 0.0 { 1.0 } else { w };
-            (row(0) / w, row(1) / w, row(2) / w, 1.0 / w)
+            Vertex {
+                x: row(0) / w,
+                y: row(1) / w,
+                z: row(2) / w,
+                w_inv: 1.0 / w,
+                color: self.attrs[attr::DIFFUSE],
+                tex: std::array::from_fn(|u| {
+                    let t = self.attrs[attr::TEXTURE0 + u];
+                    [t[0], t[1]]
+                }),
+            }
         };
-        let color = self.attrs[attr::DIFFUSE];
-        let tex = std::array::from_fn(|u| {
-            let t = self.attrs[attr::TEXTURE0 + u];
-            [t[0], t[1]]
-        });
-        self.vertices.push(Vertex { x, y, z, w_inv, color, tex });
+        self.vertices.push(vertex);
     }
 
     /// Fetches vertex `index` from the vertex arrays and emits it.
@@ -562,5 +585,59 @@ fn write_pixel(ram: &mut [u8], s: &Surface, x: i32, y: i32, color: [f32; 4]) {
     } else {
         let v = q(r, 31.0) << 10 | q(g, 31.0) << 5 | q(b, 31.0);
         px.copy_from_slice(&(v as u16).to_le_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Geometry, Surface};
+    use crate::vsh::encode::{C, Ins, NOP, V, encode};
+
+    #[test]
+    fn program_mode_runs_the_vertex_program() {
+        let mut ram = vec![0u8; 0x1_0000];
+        let s = Surface {
+            base: 0x1000,
+            limit: u32::MAX,
+            offset: 0,
+            pitch: 64,
+            format: 8,
+            x0: 0,
+            y0: 0,
+            x1: 15,
+            y1: 7,
+            z_base: 0,
+            z_limit: 0,
+            z_offset: 0,
+            z_pitch: 0,
+            z_format: 0,
+        };
+        let mut g = Geometry::default();
+        let mut m = |method: u32, v: u32, ram: &mut Vec<u8>| g.method(method, v, ram, &s);
+        // mov oPos, v0; mov oD0, c0 (final).
+        let program = [
+            Ins { mac: 1, a: V, o_mask: 0xF, o_addr: 0, ..NOP },
+            Ins { mac: 1, a: C, o_mask: 0xF, o_addr: 3, last: true, ..NOP },
+        ];
+        m(0x1E9C, 0, &mut ram);
+        for ins in &program {
+            for w in encode(ins) {
+                m(0x0B00, w, &mut ram);
+            }
+        }
+        m(0x1EA4, 0, &mut ram);
+        for c in [0.0f32, 1.0, 0.0, 1.0] {
+            m(0x0B80, c.to_bits(), &mut ram);
+        }
+        m(0x1E94, 2, &mut ram); // program mode
+        m(0x17FC, 5, &mut ram);
+        for (x, y) in [(0.0f32, 0.0f32), (16.0, 0.0), (0.0, 8.0)] {
+            m(0x1500, x.to_bits(), &mut ram);
+            m(0x1504, y.to_bits(), &mut ram);
+            m(0x1508, 0.0f32.to_bits(), &mut ram);
+        }
+        m(0x17FC, 0, &mut ram);
+        let px = u32::from_le_bytes(ram[0x1000 + 64 + 4..0x1000 + 64 + 8].try_into().unwrap());
+        assert_eq!(px, 0xFF00_FF00, "the program's constant colour, not the white diffuse");
     }
 }
