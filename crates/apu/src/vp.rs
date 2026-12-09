@@ -1,0 +1,366 @@
+//! The voice processor's front end: the methods drivers send through the
+//! PIO window, acting on voice structures in RAM.
+//!
+//! Voices are 0x80-byte structures at `VPVADDR + handle * 0x80` in system
+//! RAM. The methods configure the current voice (`SET_CURRENT_VOICE`),
+//! link voices into the 2D, 3D and multipass lists and turn them on, off
+//! and pause them. Turning a voice off clears its active bit, writes a
+//! "done" notifier at `FENADDR` and raises the voice and notify
+//! interrupts. When the driver has enabled it (FETFORCE1 bit 15), the
+//! voice processor then tells the front end the voice is idle: the front
+//! end traps with the internal method SE2FE_IDLE_VOICE (0x8000) and the
+//! voice in FEDECMETH/FEDECPARAM, and raises the trap interrupt; the
+//! driver handles it and sets the front end running again. The voice
+//! processor notices idle voices as it runs its frames, so one is reported
+//! per audio frame ([`crate::Apu::frame`]) while the front end runs, never
+//! in the middle of the method that stopped it (drivers ignore a report
+//! that comes while they are still stopping the voice). Voices are not played yet (no frames are
+//! processed), so a voice stops only when the driver turns it off, and a
+//! release takes effect at once.
+//!
+//! | Method | Name |
+//! |---|---|
+//! | 0x120 | SET_ANTECEDENT_VOICE: handle, list in bits 17–16 (0 after the antecedent, 1 2D, 2 3D, 3 multipass) |
+//! | 0x124 | VOICE_ON: handle, envelope start states in bits 31–24 |
+//! | 0x128 | VOICE_OFF |
+//! | 0x12C | VOICE_RELEASE |
+//! | 0x140 | VOICE_PAUSE: bit 18 pauses, clear resumes |
+//! | 0x2F8 | SET_CURRENT_VOICE |
+//! | 0x2FC | VOICE_LOCK |
+//! | 0x300–0x3DC | the current voice's configuration (see [`voice_field`]) |
+//!
+//! Reference: xemu's `hw/xbox/mcpx/apu` for the method numbers, voice
+//! layout and notifier format (behaviour only).
+
+/// The APU registers the front end uses.
+pub(crate) mod reg {
+    /// Interrupt status (write 1 to clear; bit 0 summarises the rest).
+    pub(crate) const ISTS: u32 = 0x1000;
+    /// Interrupt enable (bit 0 is the master enable).
+    pub(crate) const IEN: u32 = 0x1004;
+    /// Front-end control: the method mode in bits 7–5 (0 running, 4
+    /// halted, 7 trapped) and the trap reason in bits 11–8.
+    pub(crate) const FECTL: u32 = 0x1100;
+    /// The current voice.
+    pub(crate) const FECV: u32 = 0x1110;
+    /// The antecedent voice and list.
+    pub(crate) const FEAV: u32 = 0x1118;
+    /// The notifier area's address in RAM.
+    pub(crate) const FENADDR: u32 = 0x115C;
+    /// The method and parameter a trap stopped at.
+    pub(crate) const FEDECMETH: u32 = 0x1300;
+    pub(crate) const FEDECPARAM: u32 = 0x1304;
+    /// Bit 15 lets the voice processor report idle voices to the front end.
+    pub(crate) const FETFORCE1: u32 = 0x1504;
+    /// A RAM address, and the dword the front end writes there when
+    /// FEMEMDATA is written: drivers use it to see that the front end has
+    /// caught up with them.
+    pub(crate) const FEMEMADDR: u32 = 0x1324;
+    pub(crate) const FEMEMDATA: u32 = 0x1334;
+    /// The voice structures' address in RAM.
+    pub(crate) const VPVADDR: u32 = 0x202C;
+    /// The top of the 2D, 3D and multipass voice lists (each followed by
+    /// its current and next registers).
+    pub(crate) const TOP_2D: u32 = 0x2054;
+    pub(crate) const TOP_3D: u32 = 0x2060;
+    pub(crate) const TOP_MP: u32 = 0x206C;
+}
+
+/// Interrupt status bits.
+pub mod ists {
+    /// Any enabled interrupt is pending.
+    pub const GLOBAL: u32 = 1 << 0;
+    /// A notifier was written.
+    pub const FE_NOTIFY: u32 = 1 << 5;
+    /// A voice event (a voice stopped).
+    pub const FE_VOICE: u32 = 1 << 6;
+    /// The front end trapped.
+    pub const FE_TRAP: u32 = 1 << 4;
+}
+
+/// A voice structure's size.
+const VOICE_SIZE: u32 = 0x80;
+/// No voice (list terminator).
+const NO_VOICE: u32 = 0xFFFF;
+
+/// Voice structure fields.
+mod field {
+    pub(super) const PAR_STATE: u32 = 0x54;
+    pub(super) const PAR_OFFSET: u32 = 0x58;
+    /// The pitch (bits 31–16) and the next voice in its list (15–0).
+    pub(super) const TAR_PITCH_LINK: u32 = 0x7C;
+}
+
+/// PAR_STATE bits.
+mod state {
+    pub(super) const PAUSED: u32 = 1 << 18;
+    pub(super) const ACTIVE: u32 = 1 << 21;
+    /// The filter and amplitude envelopes' states (bits 27–24, 31–28).
+    pub(super) const ENVELOPES: u32 = 0xFF00_0000;
+    /// Both envelopes in release.
+    pub(super) const RELEASE: u32 = 0x6600_0000;
+}
+
+/// A notifier's status byte: done.
+const NOTIFY_DONE: u8 = 1;
+
+/// The method the voice processor sends the front end for an idle voice.
+const SE2FE_IDLE_VOICE: u32 = 0x8000;
+/// FECTL's method mode field and its trapped value; the requested trap
+/// reason.
+const FECTL_MODE: u32 = 0xE0;
+const FECTL_TRAPPED: u32 = 0xE0;
+const FECTL_REASON: u32 = 0xF00;
+const REASON_REQUESTED: u32 = 0xF00;
+
+/// Where a voice configuration method writes in the current voice, and
+/// which bits: (field offset, mask).
+#[must_use]
+pub fn voice_field(method: u32) -> Option<(u32, u32)> {
+    Some(match method {
+        // CFG_VBIN, CFG_FMT, the envelopes and CFG_MISC: whole words.
+        0x300..=0x318 => (method - 0x300, u32::MAX),
+        0x31C => (0x1C, 0xFFFF),
+        0x360..=0x36C => (method - 0x300, u32::MAX),
+        0x374 | 0x378 => (method - 0x300, u32::MAX),
+        // The pitch shares its word with the list link.
+        0x37C => (field::TAR_PITCH_LINK, 0xFFFF_0000),
+        0x3A0 => (0x20, 0x00FF_FFFF),
+        0x3A4 => (0x24, 0x00FF_FFFF),
+        0x3D8 => (field::PAR_OFFSET, 0x00FF_FFFF),
+        0x3DC => (0x5C, 0x00FF_FFFF),
+        _ => return None,
+    })
+}
+
+/// The front end: what it needs of the APU's registers and RAM.
+pub(crate) struct FrontEnd<'a> {
+    pub(crate) regs: &'a mut [u32],
+    pub(crate) ram: &'a mut [u8],
+    /// Idle voices waiting to be reported to the front end.
+    pub(crate) idle: &'a mut std::collections::VecDeque<u32>,
+}
+
+impl FrontEnd<'_> {
+    fn reg(&self, r: u32) -> u32 {
+        self.regs[(r / 4) as usize]
+    }
+
+    fn set_reg(&mut self, r: u32, v: u32) {
+        self.regs[(r / 4) as usize] = v;
+    }
+
+    /// A voice's field address in RAM.
+    fn at(&self, voice: u32, f: u32) -> usize {
+        (self.reg(reg::VPVADDR) + voice * VOICE_SIZE + f) as usize
+    }
+
+    fn read(&self, voice: u32, f: u32) -> u32 {
+        let at = self.at(voice, f);
+        self.ram.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn write(&mut self, voice: u32, f: u32, v: u32) {
+        let at = self.at(voice, f);
+        if let Some(b) = self.ram.get_mut(at..at + 4) {
+            b.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn update(&mut self, voice: u32, f: u32, mask: u32, v: u32) {
+        let old = self.read(voice, f);
+        self.write(voice, f, (old & !mask) | (v & mask));
+    }
+
+    /// Runs a method.
+    pub(crate) fn method(&mut self, method: u32, arg: u32) {
+        let handle = arg & 0xFFFF;
+        match method {
+            0x120 => self.set_reg(reg::FEAV, arg),
+            0x124 => self.voice_on(handle, arg),
+            0x128 => self.voice_off(handle),
+            // No envelopes run yet: a release ends the voice at once.
+            0x12C => {
+                self.update(handle, field::PAR_STATE, state::ENVELOPES, state::RELEASE);
+                self.voice_off(handle);
+            }
+            0x140 => {
+                let paused = if arg & (1 << 18) != 0 { state::PAUSED } else { 0 };
+                self.update(handle, field::PAR_STATE, state::PAUSED, paused);
+            }
+            0x2F8 => self.set_reg(reg::FECV, arg),
+            _ => {
+                if let Some((f, mask)) = voice_field(method) {
+                    let voice = self.reg(reg::FECV) & 0xFFFF;
+                    self.update(voice, f, mask, arg);
+                }
+            }
+        }
+    }
+
+    /// Links a voice into a list and starts it.
+    fn voice_on(&mut self, voice: u32, arg: u32) {
+        let feav = self.reg(reg::FEAV);
+        let antecedent = feav & 0xFFFF;
+        let top = match (feav >> 16) & 3 {
+            1 => Some(reg::TOP_2D),
+            2 => Some(reg::TOP_3D),
+            3 => Some(reg::TOP_MP),
+            _ => None,
+        };
+        let next = match top {
+            // At the head of its list.
+            Some(top) => {
+                let old = self.reg(top) & 0xFFFF;
+                self.set_reg(top, voice);
+                old
+            }
+            // After the antecedent.
+            None if antecedent != NO_VOICE => {
+                let old = self.read(antecedent, field::TAR_PITCH_LINK) & 0xFFFF;
+                self.update(antecedent, field::TAR_PITCH_LINK, 0xFFFF, voice);
+                old
+            }
+            None => NO_VOICE,
+        };
+        self.update(voice, field::TAR_PITCH_LINK, 0xFFFF, next);
+        self.update(voice, field::PAR_OFFSET, 0x00FF_FFFF, 0);
+        let envelopes = arg & state::ENVELOPES;
+        self.update(
+            voice,
+            field::PAR_STATE,
+            state::ENVELOPES | state::ACTIVE | state::PAUSED,
+            envelopes | state::ACTIVE,
+        );
+    }
+
+    /// Stops a voice: inactive, its notifier done, the voice and notify
+    /// interrupts raised. It stays in its list (skipped while inactive).
+    fn voice_off(&mut self, voice: u32) {
+        self.update(voice, field::PAR_STATE, state::ACTIVE, 0);
+        // A streamed voice has two notifiers (buffers A and B); until
+        // streams are played, the first is the one that completes.
+        let notifier = self.reg(reg::FENADDR) + 16 * (2 + 4 * voice) + 15;
+        if let Some(b) = self.ram.get_mut(notifier as usize) {
+            *b = NOTIFY_DONE;
+        }
+        let ists = self.reg(reg::ISTS) | ists::FE_VOICE | ists::FE_NOTIFY;
+        self.set_reg(reg::ISTS, ists);
+        if self.reg(reg::FETFORCE1) & (1 << 15) != 0 {
+            self.idle.push_back(voice);
+        }
+    }
+
+    /// Traps the front end on the next idle voice, if it is running.
+    pub(crate) fn trap_idle_voice(&mut self) {
+        let fectl = self.reg(reg::FECTL);
+        if fectl & FECTL_MODE != 0 {
+            return;
+        }
+        let Some(voice) = self.idle.pop_front() else { return };
+        self.set_reg(reg::FEDECMETH, SE2FE_IDLE_VOICE);
+        self.set_reg(reg::FEDECPARAM, voice);
+        let fectl = (fectl & !(FECTL_MODE | FECTL_REASON)) | FECTL_TRAPPED | REASON_REQUESTED;
+        self.set_reg(reg::FECTL, fectl);
+        let ists = self.reg(reg::ISTS) | ists::FE_TRAP;
+        self.set_reg(reg::ISTS, ists);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FrontEnd, reg};
+
+    const VOICES: u32 = 0x1_0000;
+    const NOTIFIERS: u32 = 0x2_0000;
+
+    fn word(ram: &[u8], at: u32) -> u32 {
+        let at = at as usize;
+        u32::from_le_bytes([ram[at], ram[at + 1], ram[at + 2], ram[at + 3]])
+    }
+
+    fn front_end<'a>(
+        regs: &'a mut [u32],
+        ram: &'a mut [u8],
+        idle: &'a mut std::collections::VecDeque<u32>,
+    ) -> FrontEnd<'a> {
+        FrontEnd { regs, ram, idle }
+    }
+
+    fn setup() -> (Vec<u32>, Vec<u8>) {
+        let mut regs = vec![0; 0x2_0000];
+        regs[(reg::VPVADDR / 4) as usize] = VOICES;
+        regs[(reg::FENADDR / 4) as usize] = NOTIFIERS;
+        for top in [reg::TOP_2D, reg::TOP_3D, reg::TOP_MP] {
+            regs[(top / 4) as usize] = 0xFFFF;
+        }
+        (regs, vec![0; 0x4_0000])
+    }
+
+    #[test]
+    fn configures_links_and_stops_voices() {
+        let (mut regs, mut ram) = setup();
+        let mut idle = std::collections::VecDeque::new();
+        let mut fe = front_end(&mut regs, &mut ram, &mut idle);
+        fe.method(0x2F8, 3); // current voice 3
+        fe.method(0x304, 0x5200_E0E6); // CFG_FMT
+        fe.method(0x37C, 0x1234_5678); // pitch only
+        fe.method(0x120, 0x1_FFFF); // 2D list
+        fe.method(0x124, 0x5000_0003); // on; amplitude envelope state 5
+        fe.method(0x2F8, 5);
+        fe.method(0x120, 0x1_FFFF);
+        fe.method(0x124, 5);
+        let voice = |v: u32, f: u32| VOICES + v * 0x80 + f;
+        assert_eq!(word(&ram, voice(3, 0x04)), 0x5200_E0E6);
+        assert_eq!(word(&ram, voice(3, 0x7C)), 0x1234_FFFF, "pitch set; the end of the 2D list");
+        assert_eq!(word(&ram, voice(5, 0x7C)) & 0xFFFF, 3, "voice 5 heads the list, then 3");
+        assert_eq!(regs[(reg::TOP_2D / 4) as usize], 5);
+        assert_eq!(word(&ram, voice(3, 0x54)), 0x5020_0000, "active, envelopes from VOICE_ON");
+
+        let mut idle = std::collections::VecDeque::new();
+        let mut fe = front_end(&mut regs, &mut ram, &mut idle);
+        fe.method(0x128, 3);
+        assert_eq!(word(&ram, voice(3, 0x54)) & (1 << 21), 0, "inactive");
+        assert_eq!(ram[(NOTIFIERS + 16 * (2 + 4 * 3) + 15) as usize], 1, "its notifier done");
+        assert_eq!(regs[(reg::ISTS / 4) as usize] & 0x60, 0x60, "voice and notify interrupts");
+    }
+
+    #[test]
+    fn pause_and_release() {
+        let (mut regs, mut ram) = setup();
+        let mut idle = std::collections::VecDeque::new();
+        let mut fe = front_end(&mut regs, &mut ram, &mut idle);
+        fe.method(0x120, 0x1_FFFF);
+        fe.method(0x124, 7);
+        fe.method(0x140, 7 | 1 << 18);
+        let state = |ram: &[u8]| word(ram, VOICES + 7 * 0x80 + 0x54);
+        assert_ne!(state(fe.ram) & (1 << 18), 0, "paused");
+        fe.method(0x140, 7);
+        assert_eq!(state(fe.ram) & (1 << 18), 0, "resumed");
+        fe.method(0x12C, 7);
+        assert_eq!(state(&ram) & (1 << 21), 0, "released at once: no envelopes run yet");
+    }
+
+    #[test]
+    fn idle_voices_trap_the_front_end_one_at_a_time() {
+        let (mut regs, mut ram) = setup();
+        regs[(reg::FETFORCE1 / 4) as usize] = 1 << 15;
+        let mut idle = std::collections::VecDeque::new();
+        let mut fe = front_end(&mut regs, &mut ram, &mut idle);
+        fe.method(0x128, 4);
+        fe.method(0x128, 9);
+        assert_eq!(regs[(reg::FECTL / 4) as usize], 0, "not during the method");
+        front_end(&mut regs, &mut ram, &mut idle).trap_idle_voice(); // a frame
+        assert_eq!(regs[(reg::FEDECMETH / 4) as usize], 0x8000);
+        assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 4);
+        assert_eq!(regs[(reg::FECTL / 4) as usize] & 0xFE0, 0xFE0, "trapped, reason: requested");
+        assert_ne!(regs[(reg::ISTS / 4) as usize] & 0x10, 0, "the trap interrupt");
+        // The driver sets the front end running again: the next voice.
+        regs[(reg::FECTL / 4) as usize] = 0;
+        front_end(&mut regs, &mut ram, &mut idle).trap_idle_voice();
+        assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 9);
+        regs[(reg::FECTL / 4) as usize] = 0;
+        front_end(&mut regs, &mut ram, &mut idle).trap_idle_voice();
+        assert_eq!(regs[(reg::FECTL / 4) as usize], 0, "nothing left");
+    }
+}

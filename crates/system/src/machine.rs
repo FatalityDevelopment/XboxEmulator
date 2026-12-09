@@ -246,6 +246,18 @@ impl Machine {
         false
     }
 
+    /// Runs an APU audio frame.
+    pub(crate) fn apu_frame(&mut self) {
+        self.apu.frame(&mut self.ram);
+        self.update_apu_irq();
+    }
+
+    /// Drives IRQ 5 from the APU's interrupt line.
+    fn update_apu_irq(&mut self) {
+        let level = self.apu.irq();
+        self.pic.set_irq(irq::APU, level);
+    }
+
     /// Re-drives IRQ 3 from the NV2A's interrupt line.
     pub(crate) fn update_gpu_irq(&mut self) {
         let level = self.gpu.irq();
@@ -310,7 +322,8 @@ impl Machine {
         }
         let apu = addr.wrapping_sub(APU_BASE);
         if apu < APU_SIZE {
-            return self.apu.write8(apu, v);
+            self.apu.write8(apu, v, &mut self.ram);
+            return self.update_apu_irq();
         }
         let aci = addr.wrapping_sub(ACI_BASE);
         if aci < ACI_SIZE {
@@ -464,7 +477,8 @@ impl Bus for Machine {
                     return;
                 }
                 if addr.wrapping_sub(APU_BASE) < APU_SIZE && addr & 3 == 0 {
-                    return self.apu.write32(addr - APU_BASE, value);
+                    self.apu.write32(addr - APU_BASE, value, &mut self.ram);
+                    return self.update_apu_irq();
                 }
                 if addr.wrapping_sub(ACI_BASE) < ACI_SIZE && addr & 3 == 0 {
                     return self.aci.write32(addr - ACI_BASE, value);
