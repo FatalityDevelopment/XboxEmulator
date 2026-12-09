@@ -1,0 +1,23 @@
+//! The Xbox console: the Pentium III on a bus with the RAM, flash and MCPX
+//! ROM, PCI configuration, the MCPX's 8259 PICs, 8254 PIT and CMOS, and
+//! the run loop that keeps the devices on time.
+//!
+//! Booting is low-level, as on the hardware: the CPU starts at the reset
+//! vector, in the MCPX ROM when one is given, otherwise at the top of the
+//! flash image. The user's MCPX ROM and flash images are never part of
+//! this repository; tests use images built in code.
+//!
+//! Reference: xboxdevwiki "Memory", "PCI", "Boot Process"; xemu
+//! `hw/xbox/` for behaviour (read, never copied).
+
+mod machine;
+pub mod pci;
+mod pic;
+mod pit;
+mod xbox;
+
+pub use machine::{APERTURE_BASE, FLASH_BASE, MCPX_BASE, MCPX_SIZE, Machine, Unhandled};
+pub use pic::Pic;
+pub use pit::{PIT_HZ, Pit};
+pub use xbox::{CPU_HZ, Xbox, irq};
+pub use xbox_cpu as cpu;

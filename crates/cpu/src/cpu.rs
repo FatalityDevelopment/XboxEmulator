@@ -339,6 +339,12 @@ impl Cpu {
         self.cycles
     }
 
+    /// Moves time forward to `cycles` without running anything, for a
+    /// halted CPU waiting for the next event. Time never goes back.
+    pub fn advance_to(&mut self, cycles: u64) {
+        self.cycles = self.cycles.max(cycles);
+    }
+
     /// In protected mode (CR0.PE).
     #[inline]
     pub(crate) fn protected(&self) -> bool {

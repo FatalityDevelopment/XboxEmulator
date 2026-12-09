@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 xbox-cpu = { path = "../cpu" }
 xbox-disc = { path = "../disc" }
+xbox-system = { path = "../system" }
 xbox-xbe = { path = "../xbe" }
 
 [lints]

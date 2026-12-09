@@ -12,10 +12,11 @@ An original Xbox emulator written in Rust. The crates (see
   the integer interpreter in real and protected mode, segmentation,
   paging with a software TLB, exceptions and interrupts, the system
   instructions, the x87 FPU, MMX and SSE, and the disassembler.
-- `crates/system` — `xbox-system`: the console (`Xbox`): the physical
-  memory map, PCI, the MCPX (boot ROM overlay, flash, 8259 PICs, 8254 PIT,
-  CMOS/RTC, ACPI timer, SMBus and its devices: SMC, video encoder,
-  EEPROM, thermometer), IDE (hard disk, DVD drive), the scheduler.
+- `crates/system` ✱ — `xbox-system`: the console (`Xbox`): the physical
+  memory map (RAM, the NV2A aperture, flash and the MCPX ROM overlay),
+  PCI configuration, the 8259 PICs, the 8254 PIT, CMOS, POST codes and
+  the run loop; later the ACPI timer, SMBus and its devices (SMC, video
+  encoder, EEPROM, thermometer) and IDE (hard disk, DVD drive).
 - `crates/gpu` — `xbox-gpu`: the NV2A (PMC, PFIFO, PGRAPH, PCRTC, PRAMDAC,
   PTIMER, the push buffer), a software reference renderer, later a GPU
   backend.
@@ -26,7 +27,7 @@ An original Xbox emulator written in Rust. The crates (see
 - `crates/debug`, `crates/debug-server`, `crates/mcp` — the debugger
   engine, its Console Debug Protocol gRPC server and the MCP server, as
   in NdsEmulator.
-- `crates/frontend` ✱ — the `xbox` CLI (`info`, `disasm`, `bench`).
+- `crates/frontend` ✱ — the `xbox` CLI (`info`, `run`, `disasm`, `bench`).
 
 No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide). A
 future exception (a JIT or a GPU backend) needs the owner's approval and is
@@ -82,6 +83,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release -p xbox -- info default.xbe            # XBE header, certificate, sections
 cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XDVDFS files), its default.xbe
+cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--ms N]   # boot headless, print state
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched

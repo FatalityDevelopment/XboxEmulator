@@ -6,7 +6,8 @@ An original Xbox emulator written in Rust.
 
 Early: the workspace, its rules and tooling are in place, Xbox
 executables and disc images can be read, and the x86 CPU runs integer code
-in real and protected mode with paging. See
+in real and protected mode with paging, and the console boots from the
+reset vector with its memory map, PCI, interrupt controllers and timer. See
 [docs/roadmap.md](docs/roadmap.md) for what is done and what is next, and
 [docs/architecture.md](docs/architecture.md) for how the crates map onto the
 hardware.
@@ -17,6 +18,7 @@ hardware.
 | Disc images | XDVDFS on XISO and full redump images (XGD1–3): volume, directory trees, file reads |
 | x86 CPU | Real and protected mode, segmentation, paging (4 KiB and 4 MiB pages, software TLB), exceptions and interrupts, every integer instruction, CR/DR/MSR/CPUID/RDTSC, the x87 FPU (exact 80-bit storage, f64 arithmetic), MMX and SSE with MXCSR exceptions and FXSAVE; about 35 MIPS (`xbox bench`) |
 | Disassembler | The whole Pentium III set in llvm-objdump's Intel syntax, checked against it (`scripts/disasm-roundtrip.py`); `xbox disasm` |
+| System | RAM, NV2A aperture, flash, the MCPX ROM overlay (hidden through the LPC bridge), PCI configuration with BAR sizing, 8259 PICs, 8254 PIT, CMOS, POST codes; `xbox run` |
 | Everything else | Planned |
 
 ## Building
@@ -33,6 +35,8 @@ cargo test --workspace
 ```sh
 xbox info <default.xbe>            # print an XBE's headers, sections and libraries
 xbox info <game.iso> [--files]     # print a disc's volume (and every file) and its default.xbe
+xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--ram 64|128] [--ms N]
+                                   # boot headless from the reset vector, print the CPU state
 xbox disasm <default.xbe | file.bin> [--base A] [--start A] [--count N] [--16]
                                    # disassemble from the entry point (or a raw binary)
 xbox bench [--millions N]          # CPU speed: a fixed loop, in MIPS
