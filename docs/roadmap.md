@@ -15,7 +15,8 @@
 | x87 | ✅ Done | Exact 80-bit storage and conversions; arithmetic in f64 |
 | MMX, SSE | ✅ Done | Pentium III set: SSE2 encodings raise #UD |
 | IDE: hard disk (PIO, DMA, security) | ✅ Done | Raw images; `--hdd` is read-only unless `--hdd-writable` |
-| IDE: DVD drive (ATAPI), FATX | ⏳ | Next |
+| IDE: DVD drive (ATAPI) | ✅ Done | Security check reported as passed; `--dvd` |
+| FATX | ⏳ | Browsing and formatting hard disk images |
 | NV2A: PMC, PTIMER, PFIFO, PCRTC, scan-out | ⏳ | First picture (boot animation) |
 | Debugger engine + Console Debug Protocol server | ⏳ | For Code Designer Studio, see `codedesigner-plugin.md` |
 | NV2A PGRAPH: software renderer | ⏳ | |

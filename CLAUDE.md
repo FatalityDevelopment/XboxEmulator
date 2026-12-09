@@ -17,7 +17,7 @@ An original Xbox emulator written in Rust. The crates (see
   PCI configuration, the 8259 PICs, the 8254 PIT, the ACPI timer, CMOS,
   POST codes, the SMBus and its devices (SMC, EEPROM, video encoder,
   thermometer), the IDE channel with the hard disk (PIO, bus-master DMA,
-  the security lock) and the run loop; later the DVD drive.
+  the security lock) and the ATAPI DVD drive, and the run loop.
 - `crates/gpu` — `xbox-gpu`: the NV2A (PMC, PFIFO, PGRAPH, PCRTC, PRAMDAC,
   PTIMER, the push buffer), a software reference renderer, later a GPU
   backend.
@@ -84,7 +84,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run --release -p xbox -- info default.xbe            # XBE header, certificate, sections
 cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XDVDFS files), its default.xbe
-cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--ms N]   # boot headless (--hdd-writable to let it write)
+cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--dvd game.iso] [--ms N]   # boot headless (--hdd-writable to let it write)
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched

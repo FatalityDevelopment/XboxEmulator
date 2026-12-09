@@ -10,6 +10,7 @@
 //! Reference: xboxdevwiki "Memory", "PCI", "Boot Process"; xemu
 //! `hw/xbox/` for behaviour (read, never copied).
 
+pub mod atapi;
 pub mod disk;
 pub mod ide;
 mod machine;
