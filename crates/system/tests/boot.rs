@@ -192,3 +192,32 @@ fn the_smc_resets_the_console() {
     assert!(x.machine.post_codes.len() >= 2, "the program ran again after the reset");
     assert!(!x.cpu.is_halted());
 }
+
+#[test]
+fn rep_insw_reads_identify_data() {
+    let mut x = Xbox::new(
+        Machine::new(
+            64,
+            flash(&[
+                &[0xba, 0xf6, 0x01], // mov dx, 0x1f6
+                &[0xb0, 0xa0],       // mov al, 0xa0
+                &[0xee],             // out dx, al
+                &[0xb2, 0xf7],       // mov dl, 0xf7
+                &[0xb0, 0xec],       // mov al, 0xec
+                &[0xee],             // out dx, al
+                &[0xb2, 0xf0],       // mov dl, 0xf0
+                &[0xbf, 0x00, 0x06], // mov di, 0x600
+                &[0xb9, 0x00, 0x01], // mov cx, 256
+                &[0xfc],             // cld
+                &[0xf3, 0x6d],       // rep insw
+                &[0xf4],             // hlt
+            ]),
+            None,
+        )
+        .with_disk(Box::new(xbox_system::disk::MemoryDisk::new(1000))),
+    );
+    x.run(2000).unwrap();
+    assert!(x.cpu.is_halted());
+    let w60 = u16::from_le_bytes([x.machine.ram()[0x600 + 120], x.machine.ram()[0x600 + 121]]);
+    assert_eq!(w60, 1000, "IDENTIFY word 60: the sector count");
+}

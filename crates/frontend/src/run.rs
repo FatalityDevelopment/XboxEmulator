@@ -2,6 +2,7 @@
 //! for a while and reports where the CPU got to.
 
 use xbox_system::cpu::{Seg, disassemble};
+use xbox_system::disk::FileDisk;
 use xbox_system::{CPU_HZ, Machine, Xbox};
 
 /// What to run.
@@ -13,6 +14,8 @@ pub(crate) struct Options {
     pub(crate) mcpx: Option<String>,
     /// The EEPROM (256 bytes).
     pub(crate) eeprom: Option<String>,
+    /// A raw hard disk image, and whether the guest may write it.
+    pub(crate) hdd: Option<(String, bool)>,
     /// RAM in MiB (64, or 128 for a development kit).
     pub(crate) ram: usize,
     /// How long to run, in milliseconds of console time.
@@ -42,6 +45,10 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
             return Err(format!("{p}: the EEPROM is 256 bytes"));
         }
         machine = machine.with_eeprom(&e);
+    }
+    if let Some((p, writable)) = &o.hdd {
+        let disk = FileDisk::open(p, *writable).map_err(|e| format!("opening {p}: {e}"))?;
+        machine = machine.with_disk(Box::new(disk));
     }
     let mut x = Xbox::new(machine);
     let result = x.run(o.ms * (CPU_HZ / 1000));

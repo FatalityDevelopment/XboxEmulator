@@ -10,7 +10,7 @@
 //!
 //! Ports: PICs 0x20/0xA0, PIT 0x40–0x43, port B 0x61, CMOS 0x70/0x71,
 //! POST codes 0x80, PCI 0xCF8–0xCFF, the ACPI timer 0x8008, SMBus
-//! 0xC000–0xC00F.
+//! 0xC000–0xC00F, IDE 0x1F0–0x1F7 and 0x3F6, IDE bus master 0xFF60–0xFF67.
 //!
 //! The ACPI timer is the kernel's performance counter: 24 bits at
 //! 3.375 MHz (check against xemu's MCPX ACPI model).
@@ -19,6 +19,8 @@
 
 use xbox_cpu::Bus;
 
+use crate::disk::Disk;
+use crate::ide::Ide;
 use crate::pci::{LPC, LPC_ROM_CONTROL, Pci};
 use crate::pic::Pic;
 use crate::pit::Pit;
@@ -67,6 +69,8 @@ pub struct Machine {
     pub pci: Pci,
     /// The SMBus and its devices.
     pub smbus: SmBus,
+    /// The IDE channel and its drives.
+    pub ide: Ide,
     cmos: [u8; 128],
     cmos_index: u8,
     port_b: u8,
@@ -98,6 +102,7 @@ impl Machine {
             pit: Pit::default(),
             pci: Pci::new(),
             smbus: SmBus::new(None),
+            ide: Ide::new(None),
             cmos,
             cmos_index: 0,
             port_b: 0,
@@ -113,6 +118,23 @@ impl Machine {
     pub fn with_eeprom(mut self, eeprom: &[u8]) -> Self {
         self.smbus = SmBus::new(Some(eeprom));
         self
+    }
+
+    /// Attaches a hard disk to the IDE master.
+    #[must_use]
+    pub fn with_disk(mut self, disk: Box<dyn Disk>) -> Self {
+        self.ide = Ide::new(Some(disk));
+        self
+    }
+
+    /// After an IDE access: runs a DMA the bus master is ready for, and
+    /// raises IRQ 14 if the drive asked.
+    fn ide_done(&mut self) {
+        self.ide.service(&mut self.ram);
+        if self.ide.irq {
+            self.ide.irq = false;
+            self.pic.pulse(irq::IDE);
+        }
     }
 
     /// Hides or shows the MCPX ROM again (a reset shows it).
@@ -204,6 +226,9 @@ impl Machine {
             0xCF8..=0xCFF => self.pci.read(port, 1) as u8,
             0x8008..=0x800B => (self.acpi_timer() >> (8 * (port - ACPI_TIMER))) as u8,
             0xC000..=0xC00F => self.smbus.read(port - SMBUS_BASE),
+            0x1F0 => self.ide.read_data() as u8,
+            0x1F1..=0x1F7 | 0x3F6 => self.ide.read(port),
+            0xFF60..=0xFF67 => self.ide.bm_read(port - 0xFF60),
             _ => {
                 self.unhandled(true, u32::from(port));
                 0xFF
@@ -230,6 +255,18 @@ impl Machine {
             0x70 => self.cmos_index = v,
             0x71 => self.cmos[usize::from(self.cmos_index & 0x7F)] = v,
             0x80 => self.post_codes.push(v),
+            0x1F0 => {
+                self.ide.write_data(u16::from(v));
+                self.ide_done();
+            }
+            0x1F1..=0x1F7 | 0x3F6 => {
+                self.ide.write(port, v);
+                self.ide_done();
+            }
+            0xFF60..=0xFF67 => {
+                self.ide.bm_write(port - 0xFF60, v);
+                self.ide_done();
+            }
             0xCF8..=0xCFF => self.pci_write(port, u32::from(v), 1),
             _ => self.unhandled(true, u32::from(port)),
         }
@@ -313,6 +350,11 @@ impl Bus for Machine {
         if (0xCFC..0xD00).contains(&port) {
             return self.pci.read(port, 2) as u16;
         }
+        if port == 0x1F0 {
+            let v = self.ide.read_data();
+            self.ide_done();
+            return v;
+        }
         u16::from_le_bytes([self.port_read8(port), self.port_read8(port.wrapping_add(1))])
     }
 
@@ -322,6 +364,12 @@ impl Bus for Machine {
         }
         if port == ACPI_TIMER {
             return self.acpi_timer();
+        }
+        if port == 0x1F0 {
+            let lo = self.ide.read_data();
+            let hi = self.ide.read_data();
+            self.ide_done();
+            return u32::from(lo) | (u32::from(hi) << 16);
         }
         u32::from_le_bytes(std::array::from_fn(|i| self.port_read8(port.wrapping_add(i as u16))))
     }
@@ -334,6 +382,10 @@ impl Bus for Machine {
         if (0xCFC..0xD00).contains(&port) {
             return self.pci_write(port, u32::from(value), 2);
         }
+        if port == 0x1F0 {
+            self.ide.write_data(value);
+            return self.ide_done();
+        }
         for (i, b) in value.to_le_bytes().into_iter().enumerate() {
             self.port_write8(port.wrapping_add(i as u16), b);
         }
@@ -342,6 +394,11 @@ impl Bus for Machine {
     fn io_write32(&mut self, port: u16, value: u32) {
         if (0xCF8..0xD00).contains(&port) {
             return self.pci_write(port, value, 4);
+        }
+        if port == 0x1F0 {
+            self.ide.write_data(value as u16);
+            self.ide.write_data((value >> 16) as u16);
+            return self.ide_done();
         }
         for (i, b) in value.to_le_bytes().into_iter().enumerate() {
             self.port_write8(port.wrapping_add(i as u16), b);
