@@ -32,9 +32,15 @@ An original Xbox emulator written in Rust. The crates (see
   and AC'97.
 - `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.
 - `crates/nic` — `xbox-nic`: the nForce Ethernet controller.
-- `crates/debug`, `crates/debug-server`, `crates/mcp` — the debugger
-  engine, its Console Debug Protocol gRPC server and the MCP server, as
-  in NdsEmulator.
+- `crates/debug` ✱ — `xbox-debug`: the debugger engine: pause, resume,
+  step into/over, run-to, frame advance, execute breakpoints (hit counts,
+  temporary), memory spaces (`x86` linear, `physical`, `ram`, `flash`,
+  `eeprom`) read without side effects, registers and disassembly.
+- `crates/debug-server` ✱ — `xbox-debug-server`: the Console Debug
+  Protocol (`proto/consoledbg/v1`, gRPC via tonic, compiled by protox):
+  Target, Session, Execution, Breakpoints, Memory, Registers, Code and
+  Media; requests run as jobs on the emulation thread, as in NdsEmulator.
+- `crates/mcp` — `xbox-mcp`: the MCP server, a client of the debug server.
 - `crates/frontend` ✱ — the `xbox` CLI (`info`, `run`, `disasm`, `bench`).
 
 No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide). A
@@ -94,6 +100,7 @@ cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XD
 cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--dvd game.iso] [--ms N] [--screenshot out.png]   # boot headless (--hdd-writable to let it write)
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
+cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched
 scripts/x86-encode.py 'add eax, ebx' [--code16]            # x86 encodings for tests (LLVM)
 scripts/x86-encode.py --expand crates/cpu/tests/alu.rs     # fill in ENC("...") markers

@@ -1,0 +1,417 @@
+// Target: what the attached emulator is and has. Everything a client shows is driven by Describe, so one
+// client works for every console: CPUs and their registers, the whole memory bus, screens, input devices,
+// storage, expansion slots, settings and which optional features the emulator implements.
+
+syntax = "proto3";
+
+package consoledbg.v1;
+
+option csharp_namespace = "ConsoleDebug.V1";
+
+import "consoledbg/v1/common.proto";
+
+service Target {
+  // The protocol handshake: versions and limits. Cheap; call first.
+  rpc Hello(HelloRequest) returns (HelloReply);
+  // The full description of the running console. It can change (a game loads, a console is switched, an
+  // expansion pak is inserted): Session.Events sends DescriptionChanged, and the client calls Describe again.
+  rpc Describe(DescribeRequest) returns (TargetDescription);
+  // Consoles this emulator process can run (PX86 hosts many) and switching between them.
+  rpc ListSystems(ListSystemsRequest) returns (ListSystemsReply);
+  rpc SelectSystem(SelectSystemRequest) returns (SelectSystemReply);
+  // Load a game (path on this machine) and start, or unload it.
+  rpc LoadGame(LoadGameRequest) returns (LoadGameReply);
+  rpc UnloadGame(UnloadGameRequest) returns (UnloadGameReply);
+}
+
+message HelloRequest {
+  // The client's name and version, for the emulator's logs.
+  string client = 1;
+  // The protocol versions the client speaks, e.g. ["1.0"].
+  repeated string protocol_versions = 2;
+}
+
+message HelloReply {
+  // The version the server chose from the client's list.
+  string protocol_version = 1;
+  string emulator_name = 2;
+  string emulator_version = 3;
+  // The largest message the server accepts or sends, in bytes.
+  uint64 max_message_bytes = 4;
+  // gRPC services this server implements, fully qualified ("consoledbg.v1.Memory", "ps2.v1.Os").
+  repeated string services = 5;
+}
+
+message DescribeRequest {}
+
+message TargetDescription {
+  System system = 1;
+  // Null until a game is loaded.
+  optional Game game = 2;
+  repeated Cpu cpus = 3;
+  repeated MemorySpace spaces = 4;
+  repeated Screen screens = 5;
+  repeated InputPort input_ports = 6;
+  repeated StorageSlot storage = 7;
+  repeated ExpansionSlot expansions = 8;
+  // Cheat formats the emulator applies itself ("raw", "ps2-raw", "gameshark-n64", "game-genie-nes").
+  repeated string cheat_formats = 9;
+  // Optional features implemented. A client greys out what is missing and says why. Strings, so new ones
+  // need no proto change; docs/capabilities.md lists them and what each promises:
+  //   breakpoints.exec, breakpoints.memory, breakpoints.condition, breakpoints.log
+  //   execution.step-over, execution.step-out, execution.run-to, execution.frame-advance, execution.reset
+  //   memory.peek, memory.watch, memory.translate
+  //   code.disassemble, code.assemble, code.hints, code.search
+  //   media.audio, media.frames.png, media.frames.jpeg
+  //   input.inject
+  //   state.save, state.load
+  //   storage.create, storage.hot-swap
+  //   cheats.native
+  //   search, snapshots, snapshots.history, modules, symbols, threads, call-stack, trace.execution, trace.access,
+  //   settings.write
+  repeated string capabilities = 10;
+  // The emulator's settings as JSON Schema (draft 2020-12) with CDP UI hints; see settings.proto.
+  string settings_schema_json = 11;
+  // Console-specific services beyond this package ("ps2.v1.Os", "ps2.v1.Network").
+  repeated string extensions = 12;
+  // Increases whenever the description changes.
+  uint64 revision = 13;
+}
+
+message System {
+  // "ps2", "n64", "snes", "gba", "nds"...
+  string id = 1;
+  string name = 2;
+  string manufacturer = 3;
+  // A variant within the system ("gba-sp", "dsi", "slim"), if any.
+  string variant = 4;
+}
+
+message Game {
+  string title = 1;
+  // The disc or cartridge serial ("SCUS-97275"), when the format has one.
+  string serial = 2;
+  // A stable content hash (lower-case hex SHA-1 of the image, or of the main executable for disc games).
+  string sha1 = 3;
+  string path = 4;
+  string region = 5;
+}
+
+message Cpu {
+  // "ee", "iop", "vu0", "arm9", "vr4300", "s-cpu", "spc700"...
+  string id = 1;
+  string name = 2;
+  // The instruction set: "mips-r5900", "mips-r3000", "arm-v5te", "arm-v4t", "thumb", "mips-vr4300", "65816",
+  // "spc700", "6502", "sm83", "ppc-gekko". Code.Disassemble and Code.Assemble take these.
+  string isa = 3;
+  // Other instruction sets the CPU switches to (ARM CPUs: "thumb").
+  repeated string alternate_isas = 4;
+  bool big_endian = 5;
+  // Width of an address on this CPU, in bits.
+  uint32 address_bits = 6;
+  // The space this CPU fetches instructions from, for breakpoints and disassembly by default.
+  string code_space = 7;
+  repeated RegisterGroup register_groups = 8;
+  // Whether this CPU can be stepped and broken on independently ("vu1" may be stepped only with "ee").
+  bool independently_steppable = 9;
+  // The CPU-scoped capabilities this CPU has (breakpoints.*, execution.step-over, execution.step-out,
+  // execution.run-to, code.disassemble, code.assemble, code.hints, code.search, threads, call-stack,
+  // trace.execution). Empty: every CPU-scoped capability the target claims holds for this CPU. Not empty: only those
+  // listed do (Ps2Emulator's IOP lists no breakpoints or stepping, since it breaks and steps on the EE alone). Every
+  // id listed must also be claimed by the target.
+  repeated string capabilities = 10;
+}
+
+message RegisterGroup {
+  // "gpr", "cop0", "fpr", "vf", "vi", "flags"...
+  string id = 1;
+  string name = 2;
+  repeated Register registers = 3;
+}
+
+message Register {
+  // Unique within the CPU ("pc", "r4", "a0", "f12", "vf03", "cpsr").
+  string id = 1;
+  // Display name; aliases like "a0" for r4 go in `aliases`.
+  string name = 2;
+  repeated string aliases = 3;
+  uint32 bits = 4;
+  RegisterKind kind = 5;
+  bool writable = 6;
+  // Named bit ranges, for flag and control registers.
+  repeated Bitfield fields = 7;
+}
+
+enum RegisterKind {
+  REGISTER_KIND_UNSPECIFIED = 0;
+  REGISTER_KIND_GENERAL = 1;
+  REGISTER_KIND_PROGRAM_COUNTER = 2;
+  REGISTER_KIND_STACK_POINTER = 3;
+  REGISTER_KIND_FLAGS = 4;
+  REGISTER_KIND_FLOAT = 5;
+  REGISTER_KIND_VECTOR = 6;
+  REGISTER_KIND_CONTROL = 7;
+}
+
+message Bitfield {
+  string name = 1;
+  uint32 lsb = 2;
+  uint32 width = 3;
+  string description = 4;
+  // Named values ("0 = off", "1 = on").
+  map<uint64, string> values = 5;
+}
+
+// A memory space: something addressed on its own. CPU address spaces, physical buses and device memories
+// (GS VRAM, SPU2 RAM, RSP DMEM) are all spaces. Regions inside a space name its parts; every byte a console has
+// should be reachable through some space.
+message MemorySpace {
+  // "ee", "ee-ram", "iop-ram", "gs-vram", "spu2-ram", "rdram", "arm9", "vram-a"...
+  string id = 1;
+  string name = 2;
+  SpaceKind kind = 3;
+  // Total addressable size; the bus a CPU sees is usually its full address range.
+  uint64 size = 4;
+  // Where addresses start for display (a space can be addressed from a non-zero base).
+  uint64 base = 5;
+  bool writable = 6;
+  bool big_endian = 7;
+  // CPUs that see this space directly.
+  repeated string cpus = 8;
+  repeated Region regions = 9;
+  // Whether the emulator tracks dirtiness / supports Memory.Watch on it.
+  bool watchable = 10;
+}
+
+enum SpaceKind {
+  SPACE_KIND_UNSPECIFIED = 0;
+  // A CPU's view: virtual or physical addresses with all devices mapped (reads through it may have side
+  // effects on I/O, unless Memory.Read peeks).
+  SPACE_KIND_CPU_BUS = 1;
+  // Plain storage: RAM, ROM, BIOS, VRAM, sound RAM.
+  SPACE_KIND_MEMORY = 2;
+  // A block of I/O registers addressed on its own.
+  SPACE_KIND_IO = 3;
+}
+
+message Region {
+  string id = 1;
+  string name = 2;
+  uint64 start = 3;
+  uint64 length = 4;
+  RegionKind kind = 5;
+  string description = 6;
+  // For mirrors and views: the space and offset this region shows.
+  optional Address mirror_of = 7;
+  // Cached / uncached / kernel-segment views and similar, as free text ("kseg1, uncached").
+  string view = 8;
+  // Nested regions (a hardware block split into its controllers).
+  repeated Region children = 9;
+  // The I/O registers in this region, when the emulator knows them. Knowledge packs add more.
+  repeated IoRegister io_registers = 10;
+}
+
+enum RegionKind {
+  REGION_KIND_UNSPECIFIED = 0;
+  REGION_KIND_RAM = 1;
+  REGION_KIND_ROM = 2;
+  REGION_KIND_IO = 3;
+  REGION_KIND_MIRROR = 4;
+  REGION_KIND_UNMAPPED = 5;
+  REGION_KIND_DEVICE = 6;
+}
+
+message IoRegister {
+  string name = 1;
+  uint64 address = 2;
+  uint32 bits = 3;
+  IoAccess access = 4;
+  optional uint64 reset_value = 5;
+  string description = 6;
+  repeated Bitfield fields = 7;
+}
+
+enum IoAccess {
+  IO_ACCESS_UNSPECIFIED = 0;
+  IO_ACCESS_READ_WRITE = 1;
+  IO_ACCESS_READ_ONLY = 2;
+  IO_ACCESS_WRITE_ONLY = 3;
+  // Writing 1 to a bit clears it.
+  IO_ACCESS_WRITE_ONE_TO_CLEAR = 4;
+  // Reading has side effects (a FIFO pop); Memory.Read with peek avoids them where the emulator can.
+  IO_ACCESS_READ_SIDE_EFFECTS = 5;
+}
+
+message Screen {
+  // "main", "top", "bottom", "left-eye"...
+  string id = 1;
+  string name = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+  // Display aspect (4:3 TVs show 512x448 as 4:3): numerator and denominator.
+  uint32 aspect_x = 5;
+  uint32 aspect_y = 6;
+  bool touch = 7;
+  // Screens shown together share a group, with suggested placement ("nds": top above bottom).
+  string layout_group = 8;
+  ScreenPlacement placement = 9;
+}
+
+enum ScreenPlacement {
+  SCREEN_PLACEMENT_UNSPECIFIED = 0;
+  SCREEN_PLACEMENT_ABOVE = 1;
+  SCREEN_PLACEMENT_BELOW = 2;
+  SCREEN_PLACEMENT_LEFT = 3;
+  SCREEN_PLACEMENT_RIGHT = 4;
+}
+
+message InputPort {
+  // "port-1", "port-2", "builtin", "multitap-1a"...
+  string id = 1;
+  string name = 2;
+  // Devices that can be plugged in here, and which one is.
+  repeated InputDevice devices = 3;
+  string current_device = 4;
+  // Accessory slots on the device in this port (an N64 pad's pak slot): ids into `expansions`.
+  repeated string accessory_slots = 5;
+}
+
+message InputDevice {
+  // "dualshock2", "n64-pad", "snes-pad", "super-scope", "nds-builtin", "none"...
+  string id = 1;
+  string name = 2;
+  repeated InputControl controls = 3;
+}
+
+message InputControl {
+  // "cross", "start", "l-stick-x", "touch"...
+  string id = 1;
+  string name = 2;
+  InputControlKind kind = 3;
+  // Analog range (sticks, pressure, triggers).
+  double min = 4;
+  double max = 5;
+  // Whether a button reports pressure (DualShock 2).
+  bool pressure = 6;
+}
+
+enum InputControlKind {
+  INPUT_CONTROL_KIND_UNSPECIFIED = 0;
+  INPUT_CONTROL_KIND_BUTTON = 1;
+  INPUT_CONTROL_KIND_AXIS = 2;
+  INPUT_CONTROL_KIND_TRIGGER = 3;
+  // A touch screen or light gun: x/y in the screen's pixels plus pressed.
+  INPUT_CONTROL_KIND_POINTER = 4;
+  INPUT_CONTROL_KIND_KEYBOARD = 5;
+}
+
+// Where a save medium goes: memory card slots, an HDD, a cartridge's save chip, a controller pak, an SD card.
+message StorageSlot {
+  // "memcard-1", "hdd", "cart-save", "controller-pak-1", "sd"...
+  string id = 1;
+  string name = 2;
+  StorageKind kind = 3;
+  // Formats it accepts, for creating new media.
+  repeated StorageFormat formats = 4;
+  // Media can be swapped while running.
+  bool hot_swap = 5;
+  // What is inserted; null when empty.
+  optional StorageMedium current = 6;
+  // The expansion option that provides this slot, if any (a Controller Pak).
+  string provided_by = 7;
+}
+
+enum StorageKind {
+  STORAGE_KIND_UNSPECIFIED = 0;
+  STORAGE_KIND_MEMORY_CARD = 1;
+  STORAGE_KIND_HARD_DISK = 2;
+  STORAGE_KIND_CARTRIDGE_SAVE = 3;
+  STORAGE_KIND_CONTROLLER_PAK = 4;
+  STORAGE_KIND_SD_CARD = 5;
+  STORAGE_KIND_DISK_DRIVE = 6;
+  STORAGE_KIND_OTHER = 7;
+}
+
+message StorageFormat {
+  // "ps2-memcard-8mb", "ps2-hdd-apa", "folder", "n64-mempak", "eeprom-4k"...
+  string id = 1;
+  string name = 2;
+  // Sizes it can be created at, in bytes (empty: the size is fixed or free-form).
+  repeated uint64 sizes = 3;
+  // File extensions it is stored as (".ps2", ".mcd", ".mpk", ".sav", ".raw"); empty for folder-backed media.
+  repeated string extensions = 4;
+}
+
+message StorageMedium {
+  // A file or folder on this machine.
+  string path = 1;
+  string format = 2;
+  uint64 size = 3;
+  bool read_only = 4;
+}
+
+// Somewhere hardware is added: a console's expansion bay or pak slot, a controller's accessory slot, a
+// cartridge's second slot.
+message ExpansionSlot {
+  // "n64-expansion", "controller-1-pak", "nds-slot-2", "ps2-expansion-bay"...
+  string id = 1;
+  string name = 2;
+  // "console", or the input port it hangs off ("port-1").
+  string location = 3;
+  repeated ExpansionOption options = 4;
+  // The option inserted ("none" when empty).
+  string current = 5;
+}
+
+message ExpansionOption {
+  // "none", "expansion-pak", "controller-pak", "rumble-pak", "transfer-pak", "network-adapter", "hdd"...
+  string id = 1;
+  string name = 2;
+  string description = 3;
+  // Changing to or from it needs a reset.
+  bool requires_reset = 4;
+  // What it adds when inserted, as ids that then appear in the description.
+  repeated string adds_storage = 5;
+  repeated string adds_spaces = 6;
+  repeated string adds_settings = 7;
+}
+
+message ListSystemsRequest {}
+
+message ListSystemsReply {
+  repeated SystemEntry systems = 1;
+  // The id of the running system.
+  string current = 2;
+}
+
+message SystemEntry {
+  System system = 1;
+  // Whether this build can run it now (a disabled stub core reports false).
+  bool available = 2;
+  // Game file extensions it opens (".z64", ".n64", ".iso").
+  repeated string extensions = 3;
+}
+
+message SelectSystemRequest {
+  string system = 1;
+}
+
+message SelectSystemReply {}
+
+message LoadGameRequest {
+  string path = 1;
+  // The system to run it on; empty to choose by the file.
+  string system = 2;
+  // Start paused at the first instruction.
+  bool start_paused = 3;
+  // BIOS / firmware files by name ("bios", "nvram", "arm9-bios"), when the system needs them.
+  map<string, string> firmware = 4;
+}
+
+message LoadGameReply {
+  Game game = 1;
+}
+
+message UnloadGameRequest {}
+
+message UnloadGameReply {}

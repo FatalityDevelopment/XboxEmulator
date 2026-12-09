@@ -1,0 +1,40 @@
+// Console Debug Protocol (CDP) v1: types shared by every service.
+//
+// Ids are strings chosen by the emulator and reported by Target.Describe ("ee", "iop", "arm9", "ee-ram",
+// "iop-ram", "memcard-1"...). Clients never hard-code a console: they use the ids Describe returns.
+
+syntax = "proto3";
+
+package consoledbg.v1;
+
+option csharp_namespace = "ConsoleDebug.V1";
+
+// A place in memory: a space id from Describe and an address within it.
+message Address {
+  string space = 1;
+  uint64 address = 2;
+}
+
+message AddressRange {
+  string space = 1;
+  uint64 address = 2;
+  uint64 length = 3;
+}
+
+// A register or memory value of any width (up to 128-bit vector registers and beyond). `bytes` is little-endian.
+// `u64` is filled too when the value fits, for convenience.
+message Value {
+  bytes bytes = 1;
+  optional uint64 u64 = 2;
+}
+
+// Image formats for screenshots and frames.
+enum ImageFormat {
+  IMAGE_FORMAT_UNSPECIFIED = 0;
+  // Raw 8-bit RGBA, row-major, no padding.
+  IMAGE_FORMAT_RGBA8 = 1;
+  IMAGE_FORMAT_PNG = 2;
+  IMAGE_FORMAT_JPEG = 3;
+}
+
+message Empty {}

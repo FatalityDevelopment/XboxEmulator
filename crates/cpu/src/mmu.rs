@@ -118,6 +118,24 @@ impl Cpu {
         self.walk(bus, linear, write, user)
     }
 
+    /// Translates a linear address for a debugger: the same page walk,
+    /// without setting accessed or dirty bits, filling the TLB or faulting.
+    /// `None` when the page is not present.
+    pub fn debug_translate<B: Bus>(&self, bus: &mut B, linear: u32) -> Option<u32> {
+        if self.cr0 & cr0::PG == 0 {
+            return Some(linear);
+        }
+        let pde = bus.read32((self.cr3 & !0xFFF) | ((linear >> 22) << 2));
+        if pde & pte::PRESENT == 0 {
+            return None;
+        }
+        if pde & pte::LARGE != 0 && self.cr4 & cr4::PSE != 0 {
+            return Some((pde & 0xFFC0_0000) | (linear & 0x003F_FFFF));
+        }
+        let entry = bus.read32((pde & !0xFFF) | (((linear >> 12) & 0x3FF) << 2));
+        (entry & pte::PRESENT != 0).then_some((entry & !0xFFF) | (linear & 0xFFF))
+    }
+
     #[inline(never)]
     fn walk<B: Bus>(&mut self, bus: &mut B, linear: u32, write: bool, user: bool) -> Result<u32> {
         if self.cr4 & cr4::PAE != 0 {

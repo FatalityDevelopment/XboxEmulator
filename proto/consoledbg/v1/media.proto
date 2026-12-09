@@ -1,0 +1,108 @@
+// What the console shows and plays, and what it is told: frames, audio and controller input.
+// Media.Frames and Input are REQUIRED of every server (the game view works for every emulator); an adapter for
+// an emulator without a frame API captures its window.
+
+syntax = "proto3";
+
+package consoledbg.v1;
+
+option csharp_namespace = "ConsoleDebug.V1";
+
+import "consoledbg/v1/common.proto";
+
+service Media {
+  rpc Screenshot(ScreenshotRequest) returns (Frame);
+  // Frames as they are shown. The server skips frames for a slow client rather than queueing them, so the
+  // view stays current; `frame` says which emulated frame each one is.
+  rpc Frames(FramesRequest) returns (stream Frame);
+  // Sound as 16-bit PCM (capability media.audio).
+  rpc Audio(AudioRequest) returns (stream AudioChunk);
+}
+
+service Input {
+  // Which device is plugged into a port (DualShock 2, multitap, Super Scope...).
+  rpc SetDevice(SetInputDeviceRequest) returns (SetInputDeviceReply);
+  // Sets controls on a port, held until changed or released (capability input.inject). Values are on top of
+  // the emulator's own controller input unless `exclusive`.
+  rpc Set(SetInputRequest) returns (SetInputReply);
+  // A continuous stream of states (a game view forwarding a gamepad); each message replaces the last.
+  rpc Stream(stream SetInputRequest) returns (SetInputReply);
+  rpc Release(ReleaseInputRequest) returns (ReleaseInputReply);
+}
+
+message ScreenshotRequest {
+  // Empty for all screens composed as the emulator shows them.
+  string screen = 1;
+  ImageFormat format = 2;
+}
+
+message Frame {
+  // The screen id, or empty when all screens are composed into one image.
+  string screen = 1;
+  uint64 frame = 2;
+  uint64 emulated_ns = 3;
+  uint32 width = 4;
+  uint32 height = 5;
+  ImageFormat format = 6;
+  bytes data = 7;
+  // How the frame was obtained: "native", or "window-capture" from an adapter.
+  string source = 8;
+}
+
+message FramesRequest {
+  // Screens to stream; empty for all, each as its own Frame.
+  repeated string screens = 1;
+  ImageFormat format = 2;
+  // At most this many frames per second (0: every frame the client can take).
+  uint32 max_fps = 3;
+  // JPEG quality 1-100.
+  uint32 quality = 4;
+  // Scale down to at most this size (0: native).
+  uint32 max_width = 5;
+  uint32 max_height = 6;
+}
+
+message AudioRequest {}
+
+message AudioChunk {
+  uint32 sample_rate = 1;
+  uint32 channels = 2;
+  // Interleaved signed 16-bit little-endian samples.
+  bytes pcm = 3;
+  uint64 frame = 4;
+}
+
+message SetInputDeviceRequest {
+  string port = 1;
+  string device = 2;
+}
+
+message SetInputDeviceReply {}
+
+message SetInputRequest {
+  string port = 1;
+  // Control id to value: buttons 0 or 1 (or pressure 0..1), axes in the control's range.
+  map<string, double> controls = 2;
+  // Pointer controls (touch screens, light guns) in the screen's pixels.
+  map<string, Pointer> pointers = 3;
+  // Hold for this many frames, then release (0: until changed).
+  uint32 frames = 4;
+  // Replace the emulator's own input on this port instead of combining with it.
+  bool exclusive = 5;
+}
+
+message Pointer {
+  string screen = 1;
+  double x = 2;
+  double y = 3;
+  bool pressed = 4;
+}
+
+message SetInputReply {}
+
+message ReleaseInputRequest {
+  // Empty for every port.
+  string port = 1;
+}
+
+message ReleaseInputReply {}

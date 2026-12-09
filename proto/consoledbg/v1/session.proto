@@ -1,0 +1,206 @@
+// Session and execution control: whether the console runs, events as it pauses and resumes, stepping.
+
+syntax = "proto3";
+
+package consoledbg.v1;
+
+option csharp_namespace = "ConsoleDebug.V1";
+
+import "consoledbg/v1/common.proto";
+
+service Session {
+  rpc Status(StatusRequest) returns (StatusReply);
+  // Everything that happens, in order. Each event has a sequence number so a client sees when it fell behind
+  // (the server drops the oldest events for a slow client and the next event's `dropped` says how many).
+  rpc Events(EventsRequest) returns (stream Event);
+}
+
+service Execution {
+  rpc Pause(PauseRequest) returns (PauseReply);
+  rpc Resume(ResumeRequest) returns (ResumeReply);
+  // Steps one CPU (others keep pace as the emulator schedules them, unless it can step them alone).
+  rpc Step(StepRequest) returns (StepReply);
+  // Runs until the CPU reaches an address (a temporary breakpoint).
+  rpc RunTo(RunToRequest) returns (RunToReply);
+  // Runs whole video frames, then pauses.
+  rpc FrameAdvance(FrameAdvanceRequest) returns (FrameAdvanceReply);
+  rpc Reset(ResetRequest) returns (ResetReply);
+}
+
+message StatusRequest {}
+
+message StatusReply {
+  RunState state = 1;
+  // When paused: why, and where each CPU is.
+  optional PauseInfo pause = 2;
+  // Video frames since the game started.
+  uint64 frame = 3;
+  // Emulated time since the game started.
+  uint64 emulated_ns = 4;
+  bool game_loaded = 5;
+  uint64 description_revision = 6;
+}
+
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  RUN_STATE_NO_GAME = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_PAUSED = 3;
+}
+
+message PauseInfo {
+  PauseReason reason = 1;
+  // The CPU that caused it, when one did (a breakpoint).
+  string cpu = 2;
+  // Program counters by CPU id.
+  map<string, uint64> pcs = 3;
+  // The breakpoint or watchpoint that was hit.
+  optional uint64 breakpoint_id = 4;
+  // For a watchpoint: the access that hit it.
+  optional MemoryAccess access = 5;
+  string message = 6;
+}
+
+enum PauseReason {
+  PAUSE_REASON_UNSPECIFIED = 0;
+  PAUSE_REASON_REQUESTED = 1;
+  PAUSE_REASON_BREAKPOINT = 2;
+  PAUSE_REASON_WATCHPOINT = 3;
+  PAUSE_REASON_STEP = 4;
+  PAUSE_REASON_RUN_TO = 5;
+  PAUSE_REASON_FRAME_ADVANCE = 6;
+  // The CPU hit an exception the emulator treats as a stop (an invalid instruction, a crash).
+  PAUSE_REASON_EXCEPTION = 7;
+  PAUSE_REASON_GAME_LOADED = 8;
+}
+
+message MemoryAccess {
+  Address address = 1;
+  uint32 length = 2;
+  bool write = 3;
+  // The value written, or read.
+  Value value = 4;
+  // The instruction that made the access.
+  string cpu = 5;
+  uint64 pc = 6;
+}
+
+message EventsRequest {
+  // Start after this sequence number (0: from now).
+  uint64 after = 1;
+}
+
+message Event {
+  uint64 sequence = 1;
+  // Events lost before this one because the client fell behind.
+  uint64 dropped = 2;
+  uint64 frame = 3;
+  oneof kind {
+    PauseInfo paused = 10;
+    Resumed resumed = 11;
+    // A breakpoint with the LOG action: the pause that did not happen, and its formatted message.
+    BreakpointLogged breakpoint_logged = 12;
+    // Describe would now answer differently (a game loaded, a system switched, an expansion inserted).
+    DescriptionChanged description_changed = 13;
+    StorageChanged storage_changed = 14;
+    ModuleEvent module = 15;
+    // Text the console or emulator printed (a game's printf, the BIOS's console, emulator warnings).
+    ConsoleOutput console = 16;
+    SettingsChanged settings_changed = 17;
+  }
+}
+
+message Resumed {}
+
+message BreakpointLogged {
+  uint64 breakpoint_id = 1;
+  string cpu = 2;
+  uint64 pc = 3;
+  string message = 4;
+  optional MemoryAccess access = 5;
+}
+
+message DescriptionChanged {
+  uint64 revision = 1;
+}
+
+message StorageChanged {
+  string slot = 1;
+}
+
+message ModuleEvent {
+  bool loaded = 1;
+  // Id into Modules.List.
+  string module = 2;
+}
+
+message ConsoleOutput {
+  // "ee", "iop", "emulator"...
+  string source = 1;
+  string text = 2;
+  ConsoleLevel level = 3;
+}
+
+enum ConsoleLevel {
+  CONSOLE_LEVEL_UNSPECIFIED = 0;
+  CONSOLE_LEVEL_INFO = 1;
+  CONSOLE_LEVEL_WARNING = 2;
+  CONSOLE_LEVEL_ERROR = 3;
+}
+
+message SettingsChanged {
+  repeated string keys = 1;
+}
+
+message PauseRequest {}
+
+message PauseReply {
+  PauseInfo pause = 1;
+}
+
+message ResumeRequest {}
+
+message ResumeReply {}
+
+message StepRequest {
+  string cpu = 1;
+  StepKind kind = 2;
+  // How many steps (default 1).
+  uint32 count = 3;
+}
+
+enum StepKind {
+  STEP_KIND_UNSPECIFIED = 0;
+  STEP_KIND_INTO = 1;
+  // Runs over calls (needs capability execution.step-over).
+  STEP_KIND_OVER = 2;
+  // Runs until the current function returns (needs execution.step-out).
+  STEP_KIND_OUT = 3;
+}
+
+message StepReply {
+  PauseInfo pause = 1;
+}
+
+message RunToRequest {
+  string cpu = 1;
+  uint64 address = 2;
+}
+
+message RunToReply {}
+
+message FrameAdvanceRequest {
+  // Frames to run (default 1).
+  uint32 count = 1;
+}
+
+message FrameAdvanceReply {
+  PauseInfo pause = 1;
+}
+
+message ResetRequest {
+  // A hard reset is power-cycling; soft is the reset button.
+  bool hard = 1;
+}
+
+message ResetReply {}

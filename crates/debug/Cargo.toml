@@ -1,0 +1,15 @@
+[package]
+name = "xbox-debug"
+description = "The Xbox emulator's debugger engine: execution control, breakpoints, memory spaces, registers, disassembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xbox-cpu = { path = "../cpu" }
+xbox-system = { path = "../system" }
+
+[lints]
+workspace = true

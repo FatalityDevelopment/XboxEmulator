@@ -25,6 +25,12 @@ pub(crate) struct Options {
     pub(crate) ram: usize,
     /// How long to run, in milliseconds of console time.
     pub(crate) ms: u64,
+    /// Serve the Console Debug Protocol here and run until stopped.
+    pub(crate) debug_server: Option<std::net::SocketAddr>,
+    /// Where to write the debug server's port file.
+    pub(crate) port_file: Option<String>,
+    /// Start the debug session paused at the reset vector.
+    pub(crate) paused: bool,
 }
 
 /// Runs `xbox run`.
@@ -62,6 +68,9 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     };
     machine = machine.with_dvd(disc);
     let mut x = Xbox::new(machine);
+    if let Some(addr) = o.debug_server {
+        return crate::debugging::serve(x, addr, o);
+    }
     let result = x.run(o.ms * (CPU_HZ / 1000));
     report(&mut x);
     if let Some(path) = &o.screenshot {

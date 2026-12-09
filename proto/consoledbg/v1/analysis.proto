@@ -1,0 +1,475 @@
+// Cheats, memory search, snapshots, symbols, loaded modules and tracing: the cheat engine and the tools for
+// mapping what a game and its system software do.
+
+syntax = "proto3";
+
+package consoledbg.v1;
+
+option csharp_namespace = "ConsoleDebug.V1";
+
+import "consoledbg/v1/common.proto";
+
+service Cheats {
+  rpc List(ListCheatsRequest) returns (ListCheatsReply);
+  // Adds a cheat in a format the emulator applies (Describe.cheat_formats). Clients convert other formats to
+  // one of these first; "raw" (address/value writes each frame) is supported by every emulator with
+  // capability cheats.native.
+  rpc Add(AddCheatRequest) returns (AddCheatReply);
+  rpc Remove(RemoveCheatRequest) returns (RemoveCheatReply);
+  rpc SetEnabled(SetCheatEnabledRequest) returns (SetCheatEnabledReply);
+}
+
+// Value scans like a cheat search (capability search). Scans run on the emulator side for speed.
+service Search {
+  rpc Start(StartSearchRequest) returns (SearchStatus);
+  // Narrows the current results.
+  rpc Next(NextSearchRequest) returns (SearchStatus);
+  rpc Undo(UndoSearchRequest) returns (SearchStatus);
+  rpc Results(SearchResultsRequest) returns (SearchResultsReply);
+  rpc End(EndSearchRequest) returns (EndSearchReply);
+  // Pointer chains that lead to an address (capability search).
+  rpc FindPointers(FindPointersRequest) returns (FindPointersReply);
+}
+
+// Memory snapshots to compare over time (capability snapshots).
+service Snapshots {
+  rpc Take(TakeSnapshotRequest) returns (SnapshotInfo);
+  rpc List(ListSnapshotsRequest) returns (ListSnapshotsReply);
+  rpc Drop(DropSnapshotRequest) returns (DropSnapshotReply);
+  rpc Diff(DiffSnapshotsRequest) returns (DiffSnapshotsReply);
+  // The bytes at an address in every snapshot holding it, oldest first: how a value changed between them
+  // (capability snapshots.history).
+  rpc History(SnapshotHistoryRequest) returns (SnapshotHistoryReply);
+}
+
+// Symbols the emulator knows from the running program (ELF symbol tables, map files it loaded). Labels and
+// knowledge live in the client; this is only what the emulator itself reads (capability symbols).
+service Symbols {
+  rpc List(ListSymbolsRequest) returns (ListSymbolsReply);
+  rpc Lookup(LookupSymbolRequest) returns (LookupSymbolReply);
+}
+
+// Code loaded at run time: PS2 IOP modules, overlays, DLLs. Labels for a module are applied at its load
+// address, so they are right in every game (capability modules).
+service Modules {
+  rpc List(ListModulesRequest) returns (ListModulesReply);
+}
+
+// What a CPU's operating system keeps about its threads, read in place (capability threads), and the calls a
+// thread is in (capability call-stack). Both are CPU-scoped: a CPU lists the ones it has.
+service Threads {
+  // The threads the OS on a CPU knows. Empty while it is not up.
+  rpc List(ListThreadsRequest) returns (ListThreadsReply);
+  // The calls a thread (or the CPU as it is now) is in, innermost first.
+  rpc CallStack(CallStackRequest) returns (CallStackReply);
+}
+
+service Trace {
+  // Records executed instructions (trace.execution) or memory accesses to ranges (trace.access): "every
+  // instruction that touches the CDVD registers".
+  rpc Start(StartTraceRequest) returns (StartTraceReply);
+  rpc Stop(StopTraceRequest) returns (StopTraceReply);
+  rpc Records(TraceRecordsRequest) returns (stream TraceRecord);
+  // Addresses executed since the trace started, with counts.
+  rpc Coverage(CoverageRequest) returns (CoverageReply);
+}
+
+message Cheat {
+  // Assigned by the server.
+  string id = 1;
+  string name = 2;
+  string format = 3;
+  // The code as text, in the format's usual layout.
+  string code = 4;
+  bool enabled = 5;
+}
+
+message ListCheatsRequest {}
+
+message ListCheatsReply {
+  repeated Cheat cheats = 1;
+}
+
+message AddCheatRequest {
+  Cheat cheat = 1;
+}
+
+message AddCheatReply {
+  Cheat cheat = 1;
+  // Lines the format could not parse, by line number.
+  map<uint32, string> errors = 2;
+}
+
+message RemoveCheatRequest {
+  string id = 1;
+}
+
+message RemoveCheatReply {}
+
+message SetCheatEnabledRequest {
+  string id = 1;
+  bool enabled = 2;
+}
+
+message SetCheatEnabledReply {}
+
+enum ScanValueType {
+  SCAN_VALUE_TYPE_UNSPECIFIED = 0;
+  SCAN_VALUE_TYPE_U8 = 1;
+  SCAN_VALUE_TYPE_U16 = 2;
+  SCAN_VALUE_TYPE_U32 = 3;
+  SCAN_VALUE_TYPE_U64 = 4;
+  SCAN_VALUE_TYPE_I8 = 5;
+  SCAN_VALUE_TYPE_I16 = 6;
+  SCAN_VALUE_TYPE_I32 = 7;
+  SCAN_VALUE_TYPE_I64 = 8;
+  SCAN_VALUE_TYPE_F32 = 9;
+  SCAN_VALUE_TYPE_F64 = 10;
+  SCAN_VALUE_TYPE_BYTES = 11;
+  SCAN_VALUE_TYPE_STRING = 12;
+}
+
+enum ScanComparison {
+  SCAN_COMPARISON_UNSPECIFIED = 0;
+  SCAN_COMPARISON_EQUAL = 1;
+  SCAN_COMPARISON_NOT_EQUAL = 2;
+  SCAN_COMPARISON_GREATER = 3;
+  SCAN_COMPARISON_LESS = 4;
+  SCAN_COMPARISON_BETWEEN = 5;
+  // Against the previous scan's value at each address.
+  SCAN_COMPARISON_CHANGED = 6;
+  SCAN_COMPARISON_UNCHANGED = 7;
+  SCAN_COMPARISON_INCREASED = 8;
+  SCAN_COMPARISON_DECREASED = 9;
+  SCAN_COMPARISON_INCREASED_BY = 10;
+  SCAN_COMPARISON_DECREASED_BY = 11;
+  // First scan only: every address, to compare later.
+  SCAN_COMPARISON_UNKNOWN = 12;
+}
+
+message StartSearchRequest {
+  repeated AddressRange ranges = 1;
+  ScanValueType type = 2;
+  ScanComparison comparison = 3;
+  Value value = 4;
+  // For BETWEEN.
+  Value value_to = 5;
+  // Only addresses aligned to the value's size.
+  bool aligned = 6;
+  // Byte order; defaults to the space's.
+  optional bool big_endian = 7;
+}
+
+message NextSearchRequest {
+  ScanComparison comparison = 1;
+  Value value = 2;
+  Value value_to = 3;
+}
+
+message UndoSearchRequest {}
+
+message SearchStatus {
+  uint64 results = 1;
+  uint32 scans = 2;
+}
+
+message SearchResultsRequest {
+  uint64 offset = 1;
+  uint32 limit = 2;
+}
+
+message SearchResultsReply {
+  repeated SearchResult results = 1;
+  uint64 total = 2;
+}
+
+message SearchResult {
+  Address address = 1;
+  Value value = 2;
+  Value previous = 3;
+}
+
+message EndSearchRequest {}
+
+message EndSearchReply {}
+
+message FindPointersRequest {
+  Address target = 1;
+  // Where pointers may be (usually main RAM).
+  repeated AddressRange ranges = 2;
+  uint32 max_depth = 3;
+  // Largest offset added to a pointer at each level.
+  uint64 max_offset = 4;
+  uint32 limit = 5;
+}
+
+message FindPointersReply {
+  repeated PointerChain chains = 1;
+}
+
+message PointerChain {
+  Address base = 1;
+  // Offsets added after each dereference.
+  repeated int64 offsets = 2;
+}
+
+message TakeSnapshotRequest {
+  repeated AddressRange ranges = 1;
+  string name = 2;
+}
+
+message SnapshotInfo {
+  string id = 1;
+  string name = 2;
+  uint64 frame = 3;
+  uint64 bytes = 4;
+  // When it was taken, Unix time in milliseconds (0 when not known).
+  uint64 taken_ms = 5;
+}
+
+message ListSnapshotsRequest {}
+
+message ListSnapshotsReply {
+  repeated SnapshotInfo snapshots = 1;
+}
+
+message DropSnapshotRequest {
+  string id = 1;
+}
+
+message DropSnapshotReply {}
+
+message DiffSnapshotsRequest {
+  string from = 1;
+  // Empty: compare with memory now.
+  string to = 2;
+  uint32 limit = 3;
+}
+
+message DiffSnapshotsReply {
+  repeated SnapshotChange changes = 1;
+  uint64 total = 2;
+}
+
+message SnapshotHistoryRequest {
+  // At most 64 bytes.
+  AddressRange range = 1;
+}
+
+message SnapshotHistoryReply {
+  repeated SnapshotValue values = 1;
+}
+
+message SnapshotValue {
+  SnapshotInfo snapshot = 1;
+  bytes data = 2;
+}
+
+message SnapshotChange {
+  AddressRange range = 1;
+  bytes before = 2;
+  bytes after = 3;
+}
+
+message Symbol {
+  string name = 1;
+  Address address = 2;
+  uint64 size = 3;
+  SymbolKind kind = 4;
+  // Where it came from ("elf:SLUS_200.62", "map:game.map").
+  string source = 5;
+}
+
+enum SymbolKind {
+  SYMBOL_KIND_UNSPECIFIED = 0;
+  SYMBOL_KIND_FUNCTION = 1;
+  SYMBOL_KIND_DATA = 2;
+  SYMBOL_KIND_LABEL = 3;
+}
+
+message ListSymbolsRequest {
+  // Name filter (substring, case-insensitive); empty for all.
+  string filter = 1;
+  uint32 limit = 2;
+}
+
+message ListSymbolsReply {
+  repeated Symbol symbols = 1;
+}
+
+message LookupSymbolRequest {
+  oneof key {
+    string name = 1;
+    // The symbol containing this address.
+    Address address = 2;
+  }
+}
+
+message LookupSymbolReply {
+  optional Symbol symbol = 1;
+}
+
+message Module {
+  // Stable while loaded ("iop:secrman@0x4b100").
+  string id = 1;
+  // "secrman", "cdvdman", "overlay_12"...
+  string name = 2;
+  string version = 3;
+  string cpu = 4;
+  // Where its sections were loaded.
+  repeated ModuleSection sections = 5;
+  // Content hash of its code, so labels for a module version can be matched exactly.
+  string sha1 = 6;
+  // Where it was loaded from, if known ("rom0:SECRMAN", "cdrom0:\MODULES\MCMAN.IRX").
+  string source = 7;
+}
+
+message ModuleSection {
+  // "text", "data", "bss"...
+  string name = 1;
+  AddressRange range = 2;
+}
+
+message ListModulesRequest {
+  // Empty for every CPU.
+  string cpu = 1;
+}
+
+message ListModulesReply {
+  repeated Module modules = 1;
+}
+
+enum ThreadState {
+  THREAD_STATE_UNSPECIFIED = 0;
+  // On the CPU now.
+  THREAD_STATE_RUNNING = 1;
+  // Waiting for the CPU.
+  THREAD_STATE_READY = 2;
+  // Waiting for something (`Thread.wait` says what).
+  THREAD_STATE_WAITING = 3;
+  THREAD_STATE_SUSPENDED = 4;
+  THREAD_STATE_WAITING_SUSPENDED = 5;
+  // Created and not started, or exited.
+  THREAD_STATE_DORMANT = 6;
+}
+
+message Thread {
+  // The OS's id for it, as text ("3"); stable while the thread exists.
+  string id = 1;
+  string cpu = 2;
+  // When the OS names its threads.
+  string name = 3;
+  ThreadState state = 4;
+  // Where it runs or will resume: the CPU's PC for the running thread, the saved one for the others.
+  uint64 pc = 5;
+  // Its stack pointer (0 when not known).
+  uint64 sp = 6;
+  // Where it started.
+  uint64 entry = 7;
+  // As the OS numbers priorities (on the PS2 a lower number runs first).
+  uint32 priority = 8;
+  // What it waits for, for people ("semaphore 4", "sleep"); empty when it is not waiting.
+  string wait = 9;
+  // Its stack, when known.
+  AddressRange stack = 10;
+}
+
+message ListThreadsRequest {
+  string cpu = 1;
+}
+
+message ListThreadsReply {
+  repeated Thread threads = 1;
+}
+
+message CallStackRequest {
+  string cpu = 1;
+  // A thread's id from Threads.List; empty for the CPU as it is now.
+  string thread = 2;
+}
+
+message StackFrame {
+  // Where the frame is: the PC for the innermost, the return address into it for the others.
+  uint64 pc = 1;
+  uint64 sp = 2;
+  // Where its function starts, when found.
+  optional uint64 function = 3;
+  // The emulator's symbol for that function, if it has one (clients label it from their own knowledge too).
+  string function_name = 4;
+  // Bytes the frame takes on the stack.
+  uint32 frame_size = 5;
+}
+
+message CallStackReply {
+  repeated StackFrame frames = 1;
+}
+
+enum TraceKind {
+  TRACE_KIND_UNSPECIFIED = 0;
+  TRACE_KIND_EXECUTION = 1;
+  TRACE_KIND_ACCESS = 2;
+}
+
+message StartTraceRequest {
+  TraceKind kind = 1;
+  // Empty for every CPU.
+  repeated string cpus = 2;
+  // EXECUTION: only these code ranges (empty: all). ACCESS: the ranges whose accesses are recorded.
+  repeated AddressRange ranges = 3;
+  // Stop after this many records (0: the server's limit).
+  uint64 limit = 4;
+}
+
+message StartTraceReply {
+  string id = 1;
+}
+
+message StopTraceRequest {
+  string id = 1;
+}
+
+message StopTraceReply {
+  uint64 records = 1;
+}
+
+message TraceRecordsRequest {
+  string id = 1;
+  uint64 offset = 2;
+  uint64 limit = 3;
+}
+
+message TraceRecord {
+  uint64 index = 1;
+  uint64 frame = 2;
+  string cpu = 3;
+  uint64 pc = 4;
+  // ACCESS traces: what was accessed.
+  optional AccessRecord access = 5;
+  // The module (its Modules.List id) whose code `pc` was in when the record
+  // was made, and `pc`'s offset into the module's text. The module may have
+  // been unloaded since (an IOP reboot replaces them all), so records name
+  // the code that ran, not what is at `pc` now. Empty outside every module.
+  string module = 6;
+  uint64 module_offset = 7;
+}
+
+message AccessRecord {
+  Address address = 1;
+  uint32 length = 2;
+  bool write = 3;
+  Value value = 4;
+}
+
+message CoverageRequest {
+  string id = 1;
+}
+
+message CoverageReply {
+  repeated CoverageEntry entries = 1;
+}
+
+message CoverageEntry {
+  string cpu = 1;
+  uint64 address = 2;
+  uint64 count = 3;
+}

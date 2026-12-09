@@ -37,6 +37,7 @@ cargo test --workspace
 xbox info <default.xbe>            # print an XBE's headers, sections and libraries
 xbox info <game.iso> [--files]     # print a disc's volume (and every file) and its default.xbe
 xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>] [--hdd <disk.img>] [--dvd <game.iso>] [--ram 64|128] [--ms N] [--screenshot out.png]
+             [--debug-server [ADDR:]PORT [--port-file p.json] [--paused]]   # under a debug server
                                    # boot headless from the reset vector, print the CPU state
 xbox disasm <default.xbe | file.bin> [--base A] [--start A] [--count N] [--16]
                                    # disassemble from the entry point (or a raw binary)
@@ -47,10 +48,13 @@ xbox bench [--millions N]          # CPU speed: a fixed loop, in MIPS
 
 ## Code Designer Studio
 
-The emulator will run games under an opt-in gRPC debug server speaking the
-Console Debug Protocol, the protocol Code Designer Studio drives every
-emulator with (as Ps2Emulator and NdsEmulator do), and serve the same
-debugger as MCP tools for AI assistants. See
+`xbox run --debug-server PORT` runs the console under an opt-in gRPC debug
+server speaking the Console Debug Protocol, the protocol Code Designer
+Studio drives every emulator with (as Ps2Emulator and NdsEmulator do):
+pause, step, run-to, frame advance, execute breakpoints, memory, registers,
+disassembly and screenshots. `--port-file` writes the port as JSON for a
+debugger that launched it; `--paused` waits at the reset vector. The same
+debugger will be served as MCP tools for AI assistants. See
 [docs/codedesigner-plugin.md](docs/codedesigner-plugin.md).
 
 ## Legal
