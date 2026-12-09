@@ -35,6 +35,24 @@
 //! | 0x1E9C | SET_TRANSFORM_PROGRAM_LOAD |
 //! | 0x1EA0 | SET_TRANSFORM_PROGRAM_START |
 //! | 0x1EA4 | SET_TRANSFORM_CONSTANT_LOAD |
+//!
+//! Fixed-function state lives in the same constant file, at fixed rows
+//! (the "XF context"), so programs can read it: Xbox programs end by
+//! scaling the position with the viewport rows (D3D's c[-38] and c[-37]).
+//! These methods write their rows and still reach the fixed-function path:
+//!
+//! | Method | Name | Rows |
+//! |---|---|---|
+//! | 0x0440 | SET_PROJECTION_MATRIX | 4–7 |
+//! | 0x0480 | SET_MODEL_VIEW_MATRIX (4 matrices) | 8 + 8n … |
+//! | 0x0580 | SET_INVERSE_MODEL_VIEW_MATRIX (4) | 12 + 8n … |
+//! | 0x0680 | SET_COMPOSITE_MATRIX | 0–3 |
+//! | 0x06C0 | SET_TEXTURE_MATRIX (4) | 68 + 8n … |
+//! | 0x0840 | SET_TEXGEN_PLANE_S/T/R/Q (4 units) | 64 + 8n … |
+//! | 0x09D0 | SET_FOG_PLANE | 57 |
+//! | 0x0A50 | SET_EYE_POSITION | 56 |
+//! | 0x0AF0 | SET_VIEWPORT_SCALE | 58 |
+//! | 0x0A20 | SET_VIEWPORT_OFFSET | 59 |
 
 /// Program slots.
 pub(crate) const SLOTS: usize = 136;
@@ -78,8 +96,47 @@ impl Default for VertexProgram {
 }
 
 impl VertexProgram {
-    /// A program or constant method; false if it is neither.
+    /// The program (from its start slot to its final instruction) and the
+    /// constants, for diagnostics.
+    pub(crate) fn snapshot(&self) -> (usize, Vec<[u32; 4]>, Vec<V4>) {
+        let mut code = Vec::new();
+        for ins in self.code.iter().skip(self.start) {
+            code.push(*ins);
+            if ins[3] & 1 != 0 {
+                break;
+            }
+        }
+        (self.start, code, self.constants.to_vec())
+    }
+
+    /// The constant row and component a fixed-function method writes.
+    fn xf_context(method: u32) -> Option<(usize, usize)> {
+        // A block of `count` words from `base` into `row0`: one row per four
+        // words, matrices `stride` rows apart every sixteen.
+        let block = |base: u32, count: u32, row0: usize, stride: usize| {
+            let slot = (method.checked_sub(base)? / 4) as usize;
+            (slot < count as usize).then(|| (row0 + slot / 16 * stride + slot % 16 / 4, slot % 4))
+        };
+        block(0x0440, 16, 4, 0)
+            .or_else(|| block(0x0480, 64, 8, 8))
+            .or_else(|| block(0x0580, 64, 12, 8))
+            .or_else(|| block(0x0680, 16, 0, 0))
+            .or_else(|| block(0x06C0, 64, 68, 8))
+            .or_else(|| block(0x0840, 64, 64, 8))
+            .or_else(|| block(0x09D0, 4, 57, 0))
+            .or_else(|| block(0x0A50, 4, 56, 0))
+            .or_else(|| block(0x0AF0, 4, 58, 0))
+            .or_else(|| block(0x0A20, 4, 59, 0))
+    }
+
+    /// A program or constant method; false if it is neither (fixed-function
+    /// methods that also land in the constants return false, so the rest
+    /// of PGRAPH sees them too).
     pub(crate) fn method(&mut self, method: u32, v: u32) -> bool {
+        if let Some((row, i)) = Self::xf_context(method) {
+            self.constants[row][i] = f32::from_bits(v);
+            return false;
+        }
         match method {
             0x0B00..=0x0B7C => {
                 if let Some(slot) = self.code.get_mut(self.load) {
@@ -394,6 +451,25 @@ mod tests {
     /// `MOV o[addr], src` (all components).
     fn mov_out(addr: u32, v: u32, src: super::encode::Src, last: bool) -> Ins {
         Ins { mac: 1, v, a: src, o_mask: 0xF, o_addr: addr, last, ..NOP }
+    }
+
+    #[test]
+    fn fixed_function_state_lands_in_the_xf_context_rows() {
+        let mut vp = VertexProgram::default();
+        for (i, x) in [320.0f32, -240.0, 16_777_215.0, 0.0].iter().enumerate() {
+            assert!(!vp.method(0x0AF0 + 4 * i as u32, x.to_bits()), "PGRAPH still sees it");
+        }
+        for (i, x) in [320.5f32, 240.5, 0.0, 0.0].iter().enumerate() {
+            vp.method(0x0A20 + 4 * i as u32, x.to_bits());
+        }
+        // The second model-view matrix's third row, last column: slot 16 + 11.
+        vp.method(0x0480 + 4 * 27, 7.0f32.to_bits());
+        vp.method(0x0A50 + 4, 2.0f32.to_bits()); // eye position y
+        let (_, _, k) = vp.snapshot();
+        assert_eq!(k[58], [320.0, -240.0, 16_777_215.0, 0.0], "viewport scale");
+        assert_eq!(k[59], [320.5, 240.5, 0.0, 0.0], "viewport offset");
+        assert_eq!(k[8 + 8 + 2][3], 7.0);
+        assert_eq!(k[56][1], 2.0);
     }
 
     #[test]

@@ -42,6 +42,7 @@ mod vsh;
 pub use display::{Mode, Picture};
 pub use kelvin::KELVIN;
 pub use pfifo::{DmaObject, Method, dma_object};
+pub use pgraph::DrawStats;
 
 use kelvin::Kelvin;
 use pfifo::Pfifo;
@@ -423,6 +424,19 @@ impl Nv2a {
     #[must_use]
     pub fn methods(&self) -> (&VecDeque<Method>, u64) {
         (&self.methods, self.method_count)
+    }
+
+    /// The vertex program as loaded (its start slot and its instructions
+    /// up to the final one) and the 192 constants, for diagnostics.
+    #[must_use]
+    pub fn vertex_program(&self) -> (usize, Vec<[u32; 4]>, Vec<[f32; 4]>) {
+        self.kelvin.vertex_program()
+    }
+
+    /// What Kelvin's drawing has done since power-on, for diagnostics.
+    #[must_use]
+    pub fn draw_stats(&self) -> DrawStats {
+        self.kelvin.draw_stats()
     }
 
     /// Runs the push buffer up to PUT and hands the methods out.

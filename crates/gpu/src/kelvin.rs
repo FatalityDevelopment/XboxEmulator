@@ -126,6 +126,26 @@ impl Kelvin {
         }
     }
 
+    /// The vertex program and constants.
+    pub(crate) fn vertex_program(&self) -> (usize, Vec<[u32; 4]>, Vec<[f32; 4]>) {
+        self.geometry.program()
+    }
+
+    /// The geometry path's statistics.
+    pub(crate) fn draw_stats(&self) -> crate::pgraph::DrawStats {
+        let s = self.surface();
+        crate::pgraph::DrawStats {
+            color_surface: (
+                s.base.wrapping_add(s.offset),
+                s.pitch,
+                s.format,
+                [s.x0, s.y0, s.x1 - s.x0 + 1, s.y1 - s.y0 + 1],
+            ),
+            zeta_surface: (s.z_base.wrapping_add(s.z_offset), s.z_pitch, s.z_format),
+            ..self.geometry.stats()
+        }
+    }
+
     /// The colour surface as the rasterizer sees it.
     fn surface(&self) -> Surface {
         let dma = self.dma_color;
