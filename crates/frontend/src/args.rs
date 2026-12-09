@@ -13,6 +13,8 @@ pub(crate) enum Command {
         /// Also list the disc's files.
         files: bool,
     },
+    /// Disassemble an XBE or a raw binary.
+    Disasm(crate::disasm::Options),
     /// Measure the CPU's speed.
     Bench {
         /// Millions of instructions to run.
@@ -26,6 +28,9 @@ usage:
   xbox info <default.xbe | game.iso> [--files]
                     print an XBE's headers, or a disc image's volume (with
                     --files, every file) and its default.xbe
+  xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
+                    disassemble an XBE from its entry point, or a raw binary
+                    loaded at --base (default 0)
   xbox bench [--millions N]
                     CPU speed on a fixed loop (default 100 million
                     instructions), in MIPS
@@ -49,6 +54,40 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             }
             let path = path.ok_or("info needs an XBE or a disc image")?;
             Ok(Command::Info { path, files })
+        }
+        "disasm" => {
+            let mut o = crate::disasm::Options {
+                path: String::new(),
+                base: 0,
+                start: None,
+                count: None,
+                code16: false,
+                plain: false,
+            };
+            let number = |v: Option<String>, what: &str| -> Result<u32, String> {
+                let v = v.ok_or(format!("{what} needs a value"))?;
+                let parsed = match v.strip_prefix("0x") {
+                    Some(h) => u32::from_str_radix(h, 16),
+                    None => v.parse(),
+                };
+                parsed.map_err(|_| format!("bad {what} {v}"))
+            };
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--base" => o.base = number(args.next(), "--base")?,
+                    "--start" => o.start = Some(number(args.next(), "--start")?),
+                    "--count" => o.count = Some(number(args.next(), "--count")? as usize),
+                    "--16" => o.code16 = true,
+                    "--plain" => o.plain = true,
+                    flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
+                    _ if !o.path.is_empty() => return Err(format!("unexpected argument {arg}")),
+                    _ => o.path = arg,
+                }
+            }
+            if o.path.is_empty() {
+                return Err("disasm needs a file".into());
+            }
+            Ok(Command::Disasm(o))
         }
         "bench" => {
             let mut millions = 100;
@@ -96,6 +135,16 @@ mod tests {
         assert!(parse_str("info").is_err());
         assert!(parse_str("info a.xbe b.xbe").is_err());
         assert!(parse_str("info a.xbe --verbose").is_err());
+    }
+
+    #[test]
+    fn parses_disasm() {
+        let Ok(Command::Disasm(o)) = parse_str("disasm a.bin --base 0x1000 --count 5 --16") else {
+            panic!("not parsed");
+        };
+        assert_eq!((o.path.as_str(), o.base, o.count, o.code16), ("a.bin", 0x1000, Some(5), true));
+        assert!(parse_str("disasm").is_err());
+        assert!(parse_str("disasm a.bin --base zz").is_err());
     }
 
     #[test]

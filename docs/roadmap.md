@@ -8,7 +8,7 @@
 | x86 interpreter: real and protected mode, integer | ✅ Done | About 35 MIPS (`xbox bench`) |
 | Paging, TLB, exceptions and interrupts | ✅ Done | Same-privilege delivery only (the Xbox runs in ring 0) |
 | Decoded-instruction cache | ⏳ | Next: the first measured speed-up |
-| Disassembler | ⏳ | Needed by the debugger; checked against llvm-objdump |
+| Disassembler | ✅ Done | Matches llvm-objdump on a 359-instruction corpus |
 | Test flash toolchain (`tools/testflash`) | ⏳ | clang + ld.lld, reset-vector images |
 | System: physical map, PCI, flash/MCPX ROM, PIC, PIT, CMOS, ACPI, scheduler | ⏳ | First milestone that runs our test images |
 | SMBus devices (SMC, EEPROM, thermometer, video encoder) | ⏳ | |
