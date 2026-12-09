@@ -1,0 +1,87 @@
+//! `xbox run`: boots a flash image (and the MCPX ROM, if given) headless
+//! for a while and reports where the CPU got to.
+
+use xbox_system::cpu::{Seg, disassemble};
+use xbox_system::{CPU_HZ, Machine, Xbox};
+
+/// What to run.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Options {
+    /// The flash image (a power-of-two size).
+    pub(crate) flash: String,
+    /// The MCPX boot ROM (512 bytes).
+    pub(crate) mcpx: Option<String>,
+    /// RAM in MiB (64, or 128 for a development kit).
+    pub(crate) ram: usize,
+    /// How long to run, in milliseconds of console time.
+    pub(crate) ms: u64,
+}
+
+/// Runs `xbox run`.
+pub(crate) fn run(o: &Options) -> Result<(), String> {
+    let flash = std::fs::read(&o.flash).map_err(|e| format!("reading {}: {e}", o.flash))?;
+    if !flash.len().is_power_of_two() {
+        return Err(format!("{}: the flash size must be a power of two", o.flash));
+    }
+    let mcpx = match &o.mcpx {
+        Some(p) => {
+            let rom = std::fs::read(p).map_err(|e| format!("reading {p}: {e}"))?;
+            if rom.len() != 512 {
+                return Err(format!("{p}: the MCPX ROM is 512 bytes"));
+            }
+            Some(rom)
+        }
+        None => None,
+    };
+    let mut x = Xbox::new(Machine::new(o.ram, flash, mcpx));
+    let result = x.run(o.ms * (CPU_HZ / 1000));
+    report(&mut x);
+    result.map_err(|e| e.to_string())
+}
+
+fn report(x: &mut Xbox) {
+    let cpu = &x.cpu;
+    let names = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
+    for (i, n) in names.iter().enumerate() {
+        print!("{n} {:08x}  ", cpu.reg(i));
+        if i % 4 == 3 {
+            println!();
+        }
+    }
+    let cs = cpu.segment(Seg::Cs);
+    println!(
+        "eip {:08x}  eflags {:08x}  cs {:04x} (base {:08x})  cr0 {:08x}  {}",
+        cpu.eip(),
+        cpu.eflags(),
+        cs.selector,
+        cs.base,
+        cpu.cr0(),
+        if cpu.is_halted() { "halted" } else { "running" }
+    );
+    println!("time {:.3} ms ({} cycles)", x.cycles() as f64 * 1000.0 / CPU_HZ as f64, x.cycles());
+    let codes: Vec<String> = x.machine.post_codes.iter().map(|c| format!("{c:02x}")).collect();
+    println!("post codes [{}]", codes.join(" "));
+    println!("mcpx rom {}", if x.machine.mcpx_visible() { "visible" } else { "hidden" });
+    let u = &x.machine.unhandled;
+    if u.memory + u.ports > 0 {
+        let first: Vec<String> = u
+            .first
+            .iter()
+            .take(8)
+            .map(|&(port, at)| if port { format!("port {at:#06x}") } else { format!("{at:#010x}") })
+            .collect();
+        println!(
+            "unhandled {} memory, {} port accesses; first: {}",
+            u.memory,
+            u.ports,
+            first.join(", ")
+        );
+    }
+    // The next instructions, when CS maps straight to memory.
+    let linear = cs.base.wrapping_add(cpu.eip());
+    let bytes: Vec<u8> = (0..16)
+        .map(|i| xbox_system::cpu::Bus::read8(&mut x.machine, linear.wrapping_add(i)))
+        .collect();
+    let d = disassemble(&bytes, x.cpu.eip(), x.cpu.segment(Seg::Cs).big);
+    println!("next {:08x}: {}", x.cpu.eip(), d.text);
+}

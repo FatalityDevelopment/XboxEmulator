@@ -13,6 +13,8 @@ pub(crate) enum Command {
         /// Also list the disc's files.
         files: bool,
     },
+    /// Boot a flash image headless.
+    Run(crate::run::Options),
     /// Disassemble an XBE or a raw binary.
     Disasm(crate::disasm::Options),
     /// Measure the CPU's speed.
@@ -28,6 +30,9 @@ usage:
   xbox info <default.xbe | game.iso> [--files]
                     print an XBE's headers, or a disc image's volume (with
                     --files, every file) and its default.xbe
+  xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--ram 64|128] [--ms N]
+                    boot from the reset vector for N ms (default 100) and
+                    print the CPU state, POST codes and unhandled accesses
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
                     disassemble an XBE from its entry point, or a raw binary
                     loaded at --base (default 0)
@@ -54,6 +59,32 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             }
             let path = path.ok_or("info needs an XBE or a disc image")?;
             Ok(Command::Info { path, files })
+        }
+        "run" => {
+            let mut o = crate::run::Options { flash: String::new(), mcpx: None, ram: 64, ms: 100 };
+            while let Some(arg) = args.next() {
+                let mut value = || args.next().ok_or(format!("{arg} needs a value"));
+                match arg.as_str() {
+                    "--flash" => o.flash = value()?,
+                    "--mcpx" => o.mcpx = Some(value()?),
+                    "--ram" => {
+                        o.ram = match value()?.as_str() {
+                            "64" => 64,
+                            "128" => 128,
+                            other => return Err(format!("--ram is 64 or 128, not {other}")),
+                        };
+                    }
+                    "--ms" => {
+                        let v = value()?;
+                        o.ms = v.parse().map_err(|_| format!("bad --ms {v}"))?;
+                    }
+                    _ => return Err(format!("unexpected argument {arg}")),
+                }
+            }
+            if o.flash.is_empty() {
+                return Err("run needs --flash".into());
+            }
+            Ok(Command::Run(o))
         }
         "disasm" => {
             let mut o = crate::disasm::Options {
@@ -145,6 +176,19 @@ mod tests {
         assert_eq!((o.path.as_str(), o.base, o.count, o.code16), ("a.bin", 0x1000, Some(5), true));
         assert!(parse_str("disasm").is_err());
         assert!(parse_str("disasm a.bin --base zz").is_err());
+    }
+
+    #[test]
+    fn parses_run() {
+        let Ok(Command::Run(o)) = parse_str("run --flash f.bin --mcpx m.bin --ms 5") else {
+            panic!("not parsed");
+        };
+        assert_eq!(
+            (o.flash.as_str(), o.mcpx.as_deref(), o.ram, o.ms),
+            ("f.bin", Some("m.bin"), 64, 5)
+        );
+        assert!(parse_str("run").is_err());
+        assert!(parse_str("run --flash f.bin --ram 32").is_err());
     }
 
     #[test]

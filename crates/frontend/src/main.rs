@@ -3,6 +3,7 @@
 mod args;
 mod bench;
 mod disasm;
+mod run;
 
 use std::fs::File;
 use std::io::{BufReader, Read};
@@ -28,6 +29,7 @@ fn main() -> ExitCode {
         Command::Info { path, files } => info(&path, files),
         Command::Bench { millions } => bench::bench(millions),
         Command::Disasm(o) => disasm::disasm(&o),
+        Command::Run(o) => run::run(&o),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
