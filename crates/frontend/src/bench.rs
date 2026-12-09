@@ -27,23 +27,37 @@ impl Ram {
 }
 
 impl Bus for Ram {
+    #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
-        self.get(addr, 1) as u8
+        self.0[(addr & Self::MASK) as usize]
     }
+    #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
         self.get(addr, 2) as u16
     }
+    #[inline]
     fn read32(&mut self, addr: u32) -> u32 {
-        self.get(addr, 4)
+        let a = (addr & Self::MASK) as usize;
+        match self.0.get(a..a + 4) {
+            Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+            None => self.get(addr, 4),
+        }
     }
+    #[inline]
     fn write8(&mut self, addr: u32, value: u8) {
-        self.put(addr, 1, value.into());
+        self.0[(addr & Self::MASK) as usize] = value;
     }
+    #[inline]
     fn write16(&mut self, addr: u32, value: u16) {
         self.put(addr, 2, value.into());
     }
+    #[inline]
     fn write32(&mut self, addr: u32, value: u32) {
-        self.put(addr, 4, value);
+        let a = (addr & Self::MASK) as usize;
+        match self.0.get_mut(a..a + 4) {
+            Some(b) => b.copy_from_slice(&value.to_le_bytes()),
+            None => self.put(addr, 4, value),
+        }
     }
     fn io_read8(&mut self, _port: u16) -> u8 {
         0xFF
