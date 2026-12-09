@@ -197,7 +197,7 @@ fn a_fault_with_no_handler_escalates_to_a_triple_fault() {
 #[test]
 fn unimplemented_instructions_stop_before_running() {
     let (mut cpu, mut bus) = pm(&[
-        &[0xdb, 0xe3], // fninit
+        &[0x0f, 0x34], // sysenter
     ]);
     assert!(matches!(cpu.step(&mut bus), Err(CpuError::Unimplemented { eip: CODE, .. })));
     assert_eq!(cpu.eip(), CODE);
