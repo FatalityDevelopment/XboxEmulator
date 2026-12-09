@@ -48,6 +48,7 @@ use crate::fragment::Fragment;
 use crate::pfifo::DmaObject;
 use crate::texture::{UNITS, Unit};
 use crate::vsh::VertexProgram;
+use std::cell::Cell;
 
 /// Attribute slots.
 pub(crate) mod attr {
@@ -168,9 +169,61 @@ impl Surface {
     }
 }
 
+/// What the geometry path has done since power-on, for diagnostics: where
+/// a draw's work went (see [`crate::Nv2a::draw_stats`]).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DrawStats {
+    /// BEGIN_END pairs (primitives started).
+    pub primitives: u64,
+    /// Vertices emitted.
+    pub vertices: u64,
+    /// Triangles set up.
+    pub triangles: u64,
+    /// Triangles with no area (or a non-finite one).
+    pub degenerate: u64,
+    /// Triangles culled.
+    pub culled: u64,
+    /// Triangles whose bounding box misses the surface's clip.
+    pub off_surface: u64,
+    /// Pixels covered and shaded.
+    pub fragments: u64,
+    /// Fragments the alpha, depth or stencil test rejected.
+    pub rejected: u64,
+    /// Pixels written to the colour surface.
+    pub written: u64,
+    /// The last vertices emitted: x, y, z, 1/w.
+    pub last_vertices: Vec<[f32; 4]>,
+    /// The colour surface as now set: its address in RAM (DMA base plus
+    /// offset), pitch, format and clip (x, y, width, height).
+    pub color_surface: (u32, u32, u32, [i32; 4]),
+    /// The zeta surface: address, pitch and format (0 none).
+    pub zeta_surface: (u32, u32, u32),
+}
+
+/// How many vertices [`DrawStats::last_vertices`] keeps.
+const LAST_VERTICES: usize = 12;
+
+/// Counters the rasterizer bumps through `&self`.
+#[derive(Debug, Clone, Default)]
+struct Counters {
+    triangles: Cell<u64>,
+    degenerate: Cell<u64>,
+    culled: Cell<u64>,
+    off_surface: Cell<u64>,
+    fragments: Cell<u64>,
+    rejected: Cell<u64>,
+    written: Cell<u64>,
+}
+
+fn bump(c: &Cell<u64>) {
+    c.set(c.get() + 1);
+}
+
 /// The geometry state.
 #[derive(Debug, Clone)]
 pub(crate) struct Geometry {
+    stats: DrawStats,
+    counters: Counters,
     attrs: [[f32; 4]; attr::COUNT],
     array_format: [u32; attr::COUNT],
     array_offset: [u32; attr::COUNT],
@@ -206,6 +259,8 @@ impl Default for Geometry {
             composite[i * 5] = 1.0;
         }
         Self {
+            stats: DrawStats::default(),
+            counters: Counters::default(),
             attrs,
             array_format: [0; attr::COUNT],
             array_offset: [0; attr::COUNT],
@@ -371,7 +426,32 @@ impl Geometry {
                 }),
             }
         };
+        self.stats.vertices += 1;
+        if self.stats.last_vertices.len() == LAST_VERTICES {
+            self.stats.last_vertices.remove(0);
+        }
+        self.stats.last_vertices.push([vertex.x, vertex.y, vertex.z, vertex.w_inv]);
         self.vertices.push(vertex);
+    }
+
+    /// The vertex program and constants, for diagnostics.
+    pub(crate) fn program(&self) -> (usize, Vec<[u32; 4]>, Vec<[f32; 4]>) {
+        self.program.snapshot()
+    }
+
+    /// The statistics so far.
+    pub(crate) fn stats(&self) -> DrawStats {
+        let c = &self.counters;
+        DrawStats {
+            triangles: c.triangles.get(),
+            degenerate: c.degenerate.get(),
+            culled: c.culled.get(),
+            off_surface: c.off_surface.get(),
+            fragments: c.fragments.get(),
+            rejected: c.rejected.get(),
+            written: c.written.get(),
+            ..self.stats.clone()
+        }
     }
 
     /// Fetches vertex `index` from the vertex arrays and emits it.
@@ -475,6 +555,7 @@ impl Geometry {
     /// SET_BEGIN_END: starts a primitive, or ends it and draws.
     fn begin_end(&mut self, v: u32, ram: &mut [u8], surface: &Surface) {
         if v != 0 {
+            self.stats.primitives += 1;
             self.primitive = v;
             self.vertices.clear();
             self.inline.clear();
@@ -561,8 +642,10 @@ fn blend3(v: [&Vertex; 3], w: [f32; 3]) -> Frag {
 impl Geometry {
     /// Rasterizes one triangle through the fragment pipeline.
     fn triangle(&self, a: &Vertex, b: &Vertex, c: &Vertex, ram: &mut [u8], s: &Surface) {
+        bump(&self.counters.triangles);
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
         if area == 0.0 || !area.is_finite() {
+            bump(&self.counters.degenerate);
             return;
         }
         if self.cull {
@@ -575,6 +658,7 @@ impl Geometry {
                 _ => !front,
             };
             if culled {
+                bump(&self.counters.culled);
                 return;
             }
         }
@@ -584,6 +668,10 @@ impl Geometry {
         let max_x = a.x.max(b.x).max(c.x).ceil().min(s.x1 as f32) as i32;
         let min_y = a.y.min(b.y).min(c.y).floor().max(s.y0 as f32) as i32;
         let max_y = a.y.max(b.y).max(c.y).ceil().min(s.y1 as f32) as i32;
+        if min_x > max_x || min_y > max_y {
+            bump(&self.counters.off_surface);
+            return;
+        }
         let edge = |p: &Vertex, q: &Vertex, x: f32, y: f32| {
             (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)
         };
@@ -686,6 +774,7 @@ impl Geometry {
     /// Shades one fragment: textures, fog, the combiners, then the tests,
     /// blending and the write.
     fn shade(&self, x: i32, y: i32, f: &Frag, ram: &mut [u8], s: &Surface) {
+        bump(&self.counters.fragments);
         let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
             if self.units[u].enabled() {
                 self.units[u].sample(ram, self.dma_texture, f.tex[u][0], f.tex[u][1], f.lod[u])
@@ -720,7 +809,11 @@ impl Geometry {
         if out.depth.is_some() || out.stencil.is_some() {
             s.write_zeta(ram, x, y, out.depth, out.stencil);
         }
-        let Some(src) = out.color else { return };
+        let Some(src) = out.color else {
+            bump(&self.counters.rejected);
+            return;
+        };
+        bump(&self.counters.written);
         let dst = read_pixel(ram, s, x, y);
         let blended = self.fragment.blend(src, dst);
         let writes = self.fragment.writes();
