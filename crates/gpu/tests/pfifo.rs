@@ -304,3 +304,184 @@ fn triangles_are_clipped_to_the_surface() {
     assert_eq!(pixel(&ram, 15, 7), 0xFFFF_FFFF, "the default diffuse is white");
     assert_eq!(&ram[SURFACE + 8 * PITCH..][..PITCH], &[0; PITCH][..], "row 8 untouched");
 }
+
+// ---- depth, stencil, blending ----
+
+/// The zeta surface: Z24S8, the same pitch as the colour surface.
+const ZETA: usize = 0x28_0000;
+
+/// Kelvin with a 32-bit colour surface and a Z24S8 zeta surface, depth
+/// cleared to the far plane, stencil to 0, colour to `clear`.
+fn depth_setup(clear: u32) -> Vec<u32> {
+    vec![
+        header(0, 0x0000, 1),
+        1,
+        header(0, 0x0194, 2),
+        2,
+        2, // colour and zeta through DMA object 2
+        header(0, 0x0200, 6),
+        16 << 16,
+        8 << 16,
+        0x28, // A8R8G8B8, Z24S8
+        (PITCH as u32) << 16 | PITCH as u32,
+        SURFACE as u32,
+        ZETA as u32,
+        header(0, 0x1D98, 2), // the clear rectangle: the whole surface
+        15 << 16,
+        7 << 16,
+        header(0, 0x1D8C, 3),
+        0xFFFF_FF00, // depth max, stencil 0
+        clear,
+        0xF3, // clear colour, depth and stencil
+    ]
+}
+
+fn draw_with(setup: Vec<u32>, words: &[u32]) -> Vec<u8> {
+    let (mut gpu, mut ram) = self::setup();
+    let mut all = setup;
+    all.extend_from_slice(words);
+    push(&mut gpu, &mut ram, 0, &all);
+    ram
+}
+
+/// A full-surface quad at depth `z` in colour `argb`.
+fn quad(z: f32, argb: u32) -> Vec<u32> {
+    let mut body = vec![header(0, 0x156C, 1), argb];
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+        body.extend([header(0, 0x1500, 3), f(x), f(y), f(z)]);
+    }
+    primitive(8, &body)
+}
+
+fn depth_at(ram: &[u8], x: usize, y: usize) -> u32 {
+    let at = ZETA + y * PITCH + x * 4;
+    u32::from_le_bytes(ram[at..at + 4].try_into().unwrap())
+}
+
+#[test]
+fn the_depth_test_keeps_the_nearest() {
+    let mut w = vec![header(0, 0x030C, 1), 1, header(0, 0x0354, 1), 0x201]; // LESS
+    w.extend(quad(100.0, 0xFFFF_0000));
+    w.extend(quad(1000.0, 0xFF00_FF00));
+    let ram = draw_with(depth_setup(0), &w);
+    assert_eq!(pixel(&ram, 3, 3), 0xFFFF_0000, "the far quad lost");
+    assert_eq!(depth_at(&ram, 3, 3), 100 << 8);
+    let mut w2 = w.clone();
+    w2.extend(quad(50.0, 0xFF00_00FF));
+    let ram = draw_with(depth_setup(0), &w2);
+    assert_eq!(pixel(&ram, 3, 3), 0xFF00_00FF, "the nearer quad won");
+}
+
+#[test]
+fn the_depth_mask_stops_depth_writes() {
+    let mut w = vec![header(0, 0x030C, 1), 1, header(0, 0x0354, 1), 0x201, header(0, 0x035C, 1), 0];
+    w.extend(quad(100.0, 0xFFFF_0000));
+    w.extend(quad(1000.0, 0xFF00_FF00));
+    let ram = draw_with(depth_setup(0), &w);
+    assert_eq!(pixel(&ram, 3, 3), 0xFF00_FF00, "nothing nearer was recorded");
+    assert_eq!(depth_at(&ram, 3, 3) >> 8, 0xFF_FFFF);
+}
+
+#[test]
+fn the_stencil_masks_a_region() {
+    // Mark the left half with stencil 1, then draw only where it is 1.
+    let mut w = vec![
+        header(0, 0x032C, 1),
+        1,
+        header(0, 0x0364, 3),
+        0x207, // ALWAYS
+        1,
+        0xFF,
+        header(0, 0x0378, 1),
+        0x1E01, // REPLACE on pass
+        header(0, 0x0358, 1),
+        0, // no colour writes while marking
+    ];
+    let mut half = vec![header(0, 0x156C, 1), 0xFFFF_FFFF];
+    for (x, y) in [(0.0, 0.0), (8.0, 0.0), (8.0, 8.0), (0.0, 8.0)] {
+        half.extend([header(0, 0x1500, 3), f(x), f(y), f(0.0)]);
+    }
+    w.extend(primitive(8, &half));
+    w.extend([
+        header(0, 0x0358, 1),
+        0x0101_0101,
+        header(0, 0x0364, 1),
+        0x202,
+        header(0, 0x0378, 1),
+        0x1E00,
+    ]);
+    w.extend(quad(0.0, 0xFF00_FF00));
+    let ram = draw_with(depth_setup(0), &w);
+    assert_eq!(pixel(&ram, 2, 2), 0xFF00_FF00);
+    assert_eq!(pixel(&ram, 12, 2), 0, "stencil 0 there");
+    assert_eq!(depth_at(&ram, 2, 2) & 0xFF, 1);
+}
+
+#[test]
+fn the_alpha_test_discards() {
+    let mut w = vec![header(0, 0x0300, 1), 1, header(0, 0x033C, 2), 0x204, 0x80]; // GREATER 0x80
+    w.extend(quad(0.0, 0x40FF_0000));
+    let ram = draw_with(depth_setup(0), &w);
+    assert_eq!(pixel(&ram, 3, 3), 0);
+}
+
+#[test]
+fn alpha_blending_mixes_with_the_surface() {
+    let mut w = vec![header(0, 0x0304, 1), 1, header(0, 0x0344, 2), 0x302, 0x303];
+    w.extend(quad(0.0, 0x80FF_0000));
+    let ram = draw_with(depth_setup(0xFF00_00FF), &w);
+    let p = pixel(&ram, 3, 3);
+    let (r, b) = ((p >> 16) & 0xFF, p & 0xFF);
+    assert!((0x7F..=0x81).contains(&r) && (0x7E..=0x80).contains(&b), "{p:#010x}");
+}
+
+#[test]
+fn the_colour_mask_limits_channels() {
+    let mut w = vec![header(0, 0x0358, 1), 0x100]; // green only
+    w.extend(quad(0.0, 0xFFFF_FFFF));
+    let ram = draw_with(depth_setup(0xFF00_0000), &w);
+    assert_eq!(pixel(&ram, 3, 3), 0xFF00_FF00);
+}
+
+#[test]
+fn back_faces_are_culled() {
+    let tri = |ccw: bool| {
+        let pts: [(f32, f32); 3] = if ccw {
+            [(0.0, 0.0), (0.0, 8.0), (8.0, 0.0)]
+        } else {
+            [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0)]
+        };
+        let mut body = vec![header(0, 0x156C, 1), 0xFFFF_0000];
+        for (x, y) in pts {
+            body.extend([header(0, 0x1500, 3), f(x), f(y), f(0.0)]);
+        }
+        primitive(5, &body)
+    };
+    // Cull back faces; clockwise is front.
+    let cull = [header(0, 0x0308, 1), 1, header(0, 0x039C, 2), 0x405, 0x900];
+    let mut w = cull.to_vec();
+    w.extend(tri(true));
+    assert_eq!(pixel(&draw_with(depth_setup(0), &w), 1, 1), 0, "counter-clockwise: culled");
+    let mut w = cull.to_vec();
+    w.extend(tri(false));
+    assert_eq!(pixel(&draw_with(depth_setup(0), &w), 1, 1), 0xFFFF_0000, "clockwise: drawn");
+}
+
+#[test]
+fn colour_is_perspective_correct() {
+    // Red at w = 1 on the left, green at w = 2 on the right: halfway across
+    // the screen, the nearer red weighs twice as much.
+    let mut body = Vec::new();
+    for (c, (x, y, w)) in [0xFFFF_0000u32, 0xFF00_FF00, 0xFFFF_0000].iter().zip([
+        (0.0, 0.0, 1.0),
+        (32.0, 0.0, 2.0),
+        (0.0, 8.0, 1.0),
+    ]) {
+        body.extend([header(0, 0x156C, 1), *c]);
+        body.extend([header(0, 0x1518, 4), f(x), f(y), f(0.0), f(w)]);
+    }
+    let ram = draw_with(depth_setup(0), &primitive(5, &body));
+    let p = pixel(&ram, 7, 0); // x = 7.5 of 16
+    let (r, g) = ((p >> 16) & 0xFF, (p >> 8) & 0xFF);
+    assert!(r > 150 && g < 100, "red {r}, green {g}");
+}

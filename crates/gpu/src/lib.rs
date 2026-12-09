@@ -29,6 +29,7 @@
 use std::collections::{HashMap, VecDeque};
 
 mod display;
+mod fragment;
 mod kelvin;
 mod pfifo;
 mod pgraph;
