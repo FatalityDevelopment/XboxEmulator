@@ -21,9 +21,10 @@ pub mod smbus;
 mod xbox;
 
 pub use machine::{
-    ACPI_TIMER_HZ, APERTURE_BASE, FLASH_BASE, MCPX_BASE, MCPX_SIZE, Machine, Unhandled,
+    ACPI_TIMER_HZ, APERTURE_BASE, FLASH_BASE, MCPX_BASE, MCPX_SIZE, Machine, NV2A_BASE, Unhandled,
 };
 pub use pic::Pic;
 pub use pit::{PIT_HZ, Pit};
 pub use xbox::{CPU_HZ, Xbox, irq};
 pub use xbox_cpu as cpu;
+pub use xbox_gpu as gpu;

@@ -19,6 +19,8 @@ pub(crate) struct Options {
     pub(crate) hdd: Option<(String, bool)>,
     /// A disc image (XISO or redump) in the DVD drive.
     pub(crate) dvd: Option<String>,
+    /// Where to save the scanned-out picture as a PNG.
+    pub(crate) screenshot: Option<String>,
     /// RAM in MiB (64, or 128 for a development kit).
     pub(crate) ram: usize,
     /// How long to run, in milliseconds of console time.
@@ -62,6 +64,14 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     let mut x = Xbox::new(machine);
     let result = x.run(o.ms * (CPU_HZ / 1000));
     report(&mut x);
+    if let Some(path) = &o.screenshot {
+        match x.machine.gpu.picture(x.machine.ram()) {
+            Some(p) => {
+                std::fs::write(path, p.to_png()).map_err(|e| format!("writing {path}: {e}"))?;
+            }
+            None => eprintln!("no screenshot: the display is not set up yet"),
+        }
+    }
     result.map_err(|e| e.to_string())
 }
 
@@ -94,6 +104,17 @@ fn report(x: &mut Xbox) {
     let codes: Vec<String> = x.machine.post_codes.iter().map(|c| format!("{c:02x}")).collect();
     println!("post codes [{}]", codes.join(" "));
     println!("mcpx rom {}", if x.machine.mcpx_visible() { "visible" } else { "hidden" });
+    match x.machine.gpu.mode() {
+        Some(m) => println!(
+            "display {}x{} {} bpp, pitch {}, at {:#010x}",
+            m.width,
+            m.height,
+            m.depth,
+            m.pitch,
+            x.machine.gpu.framebuffer()
+        ),
+        None => println!("display off"),
+    }
     let u = &x.machine.unhandled;
     if u.memory + u.ports > 0 {
         let first: Vec<String> = u

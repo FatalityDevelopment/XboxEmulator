@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `0x0000_0000` | RAM (64 MiB, or 128 on a development kit) |
 //! | `0xF000_0000..0xF800_0000` | the NV2A's aperture onto RAM |
+//! | `0xFD00_0000..0xFE00_0000` | the NV2A's registers |
 //! | `0xFF00_0000..=0xFFFF_FFFF` | flash, mirrored; the MCPX ROM over the last 512 bytes until hidden |
 //! | other | devices not modelled yet: reads return 0, writes are dropped, both counted |
 //!
@@ -18,6 +19,7 @@
 //! Reference: xboxdevwiki "Memory", "Boot Process".
 
 use xbox_cpu::Bus;
+use xbox_gpu::{Nv2a, REGISTERS_SIZE};
 
 use crate::atapi::{Atapi, Medium};
 use crate::disk::Disk;
@@ -44,6 +46,8 @@ pub const FLASH_BASE: u32 = 0xFF00_0000;
 /// The start of the NV2A's RAM aperture.
 pub const APERTURE_BASE: u32 = 0xF000_0000;
 const APERTURE_END: u32 = 0xF800_0000;
+/// The NV2A's registers (BAR0).
+pub const NV2A_BASE: u32 = 0xFD00_0000;
 
 /// Accesses to things that are not modelled yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -72,6 +76,8 @@ pub struct Machine {
     pub smbus: SmBus,
     /// The IDE channel and its drives.
     pub ide: Ide,
+    /// The NV2A.
+    pub gpu: Nv2a,
     cmos: [u8; 128],
     cmos_index: u8,
     port_b: u8,
@@ -104,6 +110,7 @@ impl Machine {
             pci: Pci::new(),
             smbus: SmBus::new(None),
             ide: Ide::new(None, None),
+            gpu: Nv2a::new(ram_mib << 20),
             cmos,
             cmos_index: 0,
             port_b: 0,
@@ -151,6 +158,7 @@ impl Machine {
         self.pic = Pic::default();
         self.pit = Pit::default();
         self.pci = Pci::new();
+        self.gpu = Nv2a::new(self.ram.len());
     }
 
     /// The ACPI timer's 24-bit count now.
@@ -188,9 +196,35 @@ impl Machine {
         }
     }
 
+    /// Re-drives IRQ 3 from the NV2A's interrupt line.
+    pub(crate) fn update_gpu_irq(&mut self) {
+        let level = self.gpu.irq();
+        self.pic.set_irq(irq::GPU, level);
+    }
+
+    /// A 32-bit access to the NV2A, if `addr` is in its registers.
+    fn gpu_read32(&mut self, addr: u32) -> Option<u32> {
+        let off = addr.wrapping_sub(NV2A_BASE);
+        (off < REGISTERS_SIZE && addr & 3 == 0).then(|| self.gpu.read32(off, self.now, &self.ram))
+    }
+
+    fn gpu_write32(&mut self, addr: u32, v: u32) -> bool {
+        let off = addr.wrapping_sub(NV2A_BASE);
+        if off >= REGISTERS_SIZE || addr & 3 != 0 {
+            return false;
+        }
+        self.gpu.write32(off, v, self.now, &mut self.ram);
+        self.update_gpu_irq();
+        true
+    }
+
     /// A byte outside RAM.
     #[inline(never)]
     fn slow_read8(&mut self, addr: u32) -> u8 {
+        let gpu = addr.wrapping_sub(NV2A_BASE);
+        if gpu < REGISTERS_SIZE {
+            return self.gpu.read8(gpu, self.now, &self.ram);
+        }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
             return self.ram[(addr - APERTURE_BASE) as usize % self.ram.len()];
         }
@@ -211,6 +245,11 @@ impl Machine {
 
     #[inline(never)]
     fn slow_write8(&mut self, addr: u32, v: u8) {
+        let gpu = addr.wrapping_sub(NV2A_BASE);
+        if gpu < REGISTERS_SIZE {
+            self.gpu.write8(gpu, v, self.now, &mut self.ram);
+            return self.update_gpu_irq();
+        }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
             let n = self.ram.len();
             self.ram[(addr - APERTURE_BASE) as usize % n] = v;
@@ -316,9 +355,12 @@ impl Bus for Machine {
     fn read32(&mut self, addr: u32) -> u32 {
         match self.ram_slice(addr, 4) {
             Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-            None => u32::from_le_bytes(std::array::from_fn(|i| {
-                self.slow_read8(addr.wrapping_add(i as u32))
-            })),
+            None => match self.gpu_read32(addr) {
+                Some(v) => v,
+                None => u32::from_le_bytes(std::array::from_fn(|i| {
+                    self.slow_read8(addr.wrapping_add(i as u32))
+                })),
+            },
         }
     }
 
@@ -343,6 +385,9 @@ impl Bus for Machine {
         match self.ram.get_mut(a..a.wrapping_add(4)) {
             Some(b) if a < usize::MAX - 4 => b.copy_from_slice(&value.to_le_bytes()),
             _ => {
+                if self.gpu_write32(addr, value) {
+                    return;
+                }
                 for (i, b) in value.to_le_bytes().into_iter().enumerate() {
                     self.write8(addr.wrapping_add(i as u32), b);
                 }

@@ -17,7 +17,8 @@
 | IDE: hard disk (PIO, DMA, security) | ✅ Done | Raw images; `--hdd` is read-only unless `--hdd-writable` |
 | IDE: DVD drive (ATAPI) | ✅ Done | Security check reported as passed; `--dvd` |
 | FATX | ⏳ | Browsing and formatting hard disk images |
-| NV2A: PMC, PTIMER, PFIFO, PCRTC, scan-out | ⏳ | First picture (boot animation) |
+| NV2A: PMC, PTIMER, PCRTC, scan-out, screenshots | ✅ Done | `xbox run --screenshot` |
+| NV2A: PFIFO and the push buffer | ⏳ | Next: what draws the boot animation |
 | Debugger engine + Console Debug Protocol server | ⏳ | For Code Designer Studio, see `codedesigner-plugin.md` |
 | NV2A PGRAPH: software renderer | ⏳ | |
 | USB, XID gamepad | ⏳ | |
