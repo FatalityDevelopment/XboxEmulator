@@ -16,13 +16,22 @@
 //! divergence.
 //!
 //! Rasterization: triangles only (points and lines are recorded and
-//! skipped), edge functions with the top-left fill rule, pixel centres at
-//! +0.5, the diffuse colour interpolated linearly (not yet perspective
-//! correct), no depth test, blending or texturing yet.
+//! skipped), with face culling, edge functions and the top-left fill rule,
+//! pixel centres at +0.5. The diffuse colour is interpolated perspective
+//! correctly (through 1/w); depth linearly in screen space, in depth
+//! buffer units as the Xbox's D3D composite matrix produces them, clamped
+//! to the clip range. Fragments then go through [`crate::fragment`]: the
+//! alpha, stencil and depth tests, blending and the colour write mask. No
+//! texturing yet.
+//!
+//! Culling (0x0308 enable, 0x039C face, 0x03A0 front face: 0x900 CW, 0x901
+//! CCW) judges winding in y-down screen space; check the convention
+//! against xemu.
 //!
 //! Reference: NV097 method names from nxdk's and xemu's `nv2a_regs.h`;
 //! envytools "NV20 3D"; the D3D8 vertex formats.
 
+use crate::fragment::Fragment;
 use crate::pfifo::dma_object;
 
 /// Attribute slots.
@@ -48,6 +57,8 @@ pub(crate) struct Vertex {
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) z: f32,
+    /// 1/w, for perspective-correct interpolation.
+    pub(crate) w_inv: f32,
     /// RGBA, 0–1.
     pub(crate) color: [f32; 4],
 }
@@ -65,6 +76,68 @@ pub(crate) struct Surface {
     pub(crate) y0: i32,
     pub(crate) x1: i32,
     pub(crate) y1: i32,
+    /// The zeta (depth/stencil) surface: base, limit, offset, pitch, and
+    /// format (0 none, 1 Z16, 2 Z24S8).
+    pub(crate) z_base: u32,
+    pub(crate) z_limit: u32,
+    pub(crate) z_offset: u32,
+    pub(crate) z_pitch: u32,
+    pub(crate) z_format: u32,
+}
+
+impl Surface {
+    /// The largest depth value of the zeta format.
+    pub(crate) fn depth_max(&self) -> u32 {
+        if self.z_format == 1 { 0xFFFF } else { 0xFF_FFFF }
+    }
+
+    fn zeta_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+        let bpp = match self.z_format {
+            1 => 2,
+            2 => 4,
+            _ => return None,
+        };
+        let off = self.z_offset + y as u32 * self.z_pitch + x as u32 * bpp;
+        if off.saturating_add(bpp - 1) > self.z_limit {
+            return None;
+        }
+        Some((self.z_base.wrapping_add(off) as usize, bpp as usize))
+    }
+
+    /// The depth and stencil at a pixel.
+    pub(crate) fn read_zeta(&self, ram: &[u8], x: i32, y: i32) -> Option<(u32, u32)> {
+        let (at, n) = self.zeta_at(x, y)?;
+        let b = ram.get(at..at + n)?;
+        Some(if n == 2 {
+            (u32::from(u16::from_le_bytes([b[0], b[1]])), 0)
+        } else {
+            let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            (v >> 8, v & 0xFF)
+        })
+    }
+
+    /// Writes depth and/or stencil at a pixel.
+    pub(crate) fn write_zeta(
+        &self,
+        ram: &mut [u8],
+        x: i32,
+        y: i32,
+        depth: Option<u32>,
+        stencil: Option<u32>,
+    ) {
+        let Some((at, n)) = self.zeta_at(x, y) else { return };
+        let Some(b) = ram.get_mut(at..at + n) else { return };
+        if n == 2 {
+            if let Some(d) = depth {
+                b.copy_from_slice(&(d as u16).to_le_bytes());
+            }
+            return;
+        }
+        let old = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let d = depth.map_or(old >> 8, |d| d & 0xFF_FFFF);
+        let s = stencil.map_or(old & 0xFF, |s| s & 0xFF);
+        b.copy_from_slice(&(d << 8 | s).to_le_bytes());
+    }
 }
 
 /// The geometry state.
@@ -79,6 +152,12 @@ pub(crate) struct Geometry {
     primitive: u32,
     vertices: Vec<Vertex>,
     inline: Vec<u32>,
+    pub(crate) fragment: Fragment,
+    cull: bool,
+    cull_face: u32,
+    front_face: u32,
+    clip_min: f32,
+    clip_max: Option<f32>,
 }
 
 impl Default for Geometry {
@@ -99,6 +178,12 @@ impl Default for Geometry {
             primitive: 0,
             vertices: Vec::new(),
             inline: Vec::new(),
+            fragment: Fragment::default(),
+            cull: false,
+            cull_face: 0x405,
+            front_face: 0x901,
+            clip_min: 0.0,
+            clip_max: None,
         }
     }
 }
@@ -118,7 +203,15 @@ impl Geometry {
     /// A geometry method; `surface` is where triangles go.
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], surface: &Surface) {
         let f = f32::from_bits(v);
+        if self.fragment.method(method, v) {
+            return;
+        }
         match method {
+            0x0308 => self.cull = v != 0,
+            0x039C => self.cull_face = v,
+            0x03A0 => self.front_face = v,
+            0x0394 => self.clip_min = f,
+            0x0398 => self.clip_max = Some(f),
             0x0680..=0x06BC => self.composite[((method - 0x0680) / 4) as usize] = f,
             0x1500..=0x1508 => {
                 let c = ((method - 0x1500) / 4) as usize;
@@ -186,17 +279,17 @@ impl Geometry {
     /// The current attributes as a transformed vertex.
     fn emit(&mut self) {
         let p = self.attrs[attr::POSITION];
-        let (x, y, z) = if self.program_mode {
-            (p[0], p[1], p[2])
+        let (x, y, z, w_inv) = if self.program_mode {
+            (p[0], p[1], p[2], 1.0)
         } else {
             let m = &self.composite;
             let row = |r: usize| (0..4).map(|c| m[r * 4 + c] * p[c]).sum::<f32>();
             let w = row(3);
             let w = if w == 0.0 { 1.0 } else { w };
-            (row(0) / w, row(1) / w, row(2) / w)
+            (row(0) / w, row(1) / w, row(2) / w, 1.0 / w)
         };
         let color = self.attrs[attr::DIFFUSE];
-        self.vertices.push(Vertex { x, y, z, color });
+        self.vertices.push(Vertex { x, y, z, w_inv, color });
     }
 
     /// Fetches vertex `index` from the vertex arrays and emits it.
@@ -327,45 +420,97 @@ impl Geometry {
             _ => Vec::new(),
         };
         for [a, b, c] in tris {
-            triangle(&vs[a], &vs[b], &vs[c], ram, surface);
+            self.triangle(&vs[a], &vs[b], &vs[c], ram, surface);
         }
         self.primitive = 0;
     }
 }
 
-/// Rasterizes one triangle into the colour surface.
-fn triangle(a: &Vertex, b: &Vertex, c: &Vertex, ram: &mut [u8], s: &Surface) {
-    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
-    if area == 0.0 || !area.is_finite() {
-        return;
-    }
-    // Orient counter-clockwise in screen space (y down) so edges are >= 0
-    // inside.
-    let (b, c, area) = if area < 0.0 { (c, b, -area) } else { (b, c, area) };
-    let min_x = a.x.min(b.x).min(c.x).floor().max(s.x0 as f32) as i32;
-    let max_x = a.x.max(b.x).max(c.x).ceil().min(s.x1 as f32) as i32;
-    let min_y = a.y.min(b.y).min(c.y).floor().max(s.y0 as f32) as i32;
-    let max_y = a.y.max(b.y).max(c.y).ceil().min(s.y1 as f32) as i32;
-    // Top-left rule: a pixel exactly on an edge belongs to the triangle only
-    // for top and left edges.
-    let edge =
-        |p: &Vertex, q: &Vertex, x: f32, y: f32| (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
-    let top_left = |p: &Vertex, q: &Vertex| (p.y == q.y && q.x < p.x) || q.y < p.y;
-    let inside = |w: f32, p: &Vertex, q: &Vertex| w > 0.0 || (w == 0.0 && top_left(p, q));
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let w0 = edge(b, c, px, py);
-            let w1 = edge(c, a, px, py);
-            let w2 = edge(a, b, px, py);
-            if !(inside(w0, b, c) && inside(w1, c, a) && inside(w2, a, b)) {
-                continue;
-            }
-            let (l0, l1, l2) = (w0 / area, w1 / area, w2 / area);
-            let color: [f32; 4] =
-                std::array::from_fn(|i| a.color[i] * l0 + b.color[i] * l1 + c.color[i] * l2);
-            write_pixel(ram, s, x, y, color);
+impl Geometry {
+    /// Rasterizes one triangle through the fragment pipeline.
+    fn triangle(&self, a: &Vertex, b: &Vertex, c: &Vertex, ram: &mut [u8], s: &Surface) {
+        let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+        if area == 0.0 || !area.is_finite() {
+            return;
         }
+        if self.cull {
+            // A positive area is clockwise on a y-down screen.
+            let clockwise = area > 0.0;
+            let front = clockwise == (self.front_face == 0x900);
+            let culled = match self.cull_face {
+                0x404 => front,
+                0x408 => true,
+                _ => !front,
+            };
+            if culled {
+                return;
+            }
+        }
+        // Orient so edge functions are >= 0 inside.
+        let (b, c, area) = if area < 0.0 { (c, b, -area) } else { (b, c, area) };
+        let min_x = a.x.min(b.x).min(c.x).floor().max(s.x0 as f32) as i32;
+        let max_x = a.x.max(b.x).max(c.x).ceil().min(s.x1 as f32) as i32;
+        let min_y = a.y.min(b.y).min(c.y).floor().max(s.y0 as f32) as i32;
+        let max_y = a.y.max(b.y).max(c.y).ceil().min(s.y1 as f32) as i32;
+        let edge = |p: &Vertex, q: &Vertex, x: f32, y: f32| {
+            (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)
+        };
+        // Top-left rule: a pixel exactly on an edge belongs to the triangle
+        // only for top and left edges.
+        let top_left = |p: &Vertex, q: &Vertex| (p.y == q.y && q.x < p.x) || q.y < p.y;
+        let inside = |w: f32, p: &Vertex, q: &Vertex| w > 0.0 || (w == 0.0 && top_left(p, q));
+        let z_max = self.clip_max.unwrap_or(s.depth_max() as f32);
+        for y in min_y..=max_y {
+            for x in min_x..=max_x {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let w0 = edge(b, c, px, py);
+                let w1 = edge(c, a, px, py);
+                let w2 = edge(a, b, px, py);
+                if !(inside(w0, b, c) && inside(w1, c, a) && inside(w2, a, b)) {
+                    continue;
+                }
+                let (l0, l1, l2) = (w0 / area, w1 / area, w2 / area);
+                // Perspective-correct weights for the colour.
+                let q = l0 * a.w_inv + l1 * b.w_inv + l2 * c.w_inv;
+                let (p0, p1, p2) = if q != 0.0 {
+                    (l0 * a.w_inv / q, l1 * b.w_inv / q, l2 * c.w_inv / q)
+                } else {
+                    (l0, l1, l2)
+                };
+                let color: [f32; 4] =
+                    std::array::from_fn(|i| a.color[i] * p0 + b.color[i] * p1 + c.color[i] * p2);
+                let z = (a.z * l0 + b.z * l1 + c.z * l2).clamp(self.clip_min, z_max).round() as u32;
+                let zeta = s.read_zeta(ram, x, y);
+                let out = self.fragment.test(color, z, zeta);
+                if out.depth.is_some() || out.stencil.is_some() {
+                    s.write_zeta(ram, x, y, out.depth, out.stencil);
+                }
+                let Some(src) = out.color else { continue };
+                let dst = read_pixel(ram, s, x, y);
+                let blended = self.fragment.blend(src, dst);
+                let writes = self.fragment.writes();
+                let color = std::array::from_fn(|i| if writes[i] { blended[i] } else { dst[i] });
+                write_pixel(ram, s, x, y, color);
+            }
+        }
+    }
+}
+
+/// Reads a pixel as RGBA 0–1.
+fn read_pixel(ram: &[u8], s: &Surface, x: i32, y: i32) -> [f32; 4] {
+    let bpp: u32 = if matches!(s.format & 0xF, 1..=3) { 2 } else { 4 };
+    let at = s.base.wrapping_add(s.offset + y as u32 * s.pitch + x as u32 * bpp) as usize;
+    let Some(px) = ram.get(at..at + bpp as usize) else { return [0.0; 4] };
+    if bpp == 4 {
+        let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+        let ch = |shift: u32| ((v >> shift) & 0xFF) as f32 / 255.0;
+        return [ch(16), ch(8), ch(0), ch(24)];
+    }
+    let v = u32::from(u16::from_le_bytes([px[0], px[1]]));
+    if s.format & 0xF == 3 {
+        [((v >> 11) & 31) as f32 / 31.0, ((v >> 5) & 63) as f32 / 63.0, (v & 31) as f32 / 31.0, 1.0]
+    } else {
+        [((v >> 10) & 31) as f32 / 31.0, ((v >> 5) & 31) as f32 / 31.0, (v & 31) as f32 / 31.0, 1.0]
     }
 }
 

@@ -6,13 +6,15 @@
 //! | Method | Name |
 //! |---|---|
 //! | 0x0194 | SET_CONTEXT_DMA_COLOR (an instance, after the puller's lookup) |
+//! | 0x0198 | SET_CONTEXT_DMA_ZETA |
 //! | 0x019C / 0x01A0 | SET_CONTEXT_DMA_VERTEX_A / B |
 //! | 0x0200 / 0x0204 | SET_SURFACE_CLIP_HORIZONTAL / VERTICAL: x or y \| size << 16 |
-//! | 0x0208 | SET_SURFACE_FORMAT: colour format in bits 3–0 |
-//! | 0x020C | SET_SURFACE_PITCH: colour pitch in bits 15–0 |
-//! | 0x0210 | SET_SURFACE_COLOR_OFFSET |
+//! | 0x0208 | SET_SURFACE_FORMAT: colour format in bits 3–0, zeta (1 Z16, 2 Z24S8) in bits 7–4 |
+//! | 0x020C | SET_SURFACE_PITCH: colour pitch in bits 15–0, zeta pitch in 31–16 |
+//! | 0x0210 / 0x0214 | SET_SURFACE_COLOR_OFFSET / ZETA_OFFSET |
+//! | 0x1D8C | SET_ZSTENCIL_CLEAR_VALUE (depth << 8 \| stencil for Z24S8) |
 //! | 0x1D90 | SET_COLOR_CLEAR_VALUE (A8R8G8B8) |
-//! | 0x1D94 | CLEAR_SURFACE: bits 7–4 select A, B, G, R |
+//! | 0x1D94 | CLEAR_SURFACE: bits 7–4 select A, B, G, R; bit 0 depth, bit 1 stencil |
 //! | 0x1D98 / 0x1D9C | SET_CLEAR_RECT_HORIZONTAL / VERTICAL: min \| max << 16, inclusive |
 //!
 //! Reference: nxdk's and xemu's `nv2a_regs.h` method names (names only);
@@ -28,6 +30,10 @@ pub const KELVIN: u32 = 0x97;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Kelvin {
     dma_color: u32,
+    dma_zeta: u32,
+    zeta_offset: u32,
+    zeta_pitch: u32,
+    zstencil_clear: u32,
     clip_h: u32,
     clip_v: u32,
     format: u32,
@@ -44,10 +50,16 @@ impl Kelvin {
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8]) {
         match method {
             0x0194 => self.dma_color = v,
+            0x0198 => self.dma_zeta = v,
+            0x0214 => self.zeta_offset = v,
+            0x1D8C => self.zstencil_clear = v,
             0x0200 => self.clip_h = v,
             0x0204 => self.clip_v = v,
             0x0208 => self.format = v,
-            0x020C => self.pitch = v & 0xFFFF,
+            0x020C => {
+                self.pitch = v & 0xFFFF;
+                self.zeta_pitch = v >> 16;
+            }
             0x0210 => self.color_offset = v,
             0x1D90 => self.clear_value = v,
             0x1D94 => self.clear(v, ram),
@@ -62,6 +74,32 @@ impl Kelvin {
         }
     }
 
+    /// Clears depth (flag bit 0) and/or stencil (bit 1) in the clear
+    /// rectangle.
+    fn clear_zeta(&self, flags: u32, ram: &mut [u8]) {
+        let s = self.surface(ram);
+        if s.z_format == 0 {
+            return;
+        }
+        let v = self.zstencil_clear;
+        let (depth, stencil) = if s.z_format == 1 { (v & 0xFFFF, 0) } else { (v >> 8, v & 0xFF) };
+        let span = |clip: u32, rect: u32| {
+            let (lo, size) = (clip & 0xFFFF, clip >> 16);
+            let (a, b) = (rect & 0xFFFF, rect >> 16);
+            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
+            (a.max(lo) as i32, b.min(hi) as i32)
+        };
+        let (x0, x1) = span(self.clip_h, self.clear_h);
+        let (y0, y1) = span(self.clip_v, self.clear_v);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let d = (flags & 1 != 0).then_some(depth);
+                let st = (flags & 2 != 0).then_some(stencil);
+                s.write_zeta(ram, x, y, d, st);
+            }
+        }
+    }
+
     /// The colour surface as the rasterizer sees it.
     fn surface(&self, ram: &[u8]) -> Surface {
         let dma = dma_object(ram, self.dma_color);
@@ -71,7 +109,13 @@ impl Kelvin {
         };
         let (x0, x1) = range(self.clip_h);
         let (y0, y1) = range(self.clip_v);
+        let zeta = dma_object(ram, self.dma_zeta);
         Surface {
+            z_base: zeta.base,
+            z_limit: zeta.limit,
+            z_offset: self.zeta_offset,
+            z_pitch: self.zeta_pitch,
+            z_format: if self.zeta_pitch == 0 { 0 } else { (self.format >> 4) & 0xF },
             base: dma.base,
             limit: dma.limit,
             offset: self.color_offset,
@@ -95,6 +139,9 @@ impl Kelvin {
     /// CLEAR_SURFACE: fills the clear rectangle (within the clip) of the
     /// colour surface with the clear value, in the selected channels.
     fn clear(&self, flags: u32, ram: &mut [u8]) {
+        if flags & 3 != 0 {
+            self.clear_zeta(flags, ram);
+        }
         let channels = (flags >> 4) & 0xF; // R, G, B, A in bits 0-3
         if channels == 0 || self.pitch == 0 {
             return;

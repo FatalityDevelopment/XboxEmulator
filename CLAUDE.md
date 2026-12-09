@@ -22,7 +22,8 @@ An original Xbox emulator written in Rust. The crates (see
   scan-out), PRAMDAC, PFB, PRAMIN and the VGA CRTC, screenshots, PFIFO
   (the push buffer, RAMHT, object binding), and Kelvin through PGRAPH:
   surface clears, vertex input (immediate, inline, arrays), fixed-function
-  transform and Gouraud triangles; later depth, blending, textures,
+  transform, perspective-correct Gouraud triangles, culling, the depth,
+  stencil and alpha tests, blending and write masks; later textures,
   vertex programs and combiners, then a GPU backend.
 - `crates/apu` — `xbox-apu`: the MCPX APU (voice processor, GP/EP DSPs)
   and AC'97.

@@ -20,7 +20,7 @@
 | NV2A: PMC, PTIMER, PCRTC, scan-out, screenshots | ✅ Done | `xbox run --screenshot` |
 | NV2A: PFIFO and the push buffer | ✅ Done | RAMHT binding; Kelvin's surface clear draws |
 | NV2A: vertex input, primitives, fixed-function transform, Gouraud triangles | ✅ Done | Software rasterizer, top-left fill rule |
-| NV2A: depth, stencil, blending | ⏳ | Next |
+| NV2A: depth, stencil, alpha test, blending, culling, perspective-correct colour | ✅ Done | Z16 and Z24S8 |
 | NV2A: textures, vertex programs, register combiners | ⏳ | The boot animation needs them |
 | Debugger engine + Console Debug Protocol server | ⏳ | For Code Designer Studio, see `codedesigner-plugin.md` |
 | NV2A PGRAPH: software renderer | ⏳ | |
