@@ -170,6 +170,7 @@ impl Cpu {
     /// Fetches a ModRM byte and whatever addressing bytes follow it.
     pub(crate) fn modrm<B: Bus>(&mut self, bus: &mut B) -> Result<ModRm> {
         let byte = self.fetch8(bus)?;
+        self.last_modrm = byte;
         let md = byte >> 6;
         let reg = (byte >> 3) & 7;
         let rm = byte & 7;

@@ -335,6 +335,7 @@ impl Cpu {
                 if self.cr0 & (cr0::TS | cr0::MP) == cr0::TS | cr0::MP {
                     return Err(crate::error::Fault::Exception(vector::NM, None));
                 }
+                self.x87_pending()?;
             }
             0x9C => {
                 let v = self.flags.get() & !(eflags::VM | eflags::RF);
@@ -462,7 +463,7 @@ impl Cpu {
             }
             0xD8..=0xDF => {
                 self.fpu_available()?;
-                return unimplemented("x87 instruction");
+                self.x87(bus, op)?;
             }
             0xE0..=0xE2 => {
                 let disp = self.fetch_simm8(bus)?;

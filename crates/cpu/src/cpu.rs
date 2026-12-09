@@ -6,6 +6,7 @@ use crate::flags::{Flags, eflags};
 use crate::mmu::Tlb;
 use crate::msr::Msrs;
 use crate::segment::{DescriptorTable, Seg, Segment};
+use crate::x87::Fpu;
 use crate::{Bus, CpuError, vector};
 
 /// General-purpose register numbers, as encoded in instructions.
@@ -108,6 +109,7 @@ pub struct Cpu {
     pub(crate) tr: Segment,
     pub(crate) msrs: Msrs,
     pub(crate) tlb: Tlb,
+    pub(crate) fpu: Fpu,
     pub(crate) halted: bool,
     /// Interrupts are held off for one instruction (after STI, MOV SS,
     /// POP SS).
@@ -117,6 +119,8 @@ pub struct Cpu {
     pub(crate) p: Prefixes,
     /// The current instruction's length so far.
     pub(crate) ilen: u8,
+    /// The last ModRM byte fetched (the x87 records it in FOP).
+    pub(crate) last_modrm: u8,
     pub(crate) start_eip: u32,
     start_esp: u32,
     start_flags: Flags,
@@ -149,11 +153,13 @@ impl Cpu {
             tr: Segment::real(0),
             msrs: Msrs::new(),
             tlb: Tlb::new(),
+            fpu: Fpu::new(),
             halted: false,
             shadow: false,
             cycles: 0,
             p: Prefixes::default(),
             ilen: 0,
+            last_modrm: 0,
             start_eip: 0,
             start_esp: 0,
             start_flags: Flags::new(),
@@ -191,6 +197,7 @@ impl Cpu {
         self.ldtr = Segment { usable: false, ..Segment::real(0) };
         self.tr = Segment { usable: false, ..Segment::real(0) };
         self.msrs = Msrs::new();
+        self.fpu = Fpu::new();
         self.tlb.flush(false);
         self.halted = false;
         self.shadow = false;

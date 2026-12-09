@@ -33,6 +33,7 @@ mod ops;
 mod segment;
 mod string;
 mod system;
+mod x87;
 
 pub use bus::Bus;
 pub use cpu::{Cpu, cr0, cr4, reg};

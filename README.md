@@ -15,7 +15,7 @@ hardware.
 |---|---|
 | XBE | Image header, certificate, sections, library versions, entry point and kernel thunk (retail, debug and Chihiro keys), kernel imports |
 | Disc images | XDVDFS on XISO and full redump images (XGD1–3): volume, directory trees, file reads |
-| x86 CPU | Real and protected mode, segmentation, paging (4 KiB and 4 MiB pages, software TLB), exceptions and interrupts, every integer instruction, CR/DR/MSR/CPUID/RDTSC; about 35 MIPS (`xbox bench`). x87, MMX and SSE next |
+| x86 CPU | Real and protected mode, segmentation, paging (4 KiB and 4 MiB pages, software TLB), exceptions and interrupts, every integer instruction, CR/DR/MSR/CPUID/RDTSC, the x87 FPU (exact 80-bit storage, f64 arithmetic); about 35 MIPS (`xbox bench`). MMX and SSE next |
 | Everything else | Planned |
 
 ## Building

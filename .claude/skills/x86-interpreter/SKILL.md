@@ -21,6 +21,8 @@ description: How to add, fix or review x86 instructions in crates/cpu (Pentium I
 | `crates/cpu/src/system.rs` | descriptor loads, segment loads, far JMP/CALL/RET, IRET, EFLAGS masks, MOV CR/DR, groups 6 and 7, CPUID, RDTSC, RDMSR/WRMSR, IN/OUT |
 | `crates/cpu/src/exception.rs` | `vector` numbers, IVT and IDT delivery, double and triple faults |
 | `crates/cpu/src/cpuid.rs`, `msr.rs` | what CPUID reports; the MSRs the Pentium III has |
+| `crates/cpu/src/x87/mod.rs` | the FPU state (`Fpu`: physical registers, TOP, tags, CW/SW, last-instruction pointers) and D8–DF: memory and register forms, exceptions and #MF, FSTENV/FSAVE images, BCD |
+| `crates/cpu/src/x87/f80.rs` | `F80`, the 80-bit format: exact conversions, compares, rounding to integers, FSCALE/FXTRACT |
 
 ## Execution model
 
@@ -60,7 +62,9 @@ An instruction the Pentium III lacks raises #UD, as on hardware.
 
 ## Not implemented yet (each stops with `CpuError::Unimplemented`)
 
-- x87 (D8–DF), MMX and SSE (after the CR0.EM/TS checks, which work).
+- MMX and SSE (after the CR0.EM/TS checks, which work). The x87 is
+  implemented; its arithmetic runs in f64 (53-bit significands, no
+  precision flag) and the FERR#/IRQ 13 path is not wired.
 - Transfers between privilege levels (interrupts into an inner ring, RETF/
   IRET to an outer one), call gates, task gates and switches, virtual-8086
   mode, SYSENTER/SYSEXIT, LAR/LSL/VERR/VERW, RDPMC, PAE paging.
@@ -90,7 +94,9 @@ An instruction the Pentium III lacks raises #UD, as on hardware.
   then a JIT.
 - Self-modifying code: the kernel decompresses and patches code; any decode
   cache must see writes.
-- x87 precision: 80-bit extended values; Rust has no `f80`, so implement a
-  soft-float extended type where precision is visible (FSAVE/FRSTOR,
-  FLD/FSTP m80) and keep `f64` fast paths only where proven equivalent.
+- x87 precision: values are stored exactly as `F80`; arithmetic and
+  transcendentals go through f64. A soft-float 64-bit-significand core
+  would make results bit-exact where a game depends on it.
+- The reversed x87 register forms: in `DC`/`DE`, reg 4/5 and 6/7 are
+  FSUBR/FSUB and FDIVR/FDIV (the opposite of `D8`).
 - SSE MXCSR rounding and denormals-are-zero, which games do set.
