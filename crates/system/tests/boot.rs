@@ -124,9 +124,12 @@ fn the_memory_map() {
     assert_eq!(m.read8(0xFF00_0000), 0x5A, "flash is mirrored over 16 MiB");
     assert_eq!(m.read8(0xFFFF_FFFF), 0x5A);
     assert_eq!(m.read32(0xFD00_0000), 0x02A0_00A3, "the NV2A's chip ID");
-    assert_eq!(m.read32(0xFE80_0000), 0, "the APU: not modelled yet");
+    m.write32(0xFE80_202C, 0x55AA);
+    assert_eq!(m.read32(0xFE80_202C), 0x55AA, "the APU's registers");
+    assert_eq!(m.read32(0xFE82_0010), 0x80, "its voice processor's FIFO is free");
+    assert_eq!(m.read32(0xFEF0_0000), 0, "the NIC: not modelled yet");
     assert_eq!(m.unhandled.memory, 4);
-    assert_eq!(m.unhandled.first.first(), Some(&(false, 0xFE80_0000)));
+    assert_eq!(m.unhandled.first.first(), Some(&(false, 0xFEF0_0000)));
 }
 
 #[test]
@@ -147,12 +150,12 @@ fn the_nv2a_registers_follow_its_bar0() {
 #[test]
 fn unhandled_accesses_are_listed_once_per_port_and_page() {
     let mut m = Machine::new(64, vec![0; FLASH], None);
-    for a in [0xFE80_0000, 0xFE80_0004, 0xFE80_1000, 0xFE80_0008] {
+    for a in [0xFEF0_0000, 0xFEF0_0004, 0xFEF0_1000, 0xFEF0_0008] {
         m.read32(a);
     }
     m.io_read8(0x2E);
     m.io_read8(0x2E);
-    assert_eq!(m.unhandled.first, [(false, 0xFE80_0000), (false, 0xFE80_1000), (true, 0x2E)]);
+    assert_eq!(m.unhandled.first, [(false, 0xFEF0_0000), (false, 0xFEF0_1000), (true, 0x2E)]);
 }
 
 #[test]

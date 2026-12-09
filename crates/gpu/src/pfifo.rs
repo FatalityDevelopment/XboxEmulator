@@ -28,8 +28,12 @@
 /// Register offsets.
 pub(crate) mod reg {
     pub(crate) const RAMHT: u32 = 0x00_2210;
+    /// The runout FIFO's status: bit 4 while it is empty.
+    pub(crate) const RUNOUT_STATUS: u32 = 0x00_2400;
     pub(crate) const CACHE1_PUSH0: u32 = 0x00_3200;
     pub(crate) const CACHE1_PUSH1: u32 = 0x00_3204;
+    /// CACHE1's status: bit 4 while it is empty.
+    pub(crate) const CACHE1_STATUS: u32 = 0x00_3214;
     pub(crate) const CACHE1_DMA_PUSH: u32 = 0x00_3220;
     pub(crate) const CACHE1_DMA_INSTANCE: u32 = 0x00_322C;
     pub(crate) const CACHE1_DMA_PUT: u32 = 0x00_3240;

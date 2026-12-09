@@ -84,12 +84,46 @@ mod reg {
     pub(super) const PTIMER_ALARM_0: u32 = 0x00_9420;
     pub(super) const PFB_CFG0: u32 = 0x10_0200;
     pub(super) const PFB_CSTATUS: u32 = 0x10_020C;
+    /// The write-back cache control: bit 16 asks for a flush, and reads
+    /// set while it runs.
+    pub(super) const PFB_WBC: u32 = 0x10_0410;
+    /// PFIFO's interrupt status (write 1 to clear) and enable.
+    pub(super) const PFIFO_INTR_0: u32 = 0x00_2100;
+    pub(super) const PFIFO_INTR_EN_0: u32 = 0x00_2140;
+    /// PGRAPH's interrupt status (write 1 to clear) and enable.
+    pub(super) const PGRAPH_INTR: u32 = 0x40_0100;
+    pub(super) const PGRAPH_INTR_EN: u32 = 0x40_0140;
     pub(super) const PCRTC_INTR_0: u32 = 0x60_0100;
     pub(super) const PCRTC_INTR_EN_0: u32 = 0x60_0140;
     pub(super) const PCRTC_START: u32 = 0x60_0800;
     pub(super) const PRMCIO_CRX: u32 = 0x60_13D4;
+    /// VGA input status 1 (port 0x3DA): bit 3 in vertical retrace, bit 0
+    /// while the display is blanked.
+    pub(super) const PRMCIO_INP0_1: u32 = 0x60_13DA;
     pub(super) const PRAMDAC_NVPLL: u32 = 0x68_0500;
     pub(super) const PRAMIN: u32 = 0x70_0000;
+}
+
+/// PFB_WBC's flush request and busy bit.
+const WBC_FLUSH: u32 = 1 << 16;
+
+/// One video frame (60 Hz) in CPU cycles: the system raises vblank at
+/// each multiple of it from power-on.
+const FRAME_CYCLES: u64 = CPU_HZ / 60;
+/// Lines per frame, and those in vertical blank, at the start of each
+/// frame (NTSC 480 lines: 525 in all).
+const FRAME_LINES: u64 = 525;
+const VBLANK_LINES: u64 = 45;
+
+/// VGA input status 1 at CPU time `now`: vertical retrace (bit 3) in the
+/// first lines of each frame, and blanking (bit 0) then and in the last
+/// fifth of each line (horizontal blank).
+fn input_status(now: u64) -> u8 {
+    let line_cycles = FRAME_CYCLES / FRAME_LINES;
+    let pos = now % FRAME_CYCLES;
+    let vretrace = pos < VBLANK_LINES * line_cycles;
+    let hblank = pos % line_cycles >= line_cycles * 4 / 5;
+    (u8::from(vretrace) << 3) | u8::from(vretrace || hblank)
 }
 
 /// The chip ID in PMC_BOOT_0 (NV2A, revision A3).
@@ -113,6 +147,13 @@ pub struct Nv2a {
     alarm: u32,
     pcrtc_intr: u32,
     pcrtc_intr_en: u32,
+    /// PFIFO's and PGRAPH's interrupts: none are raised yet (methods they
+    /// cannot do are recorded, not reported), but drivers acknowledge
+    /// them.
+    pfifo_intr: u32,
+    pfifo_intr_en: u32,
+    pgraph_intr: u32,
+    pgraph_intr_en: u32,
     start: u32,
     nvpll: u32,
     crtc_index: u8,
@@ -141,6 +182,10 @@ impl Nv2a {
             alarm: u32::MAX,
             pcrtc_intr: 0,
             pcrtc_intr_en: 0,
+            pfifo_intr: 0,
+            pfifo_intr_en: 0,
+            pgraph_intr: 0,
+            pgraph_intr_en: 0,
             start: 0,
             nvpll: NVPLL_RESET,
             crtc_index: 0,
@@ -187,6 +232,12 @@ impl Nv2a {
         if self.pcrtc_intr & self.pcrtc_intr_en != 0 {
             p |= pmc::PCRTC;
         }
+        if self.pfifo_intr & self.pfifo_intr_en != 0 {
+            p |= pmc::PFIFO;
+        }
+        if self.pgraph_intr & self.pgraph_intr_en != 0 {
+            p |= pmc::PGRAPH;
+        }
         if self.pmc_software {
             p |= pmc::SOFTWARE;
         }
@@ -232,6 +283,12 @@ impl Nv2a {
             reg::PTIMER_ALARM_0 => self.alarm,
             reg::PFB_CSTATUS => self.ram_size,
             reg::PFB_CFG0 => *self.regs.get(&offset).unwrap_or(&0x0307_0103),
+            // No write-back cache is modelled: a flush is done at once.
+            reg::PFB_WBC => *self.regs.get(&offset).unwrap_or(&0) & !WBC_FLUSH,
+            reg::PFIFO_INTR_0 => self.pfifo_intr,
+            reg::PFIFO_INTR_EN_0 => self.pfifo_intr_en,
+            reg::PGRAPH_INTR => self.pgraph_intr,
+            reg::PGRAPH_INTR_EN => self.pgraph_intr_en,
             reg::PCRTC_INTR_0 => self.pcrtc_intr,
             reg::PCRTC_INTR_EN_0 => self.pcrtc_intr_en,
             reg::PCRTC_START => self.start,
@@ -239,12 +296,17 @@ impl Nv2a {
             pfifo::reg::RAMHT => self.pfifo.ramht,
             pfifo::reg::CACHE1_PUSH0 => self.pfifo.push0,
             pfifo::reg::CACHE1_PUSH1 => self.pfifo.push1,
+            // Commands run as soon as PUT moves: the cache and the runout
+            // FIFO (where commands that do not fit go) are always empty.
+            pfifo::reg::CACHE1_STATUS | pfifo::reg::RUNOUT_STATUS => 0x10,
             pfifo::reg::CACHE1_DMA_PUSH => self.pfifo.dma_push,
             pfifo::reg::CACHE1_DMA_INSTANCE => self.pfifo.dma_instance >> 4,
             pfifo::reg::CACHE1_DMA_PUT | pfifo::reg::USER_PUT => self.pfifo.put,
             pfifo::reg::CACHE1_DMA_GET | pfifo::reg::USER_GET => self.pfifo.get,
             pfifo::reg::CACHE1_REF | pfifo::reg::USER_REF => self.pfifo.reference,
             pfifo::reg::CACHE1_DMA_SUBROUTINE => self.pfifo.subroutine.map_or(0, |r| r | 1),
+            // The dword at 0x3D8: input status 1 in byte 2.
+            o if o == reg::PRMCIO_INP0_1 & !3 => u32::from(input_status(now)) << 16,
             // The dword at 0x3D4: the index in byte 0, its data in byte 1.
             reg::PRMCIO_CRX => {
                 u32::from(self.crtc_index) | u32::from(self.crtc[usize::from(self.crtc_index)]) << 8
@@ -287,6 +349,10 @@ impl Nv2a {
                 self.timer_base_cycles = now;
             }
             reg::PTIMER_ALARM_0 => self.alarm = v & !0x1F,
+            reg::PFIFO_INTR_0 => self.pfifo_intr &= !v,
+            reg::PFIFO_INTR_EN_0 => self.pfifo_intr_en = v,
+            reg::PGRAPH_INTR => self.pgraph_intr &= !v,
+            reg::PGRAPH_INTR_EN => self.pgraph_intr_en = v,
             reg::PCRTC_INTR_0 => self.pcrtc_intr &= !v,
             reg::PCRTC_INTR_EN_0 => self.pcrtc_intr_en = v & 1,
             reg::PCRTC_START => self.start = v & 0x07FF_FFFC,
@@ -326,6 +392,7 @@ impl Nv2a {
         match offset {
             o if o == reg::PRMCIO_CRX => self.crtc_index,
             o if o == reg::PRMCIO_CRX + 1 => self.crtc[usize::from(self.crtc_index)],
+            o if o == reg::PRMCIO_INP0_1 => input_status(now),
             _ => (self.read32(offset & !3, now, ram) >> (8 * (offset & 3))) as u8,
         }
     }

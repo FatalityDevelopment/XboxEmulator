@@ -91,6 +91,28 @@ fn binds_kelvin_and_clears_a_rectangle() {
 }
 
 #[test]
+fn a_semaphore_release_writes_its_value() {
+    let (mut gpu, mut ram) = setup();
+    // Handle 2's DMA object covers RAM from 0 with a limit of 0xFFFFFF.
+    let words = [
+        header(0, 0x0000, 1),
+        1,
+        header(0, 0x01A4, 1),
+        2,
+        header(0, 0x1D6C, 1),
+        0x30_0010,
+        header(0, 0x1D70, 1),
+        7,
+        header(0, 0x1D6C, 1),
+        0x0100_0000, // past the limit: ignored
+        header(0, 0x1D70, 1),
+        9,
+    ];
+    push(&mut gpu, &mut ram, 0, &words);
+    assert_eq!(&ram[0x30_0010..0x30_0014], &7u32.to_le_bytes());
+}
+
+#[test]
 fn jumps_calls_and_returns() {
     let (mut gpu, mut ram) = setup();
     put(&mut ram, PUSHBUF, 0x100 | 1); // jump to 0x100

@@ -1068,6 +1068,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xbox-apu"
+version = "0.1.0"
+
+[[package]]
 name = "xbox-cpu"
 version = "0.1.0"
 
@@ -1106,6 +1110,7 @@ version = "0.1.0"
 name = "xbox-system"
 version = "0.1.0"
 dependencies = [
+ "xbox-apu",
  "xbox-cpu",
  "xbox-disc",
  "xbox-gpu",

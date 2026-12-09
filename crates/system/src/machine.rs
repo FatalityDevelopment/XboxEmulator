@@ -18,6 +18,7 @@
 //!
 //! Reference: xboxdevwiki "Memory", "Boot Process".
 
+use xbox_apu::{APU_SIZE, Apu};
 use xbox_cpu::Bus;
 use xbox_gpu::{Nv2a, REGISTERS_SIZE};
 
@@ -48,6 +49,8 @@ pub const APERTURE_BASE: u32 = 0xF000_0000;
 const APERTURE_END: u32 = 0xF800_0000;
 /// The NV2A's registers (BAR0).
 pub const NV2A_BASE: u32 = 0xFD00_0000;
+/// The APU's registers.
+pub const APU_BASE: u32 = 0xFE80_0000;
 
 /// Accesses to things that are not modelled yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -69,6 +72,8 @@ pub struct Machine {
     mcpx_visible: bool,
     /// Where the NV2A's registers are: its PCI BAR0.
     nv2a_base: u32,
+    /// The audio processing unit.
+    pub apu: Apu,
     /// The interrupt controllers.
     pub pic: Pic,
     /// The interval timer.
@@ -108,6 +113,7 @@ impl Machine {
             flash,
             mcpx_visible: mcpx.is_some(),
             nv2a_base: NV2A_BASE,
+            apu: Apu::new(),
             mcpx,
             pic: Pic::default(),
             pit: Pit::default(),
@@ -163,6 +169,7 @@ impl Machine {
         self.pit = Pit::default();
         self.pci = Pci::new();
         self.nv2a_base = NV2A_BASE;
+        self.apu = Apu::new();
         self.gpu = Nv2a::new(self.ram.len());
     }
 
@@ -212,7 +219,8 @@ impl Machine {
         }
         let in_aperture = (APERTURE_BASE..APERTURE_END).contains(&addr);
         let gpu = addr.wrapping_sub(self.nv2a_base) < REGISTERS_SIZE;
-        (in_aperture || gpu || addr >= FLASH_BASE).then(|| self.slow_read8(addr))
+        let apu = addr.wrapping_sub(APU_BASE) < APU_SIZE;
+        (in_aperture || gpu || apu || addr >= FLASH_BASE).then(|| self.slow_read8(addr))
     }
 
     /// Writes a byte for a debugger: RAM and the aperture only (flash is
@@ -259,6 +267,10 @@ impl Machine {
         if gpu < REGISTERS_SIZE {
             return self.gpu.read8(gpu, self.now, &self.ram);
         }
+        let apu = addr.wrapping_sub(APU_BASE);
+        if apu < APU_SIZE {
+            return self.apu.read8(apu);
+        }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
             return self.ram[(addr - APERTURE_BASE) as usize % self.ram.len()];
         }
@@ -283,6 +295,10 @@ impl Machine {
         if gpu < REGISTERS_SIZE {
             self.gpu.write8(gpu, v, self.now, &mut self.ram);
             return self.update_gpu_irq();
+        }
+        let apu = addr.wrapping_sub(APU_BASE);
+        if apu < APU_SIZE {
+            return self.apu.write8(apu, v);
         }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
             let n = self.ram.len();
@@ -394,6 +410,9 @@ impl Bus for Machine {
             Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             None => match self.gpu_read32(addr) {
                 Some(v) => v,
+                None if addr.wrapping_sub(APU_BASE) < APU_SIZE && addr & 3 == 0 => {
+                    self.apu.read32(addr - APU_BASE)
+                }
                 None => u32::from_le_bytes(std::array::from_fn(|i| {
                     self.slow_read8(addr.wrapping_add(i as u32))
                 })),
@@ -424,6 +443,9 @@ impl Bus for Machine {
             _ => {
                 if self.gpu_write32(addr, value) {
                     return;
+                }
+                if addr.wrapping_sub(APU_BASE) < APU_SIZE && addr & 3 == 0 {
+                    return self.apu.write32(addr - APU_BASE, value);
                 }
                 for (i, b) in value.to_le_bytes().into_iter().enumerate() {
                     self.write8(addr.wrapping_add(i as u32), b);
