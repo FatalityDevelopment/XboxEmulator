@@ -6,6 +6,7 @@ use crate::flags::{Flags, eflags};
 use crate::mmu::Tlb;
 use crate::msr::Msrs;
 use crate::segment::{DescriptorTable, Seg, Segment};
+use crate::simd::Sse;
 use crate::x87::Fpu;
 use crate::{Bus, CpuError, vector};
 
@@ -110,6 +111,7 @@ pub struct Cpu {
     pub(crate) msrs: Msrs,
     pub(crate) tlb: Tlb,
     pub(crate) fpu: Fpu,
+    pub(crate) sse: Sse,
     pub(crate) halted: bool,
     /// Interrupts are held off for one instruction (after STI, MOV SS,
     /// POP SS).
@@ -154,6 +156,7 @@ impl Cpu {
             msrs: Msrs::new(),
             tlb: Tlb::new(),
             fpu: Fpu::new(),
+            sse: Sse::new(),
             halted: false,
             shadow: false,
             cycles: 0,
@@ -198,6 +201,7 @@ impl Cpu {
         self.tr = Segment { usable: false, ..Segment::real(0) };
         self.msrs = Msrs::new();
         self.fpu = Fpu::new();
+        self.sse = Sse::new();
         self.tlb.flush(false);
         self.halted = false;
         self.shadow = false;

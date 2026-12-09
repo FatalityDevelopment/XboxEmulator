@@ -22,6 +22,9 @@ description: How to add, fix or review x86 instructions in crates/cpu (Pentium I
 | `crates/cpu/src/exception.rs` | `vector` numbers, IVT and IDT delivery, double and triple faults |
 | `crates/cpu/src/cpuid.rs`, `msr.rs` | what CPUID reports; the MSRs the Pentium III has |
 | `crates/cpu/src/x87/mod.rs` | the FPU state (`Fpu`: physical registers, TOP, tags, CW/SW, last-instruction pointers) and D8–DF: memory and register forms, exceptions and #MF, FSTENV/FSAVE images, BCD |
+| `crates/cpu/src/simd/mod.rs` | the SSE register file and MXCSR, MMX/SSE dispatch and availability checks (#UD/#NM, 66/F2 = SSE2 = #UD), 64/128-bit operands and alignment, SIMD exceptions (#XM), FXSAVE/FXRSTOR, LDMXCSR/STMXCSR/SFENCE |
+| `crates/cpu/src/simd/mmx.rs` | MMX and the SSE integer additions on MMX registers; MMn aliases the x87 significands (`Fpu::mm`, `mmx_enter`, `emms`) |
+| `crates/cpu/src/simd/sse.rs` | SSE single precision: moves, shuffles, arithmetic (`lane` derives the MXCSR flags from an f64 result), compares, conversions |
 | `crates/cpu/src/x87/f80.rs` | `F80`, the 80-bit format: exact conversions, compares, rounding to integers, FSCALE/FXTRACT |
 
 ## Execution model
@@ -62,9 +65,11 @@ An instruction the Pentium III lacks raises #UD, as on hardware.
 
 ## Not implemented yet (each stops with `CpuError::Unimplemented`)
 
-- MMX and SSE (after the CR0.EM/TS checks, which work). The x87 is
-  implemented; its arithmetic runs in f64 (53-bit significands, no
-  precision flag) and the FERR#/IRQ 13 path is not wired.
+- Nothing in the instruction set the Xbox runs: x87, MMX and SSE are all
+  implemented. The x87's arithmetic runs in f64 (53-bit significands, no
+  precision flag) and its FERR#/IRQ 13 path is not wired. SSE arithmetic
+  rounds to nearest whatever MXCSR.RC says (conversions honour it);
+  RCPPS/RSQRTPS are exact rather than the hardware's 12-bit estimates.
 - Transfers between privilege levels (interrupts into an inner ring, RETF/
   IRET to an outer one), call gates, task gates and switches, virtual-8086
   mode, SYSENTER/SYSEXIT, LAR/LSL/VERR/VERW, RDPMC, PAE paging.
@@ -99,4 +104,6 @@ An instruction the Pentium III lacks raises #UD, as on hardware.
   would make results bit-exact where a game depends on it.
 - The reversed x87 register forms: in `DC`/`DE`, reg 4/5 and 6/7 are
   FSUBR/FSUB and FDIVR/FDIV (the opposite of `D8`).
-- SSE MXCSR rounding and denormals-are-zero, which games do set.
+- SSE: MXCSR rounding for arithmetic and the exact RCPPS/RSQRTPS tables,
+  if a game turns out to depend on them. The Pentium III has no DAZ
+  (writing it raises #GP).

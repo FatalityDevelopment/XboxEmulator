@@ -91,6 +91,8 @@ pub(crate) struct Prefixes {
     pub(crate) rep: Rep,
     /// LOCK.
     pub(crate) lock: bool,
+    /// An explicit `66` prefix (SSE uses it to select other instructions).
+    pub(crate) has66: bool,
 }
 
 /// A register or memory operand.

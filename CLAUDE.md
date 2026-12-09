@@ -11,7 +11,7 @@ An original Xbox emulator written in Rust. The crates (see
 - `crates/cpu` ✱ — `xbox-cpu`: the x86 core (Pentium III Coppermine):
   the integer interpreter in real and protected mode, segmentation,
   paging with a software TLB, exceptions and interrupts, the system
-  instructions, the x87 FPU; later MMX, SSE and the disassembler.
+  instructions, the x87 FPU, MMX and SSE; later the disassembler.
 - `crates/system` — `xbox-system`: the console (`Xbox`): the physical
   memory map, PCI, the MCPX (boot ROM overlay, flash, 8259 PICs, 8254 PIT,
   CMOS/RTC, ACPI timer, SMBus and its devices: SMC, video encoder,
