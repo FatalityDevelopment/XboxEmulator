@@ -10,11 +10,15 @@ Code Designer Studio (`../CodeDesignerStudio`) has an Xbox pack
 1. Build the emulator: `cargo build --release -p xbox`.
 2. In Studio, Consoles → Xbox → Use Existing… and pick
    `target/release/xbox.exe`.
-3. New Workspace…: the game disc, the MCPX ROM, EEPROM and hard disk are
-   optional; the flash image is not. `tests/flash/demo.bin` (our own,
-   built by `tools/testflash/build.py`) needs no BIOS: it sets up a 640×480
-   display and draws a moving pattern.
-4. Start (F5): the Game tab shows the TV picture (the `Frames` stream), and
+3. Settings → Xbox: the Flash BIOS and, for a retail or modded flash, the
+   MCPX Boot ROM (`mcpx_1.0.bin`): the console starts in it, and it
+   decrypts and runs the flash. EEPROM, Hard Disk (a raw image; qcow2 is
+   not read yet) and RAM are optional. `tests/flash/demo.bin` (our own,
+   built by `tools/testflash/build.py`) needs no MCPX ROM or BIOS: it sets
+   up a 640×480 display and draws a moving pattern.
+4. Run and Debug → Start Emulator… → "XboxEmulator: files from Settings"
+   (or a workspace: its own files, else the settings'). The Game tab
+   shows the TV picture (the `Frames` stream), and
    Run and Debug pauses, steps, sets breakpoints in the Disassembly margin,
    and shows registers and memory.
 
