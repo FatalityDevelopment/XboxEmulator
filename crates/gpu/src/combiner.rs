@@ -7,7 +7,7 @@
 //! | 0x0260 + 4i / 0x0AC0 + 4i | stage i's alpha / colour inputs: A (31–24), B, C, D (7–0) |
 //! | 0x0AA0 + 4i / 0x1E40 + 4i | stage i's alpha / colour outputs |
 //! | 0x0A60 + 4i / 0x0A80 + 4i | stage i's constant colours 0 and 1 (A8R8G8B8) |
-//! | 0x1E60 | control: stage count (7–0), mux on spare0.a's MSB (8), one factor 0 / 1 for all stages (12 / 16) |
+//! | 0x1E60 | control: stage count (7–0), mux on spare0.a's MSB (8), factor 0 / 1 per stage (12 / 16; clear: stage 0's for all) |
 //! | 0x0288 / 0x028C | final combiner: A B C D / E F G, then flags (7–0): clamp V1+R0 (7), complement V1 (6) and R0 (5) in it |
 //! | 0x02A8 | fog colour |
 //!
@@ -142,6 +142,27 @@ impl Combiners {
         }
     }
 
+    /// The setup in words, for diagnostics: each stage's inputs, outputs
+    /// and factors, then the final combiner.
+    pub(crate) fn describe(&self) -> String {
+        use std::fmt::Write;
+        let mut out = format!("control {:x}", self.control);
+        for i in 0..(self.control & 0xFF).min(8) as usize {
+            let _ = write!(
+                out,
+                "; stage {i}: rgb {:08x}->{:05x} a {:08x}->{:05x} c0 {:08x} c1 {:08x}",
+                self.color_in[i],
+                self.color_out[i],
+                self.alpha_in[i],
+                self.alpha_out[i],
+                self.factor0[i],
+                self.factor1[i]
+            );
+        }
+        let _ = write!(out, "; final {:08x} {:08x}", self.final0, self.final1);
+        out
+    }
+
     /// Runs the stages and the final combiner: the fragment's RGBA.
     pub(crate) fn run(&self, input: &Inputs) -> C4 {
         let mut regs = [[0.0f32; 4]; 16];
@@ -153,8 +174,8 @@ impl Combiners {
         regs[12][3] = input.textures[0][3];
         let stages = (self.control & 0xFF).clamp(1, 8) as usize;
         for s in 0..stages {
-            let f0 = if self.control & 0x1000 != 0 { 0 } else { s };
-            let f1 = if self.control & 0x1_0000 != 0 { 0 } else { s };
+            let f0 = if self.control & 0x1000 != 0 { s } else { 0 };
+            let f1 = if self.control & 0x1_0000 != 0 { s } else { 0 };
             regs[1] = argb(self.factor0[f0]);
             regs[2] = argb(self.factor1[f1]);
             let before = regs;
@@ -365,5 +386,26 @@ mod tests {
         assert_eq!(&run(0)[..3], &[0.25, 0.5, 0.0], "V1 + R0 (spare0 starts black)");
         assert_eq!(&run(0x40)[..3], &[0.75, 0.5, 1.0], "1 - V1");
         assert_eq!(&run(0x20 | 0x80)[..3], &[1.0, 1.0, 1.0], "V1 + (1 - R0), clamped");
+    }
+
+    #[test]
+    fn factors_are_shared_unless_each_stage_has_its_own() {
+        // Two stages: spare0 = factor0, then spare0 = spare0 + factor0.
+        let run = |control: u32| {
+            let mut c = Combiners::default();
+            c.method(0x1E60, control);
+            c.method(0x0A60, 0x00FF_0000); // stage 0: red
+            c.method(0x0A64, 0x0000_00FF); // stage 1: blue
+            c.method(0x0AC0, 0x0120_0000); // A = factor0, B = 1
+            c.method(0x1E40, 0x0C0); //       spare0 = A·B
+            c.method(0x0AC4, 0x0C20_0120); // A = spare0, B = 1, C = factor0, D = 1
+            c.method(0x1E44, 0xC00); //       spare0 = A·B + C·D
+            c.method(0x0288, 0x0C); //        out = spare0
+            c.run(&input([0.0; 4], [0.0; 4]))
+        };
+        let shared = run(2);
+        assert_eq!(shared[..3], [1.0, 0.0, 0.0], "stage 0's factor everywhere");
+        let each = run(2 | 0x1000);
+        assert_eq!(each[..3], [1.0, 0.0, 1.0], "stage 1 adds its own blue");
     }
 }

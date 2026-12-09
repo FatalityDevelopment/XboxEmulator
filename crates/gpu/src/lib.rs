@@ -42,7 +42,7 @@ mod vsh;
 pub use display::{Mode, Picture};
 pub use kelvin::KELVIN;
 pub use pfifo::{DmaObject, Method, dma_object};
-pub use pgraph::DrawStats;
+pub use pgraph::{DrawStats, PixelWrite};
 
 use kelvin::Kelvin;
 use pfifo::Pfifo;
@@ -553,6 +553,18 @@ impl Nv2a {
     #[must_use]
     pub fn other_methods(&self) -> &std::collections::BTreeMap<(u32, u32), (u64, u32)> {
         &self.other_methods
+    }
+
+    /// Records every write the renderer makes to the colour pixel at
+    /// physical address `at` from now on (`None` stops), for diagnostics.
+    pub fn watch_pixel(&mut self, at: Option<u32>) {
+        self.kelvin.watch_pixel(at);
+    }
+
+    /// The watched pixel's writes, oldest first (at most 512).
+    #[must_use]
+    pub fn pixel_history(&self) -> Vec<PixelWrite> {
+        self.kelvin.pixel_history()
     }
 
     /// What Kelvin's drawing has done since power-on, for diagnostics.

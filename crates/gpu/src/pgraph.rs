@@ -232,6 +232,35 @@ pub struct DrawStats {
 const LAST_VERTICES: usize = 12;
 
 /// Counters the rasterizer bumps through `&self`.
+/// One write to a watched pixel, for diagnostics (a pixel history): the
+/// primitive that made it, the colour there before, the fragment's inputs
+/// and combiner output, and the colour after blending and the masks.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PixelWrite {
+    /// The primitive's number (DrawStats::primitives when it began).
+    pub primitive: u64,
+    /// The colour before the write.
+    pub before: [f32; 4],
+    /// The fragment's diffuse colour.
+    pub primary: [f32; 4],
+    /// The specular colour.
+    pub secondary: [f32; 4],
+    /// The four texture stages' coordinates (s, t, r, q).
+    pub coords: [[f32; 4]; UNITS],
+    /// The four texture stages' results.
+    pub textures: [[f32; 4]; UNITS],
+    /// The combiners' output, before blending.
+    pub source: [f32; 4],
+    /// The colour after the write.
+    pub after: [f32; 4],
+    /// The drawing state that made it, in words: the texture stages and
+    /// the combiners.
+    pub state: String,
+}
+
+/// The most writes a pixel history keeps.
+const HISTORY: usize = 512;
+
 #[derive(Debug, Clone, Default)]
 struct Counters {
     triangles: Cell<u64>,
@@ -252,6 +281,9 @@ fn bump(c: &Cell<u64>) {
 pub(crate) struct Geometry {
     stats: DrawStats,
     counters: Counters,
+    /// The watched pixel's address and its writes.
+    watch: Option<u32>,
+    history: std::cell::RefCell<Vec<PixelWrite>>,
     attrs: [[f32; 4]; attr::COUNT],
     array_format: [u32; attr::COUNT],
     array_offset: [u32; attr::COUNT],
@@ -273,6 +305,8 @@ pub(crate) struct Geometry {
     point_size: f32,
     /// SET_SHADER_STAGE_PROGRAM: each texture stage's mode, 5 bits each.
     shader_stages: u32,
+    /// SET_SHADOW_DEPTH_FUNC: a shadow map's comparison.
+    shadow_func: u32,
     cull: bool,
     cull_face: u32,
     front_face: u32,
@@ -291,6 +325,8 @@ impl Default for Geometry {
         Self {
             stats: DrawStats::default(),
             counters: Counters::default(),
+            watch: None,
+            history: std::cell::RefCell::default(),
             attrs,
             array_format: [0; attr::COUNT],
             array_offset: [0; attr::COUNT],
@@ -310,6 +346,7 @@ impl Default for Geometry {
             fog_params: [0.0, 0.0, 0.0],
             point_size: 1.0,
             shader_stages: 0,
+            shadow_func: 0,
             cull: false,
             cull_face: 0x405,
             front_face: 0x901,
@@ -376,6 +413,7 @@ impl Geometry {
             0x09C0..=0x09C8 => self.fog_params[((method - 0x09C0) / 4) as usize] = f,
             0x043C => self.point_size = (v as f32 / 8.0).max(1.0),
             0x1E70 => self.shader_stages = v,
+            0x1E6C => self.shadow_func = v,
             0x0308 => self.cull = v != 0,
             0x039C => self.cull_face = v,
             0x03A0 => self.front_face = v,
@@ -507,6 +545,32 @@ impl Geometry {
     }
 
     /// The statistics so far.
+    /// Watches the pixel at physical address `at` (or nothing), clearing
+    /// its history.
+    pub(crate) fn watch(&mut self, at: Option<u32>) {
+        self.watch = at;
+        self.history.get_mut().clear();
+    }
+
+    /// The texture stages and combiners in words, for the pixel history.
+    fn describe(&self) -> String {
+        let stages: Vec<String> = (0..UNITS)
+            .map(|u| format!("{}:{}", self.stage_mode(u), self.units[u].describe()))
+            .collect();
+        format!(
+            "stages {}; shadow func {}; vertex program {}; {}",
+            stages.join(" "),
+            self.shadow_func,
+            self.program_mode,
+            self.combiners.describe()
+        )
+    }
+
+    /// The writes to the watched pixel since it was watched.
+    pub(crate) fn history(&self) -> Vec<PixelWrite> {
+        self.history.borrow().clone()
+    }
+
     pub(crate) fn stats(&self) -> DrawStats {
         let c = &self.counters;
         DrawStats {
@@ -848,6 +912,24 @@ impl Geometry {
         f.clamp(0.0, 1.0)
     }
 
+    /// Texture stage `u`'s lookup for a fragment: projective (s/q, t/q),
+    /// a cube map in direction (s, t, r), or a shadow map compared with r/q.
+    fn sample(&self, u: usize, f: &Frag, ram: &[u8]) -> [f32; 4] {
+        let unit = &self.units[u];
+        let [s, t, r, q] = f.tex[u];
+        let mode = self.stage_mode(u);
+        if mode == stage::CUBEMAP || unit.cube() {
+            // The level of detail of a direction is not tracked: level 0.
+            return unit.sample_cube(ram, self.dma_texture, [s, t, r], 0.0);
+        }
+        let q = if q == 0.0 { 1.0 } else { q };
+        if mode == stage::PROJECT3D && unit.depth() {
+            let lit = unit.shadow(ram, self.dma_texture, s / q, t / q, r / q, self.shadow_func);
+            return [lit; 4];
+        }
+        unit.sample(ram, self.dma_texture, s / q, t / q, f.lod[u])
+    }
+
     /// Shades one fragment: textures, fog, the combiners, then the tests,
     /// blending and the write.
     fn shade(&self, x: i32, y: i32, f: &Frag, ram: &mut [u8], s: &Surface) {
@@ -856,7 +938,7 @@ impl Geometry {
             if self.stage_mode(u) == stage::PASSTHRU {
                 f.tex[u].map(|c| c.clamp(0.0, 1.0))
             } else if self.samples(u) {
-                self.units[u].sample(ram, self.dma_texture, f.tex[u][0], f.tex[u][1], f.lod[u])
+                self.sample(u, f, ram)
             } else {
                 [0.0, 0.0, 0.0, 1.0]
             }
@@ -898,14 +980,37 @@ impl Geometry {
         let writes = self.fragment.writes();
         let color = std::array::from_fn(|i| if writes[i] { blended[i] } else { dst[i] });
         write_pixel(ram, s, x, y, color);
+        if let Some(at) = self.watch
+            && pixel_address(s, x, y) == at
+        {
+            let mut history = self.history.borrow_mut();
+            if history.len() < HISTORY {
+                history.push(PixelWrite {
+                    primitive: self.stats.primitives,
+                    before: dst,
+                    primary: f.color,
+                    secondary: f.specular,
+                    coords: f.tex,
+                    textures,
+                    source: src,
+                    after: read_pixel(ram, s, x, y),
+                    state: self.describe(),
+                });
+            }
+        }
     }
 }
 
 /// Reads a pixel as RGBA 0–1.
+/// The physical address of a colour surface pixel.
+fn pixel_address(s: &Surface, x: i32, y: i32) -> u32 {
+    let bpp: u32 = if matches!(s.format & 0xF, 1..=3) { 2 } else { 4 };
+    s.base.wrapping_add(s.offset + s.pixel_offset(x as u32, y as u32, s.pitch, bpp))
+}
+
 fn read_pixel(ram: &[u8], s: &Surface, x: i32, y: i32) -> [f32; 4] {
     let bpp: u32 = if matches!(s.format & 0xF, 1..=3) { 2 } else { 4 };
-    let at =
-        s.base.wrapping_add(s.offset + s.pixel_offset(x as u32, y as u32, s.pitch, bpp)) as usize;
+    let at = pixel_address(s, x, y) as usize;
     let Some(px) = ram.get(at..at + bpp as usize) else { return [0.0; 4] };
     if bpp == 4 {
         let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);

@@ -5,7 +5,7 @@
 //! | Offset | Register |
 //! |---|---|
 //! | 0x00 | OFFSET: the texture's address in its DMA object |
-//! | 0x04 | FORMAT: context DMA (bits 1–0: 1 A, 2 B), colour format (15–8), mip levels (19–16), log2 width (23–20) and height (27–24) |
+//! | 0x04 | FORMAT: context DMA (bits 1–0: 1 A, 2 B), cube map (2), colour format (15–8), mip levels (19–16), log2 width (23–20) and height (27–24) |
 //! | 0x08 | ADDRESS: U mode (3–0), V mode (11–8): 1 wrap, 2 mirror, 3 clamp to edge, 4 border, 5 clamp |
 //! | 0x0C | CONTROL0: enable (bit 30) |
 //! | 0x10 | CONTROL1: the linear pitch (31–16) |
@@ -19,6 +19,16 @@
 //! take unnormalized coordinates and have no mip levels; DXT ones are 4×4
 //! blocks in rows. Mip levels follow each other, each half the size (at
 //! least one texel, or one DXT block).
+//!
+//! A cube map is six swizzled faces in the order +X, −X, +Y, −Y, +Z, −Z,
+//! each with its mip chain, each starting at a multiple of 128 bytes. A
+//! direction picks the face of its largest component, as in OpenGL.
+//!
+//! Depth formats (Y16 and X8Y24, fixed point) hold a depth texture: a
+//! shadow map when a PROJECT3D stage samples it, which compares the stored
+//! depth with r/q (in the format's depth units) by the function of
+//! SET_SHADOW_DEPTH_FUNC and returns 1 or 0 in every channel; bilinear
+//! filtering blends the four texels' results (percentage-closer).
 //!
 //! Reference: NV097 method and format names from nxdk's and xemu's
 //! `nv2a_regs.h`; the S3TC (DXT) block formats.
@@ -46,8 +56,62 @@ fn layout(color: u32) -> Option<(Layout, u32)> {
         0x13 | 0x1B | 0x1F => (Layout::Linear, 1),
         0x10 | 0x11 | 0x1C | 0x1D | 0x20 => (Layout::Linear, 2),
         0x12 | 0x1E => (Layout::Linear, 4),
+        // Depth: Y16 swizzled; X8Y24 and Y16 linear (fixed point only).
+        depth::Y16_SWIZZLED => (Layout::Swizzled, 2),
+        depth::X8Y24 => (Layout::Linear, 4),
+        depth::Y16 => (Layout::Linear, 2),
         _ => return None,
     })
+}
+
+/// The depth texture formats (fixed point).
+mod depth {
+    pub(super) const Y16_SWIZZLED: u32 = 0x2C;
+    pub(super) const X8Y24: u32 = 0x2E;
+    pub(super) const Y16: u32 = 0x30;
+}
+
+/// A stored depth texel and the largest depth of its format.
+fn stored_depth(color: u32, raw: u32) -> Option<(f32, f32)> {
+    match color {
+        depth::X8Y24 => Some(((raw >> 8) as f32, 0xFF_FFFF as f32)),
+        depth::Y16 | depth::Y16_SWIZZLED => Some(((raw & 0xFFFF) as f32, 0xFFFF as f32)),
+        _ => None,
+    }
+}
+
+/// Whether `stored` passes a shadow depth function (NEVER 0, LESS,
+/// EQUAL, LEQUAL, GREATER, NOTEQUAL, GEQUAL, ALWAYS 7) against `reference`.
+fn shadow_passes(func: u32, stored: f32, reference: f32) -> bool {
+    match func & 7 {
+        0 => false,
+        1 => stored < reference,
+        2 => stored == reference,
+        3 => stored <= reference,
+        4 => stored > reference,
+        5 => stored != reference,
+        6 => stored >= reference,
+        _ => true,
+    }
+}
+
+/// The cube face a direction points at and its 0–1 coordinates on it.
+fn cube_face(d: [f32; 3]) -> (u32, f32, f32) {
+    let [x, y, z] = d;
+    let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
+    let (face, sc, tc, ma) = if ax >= ay && ax >= az {
+        if x >= 0.0 { (0, -z, -y, ax) } else { (1, z, -y, ax) }
+    } else if ay >= az {
+        if y >= 0.0 { (2, x, z, ay) } else { (3, x, -z, ay) }
+    } else if z >= 0.0 {
+        (4, x, -y, az)
+    } else {
+        (5, -x, -y, az)
+    };
+    if ma == 0.0 {
+        return (face, 0.5, 0.5);
+    }
+    (face, (sc / ma + 1.0) / 2.0, (tc / ma + 1.0) / 2.0)
 }
 
 /// Expands an n-bit channel to 0–1.
@@ -80,7 +144,8 @@ fn decode(color: u32, raw: u32) -> [f32; 4] {
         0x19 | 0x1F => [0.0, 0.0, 0.0, byte(0)],
         // A8Y8: luminance in the low byte.
         0x1A | 0x20 => [byte(0), byte(0), byte(0), byte(8)],
-        _ => [0.0, 0.0, 0.0, 1.0],
+        // A depth texture read as a colour: the depth in every channel.
+        _ => stored_depth(color, raw).map_or([0.0, 0.0, 0.0, 1.0], |(d, max)| [d / max; 4]),
     }
 }
 
@@ -230,6 +295,29 @@ impl Unit {
         if self.unnormalized() { 1 } else { ((self.format >> 16) & 0xF).max(1) }
     }
 
+    /// The unit's offset and format, for diagnostics.
+    pub(crate) fn describe(&self) -> String {
+        format!("{:08x}/{:08x}", self.offset, self.format)
+    }
+
+    /// Whether the texture is a cube map.
+    pub(crate) fn cube(&self) -> bool {
+        self.format & 4 != 0
+    }
+
+    /// Whether the texture holds depths.
+    pub(crate) fn depth(&self) -> bool {
+        stored_depth(self.color(), 0).is_some()
+    }
+
+    /// The bytes from one cube face to the next: its mip chain, rounded up
+    /// to 128 bytes.
+    fn face_stride(&self) -> usize {
+        let levels = self.levels();
+        let (_, _, chain) = self.level(levels);
+        chain.next_multiple_of(128)
+    }
+
     /// The size of a level, and its byte offset from level 0.
     fn level(&self, level: u32) -> (u32, u32, usize) {
         let (w, h) = self.size();
@@ -262,29 +350,57 @@ impl Unit {
         (w as f32, h as f32)
     }
 
-    /// The texel at integer coordinates of a level, after the address modes.
-    fn texel(&self, ram: &[u8], dma: [DmaObject; 2], level: u32, x: i64, y: i64) -> [f32; 4] {
+    /// Where a texel is: its address, or `None` for the border colour.
+    fn locate(
+        &self,
+        dma: [DmaObject; 2],
+        face: u32,
+        level: u32,
+        x: i64,
+        y: i64,
+    ) -> Option<(usize, u32, u32, u32)> {
         let (w, h, level_offset) = self.level(level);
-        let (Some(x), Some(y)) = (
-            Self::address(self.address & 0xF, x, w),
-            Self::address((self.address >> 8) & 0xF, y, h),
-        ) else {
-            return border(self.border);
-        };
+        // Cube faces clamp to their edges.
+        let (mu, mv) =
+            if self.cube() { (3, 3) } else { (self.address & 0xF, (self.address >> 8) & 0xF) };
+        let (x, y) = (Self::address(mu, x, w)?, Self::address(mv, y, h)?);
         let d = dma[usize::from(self.format & 3 == 2)];
-        let base = d.base.wrapping_add(self.offset) as usize + level_offset;
-        let color = self.color();
-        let Some((kind, bpp)) = layout(color) else { return [0.0; 4] };
-        if kind == Layout::Compressed {
-            return dxt(ram, base, color, w, x, y);
-        }
+        let base = d.base.wrapping_add(self.offset) as usize
+            + face as usize * self.face_stride()
+            + level_offset;
+        Some((base, w, x, y))
+    }
+
+    /// A texel's raw bits (not for DXT).
+    fn raw(&self, ram: &[u8], at: (usize, u32, u32, u32), h: u32) -> Option<u32> {
+        let (base, w, x, y) = at;
+        let (kind, bpp) = layout(self.color())?;
         let index = match kind {
             Layout::Swizzled => swizzle(x, y, w, h) * bpp,
             _ => y * (self.control1 >> 16) + x * bpp,
         } as usize;
-        let at = base + index;
-        let Some(b) = ram.get(at..at + bpp as usize) else { return [0.0; 4] };
-        let raw = b.iter().rev().fold(0u32, |v, &x| v << 8 | u32::from(x));
+        let b = ram.get(base + index..base + index + bpp as usize)?;
+        Some(b.iter().rev().fold(0u32, |v, &x| v << 8 | u32::from(x)))
+    }
+
+    /// The texel at integer coordinates of a level, after the address modes.
+    fn texel(
+        &self,
+        ram: &[u8],
+        dma: [DmaObject; 2],
+        face: u32,
+        level: u32,
+        x: i64,
+        y: i64,
+    ) -> [f32; 4] {
+        let Some(at) = self.locate(dma, face, level, x, y) else { return border(self.border) };
+        let (_, h, _) = self.level(level);
+        let color = self.color();
+        if layout(color).is_some_and(|(kind, _)| kind == Layout::Compressed) {
+            let (base, w, x, y) = at;
+            return dxt(ram, base, color, w, x, y);
+        }
+        let Some(raw) = self.raw(ram, at, h) else { return [0.0; 4] };
         if color == 0x0B {
             let pal = dma[(self.palette & 1) as usize].base.wrapping_add(self.palette & !0x3F)
                 as usize
@@ -296,10 +412,12 @@ impl Unit {
     }
 
     /// Samples one level, nearest (box) or bilinear (tent).
+    #[allow(clippy::too_many_arguments)]
     fn sample_level(
         &self,
         ram: &[u8],
         dma: [DmaObject; 2],
+        face: u32,
         level: u32,
         s: f32,
         t: f32,
@@ -308,21 +426,17 @@ impl Unit {
         let (w, h, _) = self.level(level);
         let (u, v) = if self.unnormalized() { (s, t) } else { (s * w as f32, t * h as f32) };
         if !tent {
-            return self.texel(ram, dma, level, u.floor() as i64, v.floor() as i64);
+            return self.texel(ram, dma, face, level, u.floor() as i64, v.floor() as i64);
         }
         let (u, v) = (u - 0.5, v - 0.5);
         let (x0, y0) = (u.floor(), v.floor());
         let (fx, fy) = (u - x0, v - y0);
         let (x0, y0) = (x0 as i64, y0 as i64);
-        let t00 = self.texel(ram, dma, level, x0, y0);
-        let t10 = self.texel(ram, dma, level, x0 + 1, y0);
-        let t01 = self.texel(ram, dma, level, x0, y0 + 1);
-        let t11 = self.texel(ram, dma, level, x0 + 1, y0 + 1);
-        std::array::from_fn(|i| {
-            let top = t00[i] + (t10[i] - t00[i]) * fx;
-            let bottom = t01[i] + (t11[i] - t01[i]) * fx;
-            top + (bottom - top) * fy
-        })
+        let t00 = self.texel(ram, dma, face, level, x0, y0);
+        let t10 = self.texel(ram, dma, face, level, x0 + 1, y0);
+        let t01 = self.texel(ram, dma, face, level, x0, y0 + 1);
+        let t11 = self.texel(ram, dma, face, level, x0 + 1, y0 + 1);
+        bilerp([t00, t10, t01, t11], fx, fy)
     }
 
     /// Samples at (s, t) — normalized, or in texels for linear formats —
@@ -335,10 +449,69 @@ impl Unit {
         t: f32,
         lod: f32,
     ) -> [f32; 4] {
+        self.sample_face(ram, dma, 0, s, t, lod)
+    }
+
+    /// Samples a cube map in direction `d`.
+    pub(crate) fn sample_cube(
+        &self,
+        ram: &[u8],
+        dma: [DmaObject; 2],
+        d: [f32; 3],
+        lod: f32,
+    ) -> [f32; 4] {
+        let (face, s, t) = cube_face(d);
+        self.sample_face(ram, dma, face, s, t, lod)
+    }
+
+    /// A shadow map lookup at (s, t): 1 where the stored depth passes
+    /// `func` against `reference` (in depth units, as stored), else 0; tent
+    /// filtering blends the four nearest texels' results.
+    pub(crate) fn shadow(
+        &self,
+        ram: &[u8],
+        dma: [DmaObject; 2],
+        s: f32,
+        t: f32,
+        reference: f32,
+        func: u32,
+    ) -> f32 {
+        let (w, h, _) = self.level(0);
+        let (u, v) = if self.unnormalized() { (s, t) } else { (s * w as f32, t * h as f32) };
+        let color = self.color();
+        let test = |x: i64, y: i64| -> f32 {
+            let Some(at) = self.locate(dma, 0, 0, x, y) else { return 1.0 };
+            let Some((stored, max)) = self.raw(ram, at, h).and_then(|r| stored_depth(color, r))
+            else {
+                return 1.0;
+            };
+            let reference = reference.clamp(0.0, max);
+            f32::from(u8::from(shadow_passes(func, stored, reference)))
+        };
+        if (self.filter >> 24) & 0xF != 2 {
+            return test(u.floor() as i64, v.floor() as i64);
+        }
+        let (u, v) = (u - 0.5, v - 0.5);
+        let (x0, y0) = (u.floor(), v.floor());
+        let (fx, fy) = (u - x0, v - y0);
+        let (x0, y0) = (x0 as i64, y0 as i64);
+        let c = |x, y| [test(x, y); 4];
+        bilerp([c(x0, y0), c(x0 + 1, y0), c(x0, y0 + 1), c(x0 + 1, y0 + 1)], fx, fy)[0]
+    }
+
+    fn sample_face(
+        &self,
+        ram: &[u8],
+        dma: [DmaObject; 2],
+        face: u32,
+        s: f32,
+        t: f32,
+        lod: f32,
+    ) -> [f32; 4] {
         let bias = ((self.filter & 0x1FFF) << 19) as i32 >> 19;
         let lod = lod + bias as f32 / 256.0;
         if lod <= 0.0 {
-            return self.sample_level(ram, dma, 0, s, t, (self.filter >> 24) & 0xF == 2);
+            return self.sample_level(ram, dma, face, 0, s, t, (self.filter >> 24) & 0xF == 2);
         }
         let last = self.levels() - 1;
         let min = (self.filter >> 16) & 0xFF;
@@ -346,19 +519,29 @@ impl Unit {
         match min {
             3 | 4 => {
                 let level = (lod.round() as u32).min(last);
-                self.sample_level(ram, dma, level, s, t, tent)
+                self.sample_level(ram, dma, face, level, s, t, tent)
             }
             5 | 6 => {
                 let l0 = (lod.floor() as u32).min(last);
                 let l1 = (l0 + 1).min(last);
                 let frac = if l0 == l1 { 0.0 } else { lod - lod.floor() };
-                let a = self.sample_level(ram, dma, l0, s, t, tent);
-                let b = self.sample_level(ram, dma, l1, s, t, tent);
+                let a = self.sample_level(ram, dma, face, l0, s, t, tent);
+                let b = self.sample_level(ram, dma, face, l1, s, t, tent);
                 std::array::from_fn(|i| a[i] + (b[i] - a[i]) * frac)
             }
-            _ => self.sample_level(ram, dma, 0, s, t, tent),
+            _ => self.sample_level(ram, dma, face, 0, s, t, tent),
         }
     }
+}
+
+/// Blends four texels (x0y0, x1y0, x0y1, x1y1) by the fractions.
+fn bilerp(t: [[f32; 4]; 4], fx: f32, fy: f32) -> [f32; 4] {
+    let [t00, t10, t01, t11] = t;
+    std::array::from_fn(|i| {
+        let top = t00[i] + (t10[i] - t00[i]) * fx;
+        let bottom = t01[i] + (t11[i] - t01[i]) * fx;
+        top + (bottom - top) * fy
+    })
 }
 
 /// The border colour (A8R8G8B8) to RGBA.
@@ -368,7 +551,17 @@ fn border(v: u32) -> [f32; 4] {
 
 #[cfg(test)]
 mod tests {
-    use super::{dxt, swizzle};
+    use super::{Unit, cube_face, dxt, swizzle};
+    use crate::pfifo::DmaObject;
+
+    /// A unit with FORMAT `format`, enabled, at offset 0, nearest filtering.
+    fn unit(format: u32) -> Unit {
+        let mut u = Unit::default();
+        u.write(0x04, format);
+        u.write(0x0C, 1 << 30);
+        u.write(0x14, 0x0101_0000);
+        u
+    }
 
     #[test]
     fn swizzle_interleaves_x_first() {
@@ -392,5 +585,61 @@ mod tests {
         // c0 <= c1: index 3 is transparent black.
         let block = [0x00, 0x00, 0xFF, 0xFF, 0b11, 0, 0, 0];
         assert_eq!(dxt(&block, 0, 0x0C, 4, 0, 0), [0.0; 4]);
+    }
+
+    #[test]
+    fn cube_faces_follow_the_major_axis() {
+        assert_eq!(cube_face([1.0, 0.0, 0.0]), (0, 0.5, 0.5));
+        assert_eq!(cube_face([-1.0, 0.0, 0.0]).0, 1);
+        assert_eq!(cube_face([0.0, 2.0, 0.0]).0, 2);
+        assert_eq!(cube_face([0.0, -2.0, 0.0]).0, 3);
+        assert_eq!(cube_face([0.0, 0.0, 3.0]).0, 4);
+        assert_eq!(cube_face([0.0, 0.0, -3.0]).0, 5);
+        // +X: s runs along −z, t along −y.
+        assert_eq!(cube_face([1.0, -1.0, -1.0]), (0, 1.0, 1.0));
+        // +Y: s along x, t along z.
+        assert_eq!(cube_face([-0.5, 1.0, 1.0]), (2, 0.25, 1.0));
+    }
+
+    #[test]
+    fn cube_faces_each_hold_a_mip_chain_aligned_to_128_bytes() {
+        // A8R8G8B8 (6), cube, 2 levels, 4x4: 64 + 16 bytes = 80 → 128.
+        let u = unit(4 | 6 << 8 | 2 << 16 | 2 << 20 | 2 << 24);
+        let mut ram = vec![0u8; 6 * 128];
+        for face in 0..6 {
+            // Texel (0, 0) of each face is red scaled by the face number.
+            ram[face * 128 + 2] = face as u8 * 50;
+            ram[face * 128 + 3] = 0xFF;
+        }
+        let dma = [DmaObject::default(); 2];
+        // Directions near each face's top-left texel.
+        for (face, d) in [(0u8, [1.0, 0.9, 0.9]), (1, [-1.0, 0.9, -0.9]), (5, [0.9, 0.9, -1.0])] {
+            let got = u.sample_cube(&ram, dma, d, 0.0);
+            assert_eq!(got[0], f32::from(face * 50) / 255.0, "face {face}");
+        }
+    }
+
+    #[test]
+    fn shadow_maps_compare_depths() {
+        // Linear Y16 (0x30), 2x1 at pitch 4: depths 0x4000 and 0xC000.
+        let mut u = unit(0x30 << 8);
+        u.write(0x10, 4 << 16);
+        u.write(0x1C, 2 << 16 | 1);
+        let ram = [0x00, 0x40, 0x00, 0xC0];
+        let dma = [DmaObject::default(); 2];
+        let less = 1;
+        // Reference 0x8000: the stored 0x4000 is less, 0xC000 is not.
+        let half = 32768.0;
+        assert_eq!(u.shadow(&ram, dma, 0.5, 0.5, half, less), 1.0);
+        assert_eq!(u.shadow(&ram, dma, 1.5, 0.5, half, less), 0.0);
+        // GREATER flips them; NEVER and ALWAYS ignore the depths.
+        assert_eq!(u.shadow(&ram, dma, 1.5, 0.5, half, 4), 1.0);
+        assert_eq!(u.shadow(&ram, dma, 0.5, 0.5, half, 0), 0.0);
+        assert_eq!(u.shadow(&ram, dma, 1.5, 0.5, half, 7), 1.0);
+        // The reference clamps to the format's range.
+        assert_eq!(u.shadow(&ram, dma, 1.5, 0.5, 1e9, 3), 1.0, "0xC000 <= 0xFFFF");
+        // Bilinear: halfway between the two texels gives half.
+        u.write(0x14, 0x0202_0000);
+        assert_eq!(u.shadow(&ram, dma, 1.0, 0.5, half, less), 0.5);
     }
 }
