@@ -21,6 +21,8 @@ pub mod irq {
     pub const TIMER: u8 = 0;
     /// The SMBus controller.
     pub const SMBUS: u8 = 11;
+    /// The primary IDE channel.
+    pub const IDE: u8 = 14;
 }
 
 /// CPU cycles to PIT ticks.
