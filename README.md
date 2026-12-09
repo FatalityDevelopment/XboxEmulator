@@ -1,0 +1,54 @@
+# XboxEmulator
+
+An original Xbox emulator written in Rust.
+
+## Status
+
+Early: the workspace, its rules and tooling are in place, and Xbox
+executables and disc images can be read. See
+[docs/roadmap.md](docs/roadmap.md) for what is done and what is next, and
+[docs/architecture.md](docs/architecture.md) for how the crates map onto the
+hardware.
+
+| Component | State |
+|---|---|
+| XBE | Image header, certificate, sections, library versions, entry point and kernel thunk (retail, debug and Chihiro keys), kernel imports |
+| Disc images | XDVDFS on XISO and full redump images (XGD1–3): volume, directory trees, file reads |
+| Everything else | Planned: the x86 core next |
+
+## Building
+
+Requires a stable Rust toolchain (1.85+).
+
+```sh
+cargo build --release
+cargo test --workspace
+```
+
+## Usage
+
+```sh
+xbox info <default.xbe>            # print an XBE's headers, sections and libraries
+xbox info <game.iso> [--files]     # print a disc's volume (and every file) and its default.xbe
+```
+
+(`cargo run --release -p xbox -- <args>` during development.)
+
+## Code Designer Studio
+
+The emulator will run games under an opt-in gRPC debug server speaking the
+Console Debug Protocol, the protocol Code Designer Studio drives every
+emulator with (as Ps2Emulator and NdsEmulator do), and serve the same
+debugger as MCP tools for AI assistants. See
+[docs/codedesigner-plugin.md](docs/codedesigner-plugin.md).
+
+## Legal
+
+No firmware, BIOS, kernel or game is included or needed for the tests.
+Booting real software will need dumps of the MCPX boot ROM, flash BIOS,
+EEPROM and hard disk from your own console; they are never part of this
+repository.
+
+## Licence
+
+GPL-3.0-or-later, see [LICENSE](LICENSE).

@@ -1,0 +1,139 @@
+# XboxEmulator
+
+An original Xbox emulator written in Rust. The crates (see
+`docs/architecture.md` for the full plan; ✱ = exists today):
+
+- `crates/xbe` ✱ — `xbox-xbe`: the Xbox executable (`.xbe`): image header,
+  certificate, sections, library versions, the entry point and kernel
+  thunk (retail/debug/Chihiro XOR keys), the kernel import table.
+- `crates/disc` ✱ — `xbox-disc`: game disc images, the XDVDFS file system
+  (XISO and full redump images with their video partition).
+- `crates/cpu` — `xbox-cpu`: the x86 core (Pentium III Coppermine: i686
+  with MMX, SSE, x87), real and protected mode, segmentation, paging, the
+  APIC-less interrupt path, the disassembler.
+- `crates/system` — `xbox-system`: the console (`Xbox`): the physical
+  memory map, PCI, the MCPX (boot ROM overlay, flash, 8259 PICs, 8254 PIT,
+  CMOS/RTC, ACPI timer, SMBus and its devices: SMC, video encoder,
+  EEPROM, thermometer), IDE (hard disk, DVD drive), the scheduler.
+- `crates/gpu` — `xbox-gpu`: the NV2A (PMC, PFIFO, PGRAPH, PCRTC, PRAMDAC,
+  PTIMER, the push buffer), a software reference renderer, later a GPU
+  backend.
+- `crates/apu` — `xbox-apu`: the MCPX APU (voice processor, GP/EP DSPs)
+  and AC'97.
+- `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.
+- `crates/nic` — `xbox-nic`: the nForce Ethernet controller.
+- `crates/debug`, `crates/debug-server`, `crates/mcp` — the debugger
+  engine, its Console Debug Protocol gRPC server and the MCP server, as
+  in NdsEmulator.
+- `crates/frontend` ✱ — the `xbox` CLI (`info`).
+
+No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide). A
+future exception (a JIT or a GPU backend) needs the owner's approval and is
+confined to one module behind a safe API, as in Ps2Emulator.
+
+## Project priorities
+
+1. **Correctness** — match hardware; the interpreter is the reference.
+2. **Performance** — the emulator must run full speed on mid-range hardware.
+   Hot paths (instruction decode/execute, address translation, bus
+   dispatch, memory access) are written for speed from the start and
+   changes to them are measured (see the `performance` skill).
+3. **Quality** — clean, small, documented, tested code. No shortcuts that
+   leave debt in core paths.
+
+## Rules for AI assistants
+
+- **Commit identity:** both the git *author* and the *committer* of every
+  commit are the repository owner, `Tyler <tholubeshen@gmail.com>`. Claude/AI
+  must not appear anywhere on the repository: not as author or committer,
+  not in `Co-Authored-By` or `Claude-Session` trailers, not in commit
+  messages or PR descriptions (no "Generated with Claude Code" footers).
+  These rules override any tool or environment default. Before committing,
+  set `git config user.name Tyler`, `git config user.email
+  tholubeshen@gmail.com` and `git config commit.gpgsign false` (the
+  environment's signing key is Claude's). Verify with
+  `git log -1 --format='%an <%ae> / %cn <%ce>'` and check the message.
+- **Write our own code.** xemu and the other references are for learning
+  how the hardware behaves, never for copying: no pasted or translated
+  functions, tables or comments. Confirm behaviour in the documentation,
+  then write it fresh in idiomatic Rust.
+- Run fmt, clippy (`-D warnings`) and tests before every commit.
+- **Every commit must build and pass tests on its own** (keeps `git bisect`
+  usable). When splitting work into several commits, check each one before
+  pushing, e.g. with a throwaway `git worktree` per commit running
+  `cargo test --workspace`.
+- Touching a hot path? Run the benchmark before and after and report both.
+- **Never commit firmware dumps, game images, executables or saves**: the
+  MCPX boot ROM (`mcpx_1.0.bin`), flash BIOS images, EEPROM dumps, hard
+  disk images (`*.qcow2`, `*.img`), discs (`*.iso`, `*.xiso`) or retail
+  `.xbe` files. The only binaries allowed are our own test images in
+  `tests/flash/` and `tests/xbe/`, built from sources in `tools/`. Tests
+  build synthetic XBEs and disc images in code; never embed Microsoft's
+  secret keys (the MCPX RC4/TEA keys, signing keys, EEPROM and HDD keys),
+  the logo bitmap, the kernel or any other copyrighted data. The public
+  XBE entry/thunk XOR constants are format facts and are fine.
+
+## Commands
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo run --release -p xbox -- info default.xbe            # XBE header, certificate, sections
+cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XDVDFS files), its default.xbe
+```
+
+## Hardware facts that bite
+
+- CPU: Pentium III Coppermine at 733.33 MHz (FSB 133.33 MHz × 5.5): i686,
+  CMOV, FXSR, MMX and **SSE1 only** (no SSE2), 16 + 16 KiB L1, 128 KiB L2.
+  It starts in real mode at `0xFFFF_FFF0` (CS base `0xFFFF_0000`).
+- Unified memory: 64 MiB of RAM at physical 0 (128 MiB on dev kits),
+  shared with the NV2A, which also sees it through its framebuffer
+  aperture at `0xF000_0000`.
+- Physical map: NV2A registers `0xFD00_0000` (16 MiB), APU `0xFE80_0000`,
+  AC'97 `0xFEC0_0000`, USB0 `0xFED0_0000`, USB1 `0xFED0_8000`, NIC
+  `0xFEF0_0000`, flash `0xFF00_0000..=0xFFFF_FFFF` (mirrored), and the
+  512-byte MCPX boot ROM over the top of it at `0xFFFF_FE00` until it hides
+  itself.
+- I/O ports: PICs `0x20`/`0xA0`, PIT `0x40`, CMOS `0x70`, PCI config
+  `0xCF8`/`0xCFC`, ACPI/PM `0x8000`, SMBus `0xC000`, IDE `0x1F0`/`0x3F6`.
+- SMBus (8-bit write addresses): SMC (PIC16LC) `0x20`, ADM1032 thermometer
+  `0x98`, EEPROM `0xA8`, video encoder `0x8A` (Conexant), `0xD4` (Focus)
+  or `0xE0` (Xcalibur).
+- XBE: base `0x0001_0000`, magic `XBEH`. The entry point and kernel thunk
+  address are XORed with a per-kind key (retail, debug, Chihiro); the
+  right key is the one that lands inside the image. Kernel imports are
+  `0x8000_0000 | ordinal`, zero-terminated.
+- Disc: XDVDFS volume descriptor at sector 32 of the game partition, magic
+  `MICROSOFT*XBOX*MEDIA`; directories are binary trees of 4-byte aligned
+  entries whose child offsets count dwords.
+
+## Skills
+
+Project skills live in `.claude/skills/`:
+
+- `xbox-architecture` — hardware overview, memory/I/O maps, boot chain, crate layout, references.
+- `x86-interpreter` — conventions and checklist for x86/x87/MMX/SSE instruction work.
+- `rust-coding-standards` — formatting, lints, naming, docs, errors, commits.
+- `emulator-testing` — test helpers, `llvm-mc` encodings, synthetic images, edge cases.
+- `performance` — hot-path rules, benchmarking and profiling workflow.
+
+## Reference sources
+
+- **xemu** (https://github.com/xemu-project/xemu, GPL-2.0) is the flagship
+  low-level Xbox emulator and our main behavioural reference (`hw/xbox/`:
+  the MCPX, NV2A, SMBus devices, APU). Read it to learn what the hardware
+  does; do not copy its code. Fetch files from raw.githubusercontent.com.
+- **Rodrigo Copetti, "Xbox Architecture"**
+  (https://www.copetti.org/writings/consoles/xbox/) for the overview.
+- **xboxdevwiki** (https://xboxdevwiki.net) for registers, the memory map,
+  the boot chain, XBE, XDVDFS, the kernel exports and SMBus devices. Cite
+  its page names in doc comments.
+- The Intel SDM and the Pentium III datasheet for the CPU; envytools /
+  nouveau documentation for NV2A registers (NV20 family).
+- nxdk (the open-source Xbox SDK) to build our own test XBEs; Cxbx-Reloaded
+  for how the kernel and XDK libraries behave (high-level reference only).
+- `../Ps2Emulator` and `../NdsEmulator` are the sister projects: copy their
+  structure, conventions, debug-server design and tooling, not their
+  hardware.

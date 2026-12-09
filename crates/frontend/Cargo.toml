@@ -1,0 +1,15 @@
+[package]
+name = "xbox"
+description = "Command-line frontend for the Xbox emulator"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xbox-disc = { path = "../disc" }
+xbox-xbe = { path = "../xbe" }
+
+[lints]
+workspace = true
