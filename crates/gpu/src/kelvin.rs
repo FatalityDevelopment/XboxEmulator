@@ -24,7 +24,7 @@
 //! Reference: nxdk's and xemu's `nv2a_regs.h` method names (names only);
 //! envytools "NV20 3D".
 
-use crate::pfifo::dma_object;
+use crate::pfifo::{DmaObject, dma_object};
 use crate::pgraph::{Geometry, Surface};
 
 /// Kelvin's class.
@@ -33,8 +33,10 @@ pub const KELVIN: u32 = 0x97;
 /// Kelvin's surface and clear state.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Kelvin {
-    dma_color: u32,
-    dma_zeta: u32,
+    // Context DMA objects, read from PRAMIN when bound (they do not change
+    // while bound).
+    dma_color: DmaObject,
+    dma_zeta: DmaObject,
     zeta_offset: u32,
     zeta_pitch: u32,
     zstencil_clear: u32,
@@ -46,17 +48,17 @@ pub(crate) struct Kelvin {
     clear_value: u32,
     clear_h: u32,
     clear_v: u32,
-    dma_semaphore: u32,
+    dma_semaphore: DmaObject,
     semaphore_offset: u32,
     geometry: Geometry,
 }
 
 impl Kelvin {
     /// A method with its (translated) parameter.
-    pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8]) {
+    pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], pramin: &[u8]) {
         match method {
-            0x0194 => self.dma_color = v,
-            0x0198 => self.dma_zeta = v,
+            0x0194 => self.dma_color = dma_object(pramin, v),
+            0x0198 => self.dma_zeta = dma_object(pramin, v),
             0x0214 => self.zeta_offset = v,
             0x1D8C => self.zstencil_clear = v,
             0x0200 => self.clip_h = v,
@@ -67,19 +69,19 @@ impl Kelvin {
                 self.zeta_pitch = v >> 16;
             }
             0x0210 => self.color_offset = v,
-            0x01A4 => self.dma_semaphore = v,
+            0x01A4 => self.dma_semaphore = dma_object(pramin, v),
             0x1D6C => self.semaphore_offset = v,
             0x1D70 => self.release_semaphore(v, ram),
             0x1D90 => self.clear_value = v,
             0x1D94 => self.clear(v, ram),
             0x1D98 => self.clear_h = v,
             0x1D9C => self.clear_v = v,
-            0x0184 => self.geometry.dma_texture[0] = v,
-            0x0188 => self.geometry.dma_texture[1] = v,
-            0x019C => self.geometry.dma_vertex[0] = v,
-            0x01A0 => self.geometry.dma_vertex[1] = v,
+            0x0184 => self.geometry.dma_texture[0] = dma_object(pramin, v),
+            0x0188 => self.geometry.dma_texture[1] = dma_object(pramin, v),
+            0x019C => self.geometry.dma_vertex[0] = dma_object(pramin, v),
+            0x01A0 => self.geometry.dma_vertex[1] = dma_object(pramin, v),
             _ => {
-                let surface = self.surface(ram);
+                let surface = self.surface();
                 self.geometry.method(method, v, ram, &surface);
             }
         }
@@ -88,7 +90,7 @@ impl Kelvin {
     /// Clears depth (flag bit 0) and/or stencil (bit 1) in the clear
     /// rectangle.
     fn clear_zeta(&self, flags: u32, ram: &mut [u8]) {
-        let s = self.surface(ram);
+        let s = self.surface();
         if s.z_format == 0 {
             return;
         }
@@ -114,7 +116,7 @@ impl Kelvin {
     /// Writes `v` at the semaphore: drawing is done by the time a method
     /// runs, so the release happens at once.
     fn release_semaphore(&self, v: u32, ram: &mut [u8]) {
-        let dma = dma_object(ram, self.dma_semaphore);
+        let dma = self.dma_semaphore;
         if self.semaphore_offset.saturating_add(3) > dma.limit {
             return;
         }
@@ -125,15 +127,15 @@ impl Kelvin {
     }
 
     /// The colour surface as the rasterizer sees it.
-    fn surface(&self, ram: &[u8]) -> Surface {
-        let dma = dma_object(ram, self.dma_color);
+    fn surface(&self) -> Surface {
+        let dma = self.dma_color;
         let range = |clip: u32| {
             let (lo, size) = (clip & 0xFFFF, clip >> 16);
             (lo as i32, (lo + size) as i32 - 1)
         };
         let (x0, x1) = range(self.clip_h);
         let (y0, y1) = range(self.clip_v);
-        let zeta = dma_object(ram, self.dma_zeta);
+        let zeta = self.dma_zeta;
         Surface {
             z_base: zeta.base,
             z_limit: zeta.limit,
@@ -170,7 +172,7 @@ impl Kelvin {
         if channels == 0 || self.pitch == 0 {
             return;
         }
-        let dma = dma_object(ram, self.dma_color);
+        let dma = self.dma_color;
         let span = |clip: u32, rect: u32| {
             let (lo, size) = (clip & 0xFFFF, clip >> 16);
             let (a, b) = (rect & 0xFFFF, rect >> 16);

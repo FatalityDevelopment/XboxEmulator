@@ -28,9 +28,11 @@ An original Xbox emulator written in Rust. The crates (see
   vertex programs (the MAC/ILU microcode interpreter), the register
   combiners, mipmaps (nearest-level and trilinear), fog, points and
   lines; later texture shader modes, then a GPU backend.
-- `crates/apu` ✱ — `xbox-apu`: the MCPX APU at `0xFE80_0000`: a register
-  file today (the voice processor's PIO FIFO reports itself free); the
-  voice processor, GP/EP DSPs and AC'97 to come.
+- `crates/apu` ✱ — `xbox-apu`: the MCPX APU at `0xFE80_0000` and the
+  AC'97 controller at `0xFEC0_0000`, register files today (the voice
+  processor's PIO FIFO reports itself free; the AC-link and codec come up
+  at once; channel resets are immediate); the voice processor, GP/EP DSPs
+  and sound to come.
 - `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.
 - `crates/nic` — `xbox-nic`: the nForce Ethernet controller.
 - `crates/debug` ✱ — `xbox-debug`: the debugger engine: pause, resume,
@@ -117,7 +119,9 @@ scripts/x86-encode.py --expand crates/cpu/tests/alu.rs     # fill in ENC("...") 
   It starts in real mode at `0xFFFF_FFF0` (CS base `0xFFFF_0000`).
 - Unified memory: 64 MiB of RAM at physical 0 (128 MiB on dev kits),
   shared with the NV2A, which also sees it through its framebuffer
-  aperture at `0xF000_0000`.
+  aperture at `0xF000_0000`. PRAMIN (RAMHT, DMA and graphics objects) is
+  the NV2A's own 1 MiB, not RAM: the kernel's push buffer is in the top
+  megabyte of RAM.
 - Physical map: NV2A registers `0xFD00_0000` (16 MiB), APU `0xFE80_0000`,
   AC'97 `0xFEC0_0000`, USB0 `0xFED0_0000`, USB1 `0xFED0_8000`, NIC
   `0xFEF0_0000`, flash `0xFF00_0000..=0xFFFF_FFFF` (mirrored), and the

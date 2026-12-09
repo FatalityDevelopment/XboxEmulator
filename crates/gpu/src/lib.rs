@@ -18,10 +18,12 @@
 //! | `0x80_0000` | USER: channel 0's PUT, GET and REF |
 //!
 //! Registers without behaviour yet are plain storage, so the kernel reads
-//! back what it wrote. PRAMIN is the last megabyte of RAM (the NV2A has no
-//! memory of its own). The chip ID, PRAMIN's placement and PTIMER's
-//! scaling follow xemu's `hw/xbox/nv2a`; check them there when a driver
-//! disagrees.
+//! back what it wrote. PRAMIN, the instance memory holding RAMHT and the
+//! DMA and graphics objects, is the chip's own megabyte, not system RAM
+//! (the kernel keeps its push buffer in the top megabyte of RAM); what
+//! the objects point at is in system RAM. The chip ID, PRAMIN and
+//! PTIMER's scaling follow xemu's `hw/xbox/nv2a`; check them there when
+//! a driver disagrees.
 //!
 //! Reference: envytools (rnndb) for the NV20 register names; xboxdevwiki
 //! "NV2A".
@@ -135,6 +137,8 @@ const NVPLL_RESET: u32 = 0x0001_1C01;
 pub struct Nv2a {
     /// Registers without behaviour of their own.
     regs: HashMap<u32, u32>,
+    /// PRAMIN: the instance memory.
+    pramin: Vec<u8>,
     pmc_intr_en: u32,
     pmc_software: bool,
     ptimer_intr: u32,
@@ -171,6 +175,7 @@ impl Nv2a {
     pub fn new(ram_size: usize) -> Self {
         Self {
             regs: HashMap::new(),
+            pramin: vec![0; PRAMIN_SIZE],
             pmc_intr_en: 0,
             pmc_software: false,
             ptimer_intr: 0,
@@ -269,7 +274,10 @@ impl Nv2a {
     }
 
     /// A 32-bit register read at CPU time `now`.
-    pub fn read32(&mut self, offset: u32, now: u64, ram: &[u8]) -> u32 {
+    ///
+    /// `ram` is not read today (PRAMIN is the chip's own); it is kept so
+    /// reads mirror [`Nv2a::write32`].
+    pub fn read32(&mut self, offset: u32, now: u64, _ram: &[u8]) -> u32 {
         match offset {
             reg::PMC_BOOT_0 => BOOT_0,
             reg::PMC_INTR_0 => self.pending(),
@@ -312,8 +320,7 @@ impl Nv2a {
                 u32::from(self.crtc_index) | u32::from(self.crtc[usize::from(self.crtc_index)]) << 8
             }
             o if (reg::PRAMIN..reg::PRAMIN + PRAMIN_SIZE as u32).contains(&o) => {
-                let at = self.pramin(o, ram.len());
-                ram.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                pfifo::ramin(&self.pramin, o - reg::PRAMIN)
             }
             _ => *self.regs.get(&(offset & !3)).unwrap_or(&0),
         }
@@ -376,8 +383,8 @@ impl Nv2a {
                 self.crtc[usize::from(self.crtc_index)] = (v >> 8) as u8;
             }
             o if (reg::PRAMIN..reg::PRAMIN + PRAMIN_SIZE as u32).contains(&o) => {
-                let at = self.pramin(o, ram.len());
-                if let Some(b) = ram.get_mut(at..at + 4) {
+                let at = (o - reg::PRAMIN) as usize;
+                if let Some(b) = self.pramin.get_mut(at..at + 4) {
                     b.copy_from_slice(&v.to_le_bytes());
                 }
             }
@@ -411,11 +418,6 @@ impl Nv2a {
         }
     }
 
-    /// PRAMIN's place in RAM: the last megabyte.
-    fn pramin(&self, offset: u32, ram_len: usize) -> usize {
-        ram_len.saturating_sub(PRAMIN_SIZE) + (offset - reg::PRAMIN) as usize
-    }
-
     /// The most recent methods the puller delivered (oldest first), and
     /// how many there have been in all.
     #[must_use]
@@ -425,14 +427,15 @@ impl Nv2a {
 
     /// Runs the push buffer up to PUT and hands the methods out.
     fn push(&mut self, ram: &mut [u8]) {
-        let Self { pfifo, kelvin, methods, method_count, .. } = self;
-        pfifo.run(ram, |fifo, ram, m| {
+        let Self { pfifo, kelvin, methods, method_count, pramin, .. } = self;
+        let pramin = &pramin[..];
+        pfifo.run(ram, pramin, |fifo, ram, m| {
             let sub = usize::from(m.subchannel);
             match m.method {
                 // Bind an object to the subchannel.
                 0x0000 => {
-                    if let Some(instance) = fifo.lookup(ram, m.param) {
-                        let class = pfifo::ramin(ram, instance) & 0xFF;
+                    if let Some(instance) = fifo.lookup(pramin, m.param) {
+                        let class = pfifo::ramin(pramin, instance) & 0xFF;
                         fifo.bound[sub] = (m.param, class, instance);
                     }
                 }
@@ -444,7 +447,7 @@ impl Nv2a {
                     let class = fifo.bound[sub].1;
                     // Context methods carry object handles.
                     let param = if (0x0180..0x0200).contains(&m.method) {
-                        fifo.lookup(ram, m.param).unwrap_or(0)
+                        fifo.lookup(pramin, m.param).unwrap_or(0)
                     } else {
                         m.param
                     };
@@ -454,7 +457,7 @@ impl Nv2a {
                     methods.push_back(Method { class, param, ..m });
                     *method_count += 1;
                     if class == KELVIN {
-                        kelvin.method(m.method, param, ram);
+                        kelvin.method(m.method, param, ram, pramin);
                     }
                 }
             }

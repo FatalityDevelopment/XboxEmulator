@@ -45,7 +45,7 @@
 
 use crate::combiner::{Combiners, Inputs};
 use crate::fragment::Fragment;
-use crate::pfifo::dma_object;
+use crate::pfifo::DmaObject;
 use crate::texture::{UNITS, Unit};
 use crate::vsh::VertexProgram;
 
@@ -174,7 +174,7 @@ pub(crate) struct Geometry {
     attrs: [[f32; 4]; attr::COUNT],
     array_format: [u32; attr::COUNT],
     array_offset: [u32; attr::COUNT],
-    pub(crate) dma_vertex: [u32; 2],
+    pub(crate) dma_vertex: [DmaObject; 2],
     composite: [f32; 16],
     program_mode: bool,
     primitive: u32,
@@ -185,7 +185,7 @@ pub(crate) struct Geometry {
     program: VertexProgram,
     units: [Unit; UNITS],
     /// The texture context DMA objects A and B.
-    pub(crate) dma_texture: [u32; 2],
+    pub(crate) dma_texture: [DmaObject; 2],
     fog_enabled: bool,
     fog_mode: u32,
     fog_params: [f32; 3],
@@ -209,7 +209,7 @@ impl Default for Geometry {
             attrs,
             array_format: [0; attr::COUNT],
             array_offset: [0; attr::COUNT],
-            dma_vertex: [0; 2],
+            dma_vertex: [DmaObject::default(); 2],
             composite,
             program_mode: false,
             primitive: 0,
@@ -219,7 +219,7 @@ impl Default for Geometry {
             combiners: Combiners::default(),
             program: VertexProgram::default(),
             units: [Unit::default(); UNITS],
-            dma_texture: [0; 2],
+            dma_texture: [DmaObject::default(); 2],
             fog_enabled: false,
             fog_mode: 0x2601,
             fog_params: [0.0, 0.0, 0.0],
@@ -384,7 +384,7 @@ impl Geometry {
             }
             let stride = format >> 8;
             let offset = self.array_offset[a];
-            let dma = dma_object(ram, self.dma_vertex[usize::from(offset & 0x8000_0000 != 0)]);
+            let dma = self.dma_vertex[usize::from(offset & 0x8000_0000 != 0)];
             let at =
                 dma.base.wrapping_add(offset & 0x7FFF_FFFF).wrapping_add(index * stride) as usize;
             let bytes = |n: usize| ram.get(at..at + n);
