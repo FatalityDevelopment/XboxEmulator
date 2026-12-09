@@ -11,7 +11,7 @@
 //! | 0x019C / 0x01A0 | SET_CONTEXT_DMA_VERTEX_A / B |
 //! | 0x01A4 | SET_CONTEXT_DMA_SEMAPHORE |
 //! | 0x0200 / 0x0204 | SET_SURFACE_CLIP_HORIZONTAL / VERTICAL: x or y \| size << 16 |
-//! | 0x0208 | SET_SURFACE_FORMAT: colour format in bits 3–0, zeta (1 Z16, 2 Z24S8) in bits 7–4 |
+//! | 0x0208 | SET_SURFACE_FORMAT: colour format in bits 3–0, zeta (1 Z16, 2 Z24S8) in bits 7–4, type in 11–8 (1 pitch-linear, 2 swizzled: Morton order, x bit first), log2 width and height in 23–16 and 31–24 (a swizzled surface's size) |
 //! | 0x020C | SET_SURFACE_PITCH: colour pitch in bits 15–0, zeta pitch in 31–16 |
 //! | 0x0210 / 0x0214 | SET_SURFACE_COLOR_OFFSET / ZETA_OFFSET |
 //! | 0x1D6C | SET_SEMAPHORE_OFFSET |
@@ -167,6 +167,8 @@ impl Kelvin {
             offset: self.color_offset,
             pitch: self.pitch,
             format: self.format,
+            swizzle: ((self.format >> 8) & 0xF == 2)
+                .then(|| (1 << ((self.format >> 16) & 0x1F), 1 << ((self.format >> 24) & 0x1F))),
             x0,
             y0,
             x1,
@@ -189,7 +191,8 @@ impl Kelvin {
             self.clear_zeta(flags, ram);
         }
         let channels = (flags >> 4) & 0xF; // R, G, B, A in bits 0-3
-        if channels == 0 || self.pitch == 0 {
+        let s = self.surface();
+        if channels == 0 || (self.pitch == 0 && s.swizzle.is_none()) {
             return;
         }
         let dma = self.dma_color;
@@ -205,7 +208,7 @@ impl Kelvin {
         let v = self.clear_value;
         for y in y0..=y1 {
             for x in x0..=x1 {
-                let off = self.color_offset + y * self.pitch + x * bpp;
+                let off = self.color_offset + s.pixel_offset(x, y, self.pitch, bpp);
                 if off.saturating_add(bpp - 1) > dma.limit {
                     continue;
                 }

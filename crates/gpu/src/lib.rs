@@ -96,6 +96,24 @@ mod reg {
     /// PGRAPH's interrupt status (write 1 to clear) and enable.
     pub(super) const PGRAPH_INTR: u32 = 0x40_0100;
     pub(super) const PGRAPH_INTR_EN: u32 = 0x40_0140;
+    /// What raised PGRAPH's interrupt (bit 0: a notification).
+    pub(super) const PGRAPH_NSOURCE: u32 = 0x40_0108;
+    /// The method a trap stopped at (method 12–0, subchannel 18–16,
+    /// channel 24–20) and its parameter.
+    pub(super) const PGRAPH_TRAPPED_ADDR: u32 = 0x40_0704;
+    pub(super) const PGRAPH_TRAPPED_DATA: u32 = 0x40_0708;
+    /// The 3D flip counters: write (22–20), read (26–24), modulo (30–28).
+    pub(super) const PGRAPH_SURFACE: u32 = 0x40_0710;
+    /// Bit 1 advances the 3D flip read counter (drivers write it at vblank).
+    pub(super) const PGRAPH_INCREMENT: u32 = 0x40_071C;
+    /// Bit 0: PGRAPH takes methods from the FIFO.
+    pub(super) const PGRAPH_FIFO: u32 = 0x40_0720;
+    /// The clear values, as SET_COLOR_CLEAR_VALUE and
+    /// SET_ZSTENCIL_CLEAR_VALUE leave them (drivers read them back: the
+    /// kernel passes its flip address to a push buffer callback in the
+    /// zeta clear value).
+    pub(super) const PGRAPH_COLORCLEARVALUE: u32 = 0x40_186C;
+    pub(super) const PGRAPH_ZSTENCILCLEARVALUE: u32 = 0x40_1A88;
     pub(super) const PCRTC_INTR_0: u32 = 0x60_0100;
     pub(super) const PCRTC_INTR_EN_0: u32 = 0x60_0140;
     pub(super) const PCRTC_START: u32 = 0x60_0800;
@@ -105,6 +123,54 @@ mod reg {
     pub(super) const PRMCIO_INP0_1: u32 = 0x60_13DA;
     pub(super) const PRAMDAC_NVPLL: u32 = 0x68_0500;
     pub(super) const PRAMIN: u32 = 0x70_0000;
+}
+
+/// PGRAPH's ERROR interrupt: a trapped method (NO_OPERATION with a
+/// non-zero parameter, which drivers use to call back into themselves).
+const PGRAPH_INTR_ERROR: u32 = 1 << 20;
+
+/// PGRAPH state that stalls the FIFO: a trapped method waiting for the
+/// CPU, a flip waiting for vblank, FIFO access turned off.
+#[derive(Debug, Clone, Default)]
+struct Traps {
+    nsource: u32,
+    trapped_addr: u32,
+    trapped_data: u32,
+    /// A trap is waiting for its ERROR interrupt to be acknowledged.
+    waiting_for_nop: bool,
+    /// FLIP_STALL is waiting for the read counter to leave the write one.
+    waiting_for_flip: bool,
+    /// The 3D flip counters, as PGRAPH_SURFACE holds them.
+    surface: u32,
+    fifo_access: u32,
+}
+
+impl Traps {
+    fn field(&self, shift: u32) -> u32 {
+        (self.surface >> shift) & 7
+    }
+
+    fn set_field(&mut self, shift: u32, v: u32) {
+        self.surface = (self.surface & !(7 << shift)) | ((v & 7) << shift);
+    }
+
+    /// The flip counters advance modulo MODULO (none when it is 0).
+    fn advance(&mut self, shift: u32) {
+        let modulo = self.field(28);
+        let next = if modulo == 0 { 0 } else { (self.field(shift) + 1) % modulo };
+        self.set_field(shift, next);
+    }
+
+    fn flip_done(&self) -> bool {
+        self.field(24) != self.field(20)
+    }
+
+    /// Whether the FIFO must wait.
+    fn stalled(&self) -> bool {
+        self.waiting_for_nop
+            || (self.waiting_for_flip && !self.flip_done())
+            || self.fifo_access & 1 == 0
+    }
 }
 
 /// PFB_WBC's flush request and busy bit.
@@ -140,6 +206,12 @@ pub struct Nv2a {
     regs: HashMap<u32, u32>,
     /// PRAMIN: the instance memory.
     pramin: Vec<u8>,
+    /// The last value of each Kelvin method (by method / 4), for
+    /// diagnostics.
+    kelvin_state: Vec<u32>,
+    /// Methods for classes other than Kelvin, by (class, method): how
+    /// many, and the last value, for diagnostics.
+    other_methods: std::collections::BTreeMap<(u32, u32), (u64, u32)>,
     pmc_intr_en: u32,
     pmc_software: bool,
     ptimer_intr: u32,
@@ -157,6 +229,8 @@ pub struct Nv2a {
     /// them.
     pfifo_intr: u32,
     pfifo_intr_en: u32,
+    /// PGRAPH's method traps and flips, which stall the FIFO.
+    traps: Traps,
     pgraph_intr: u32,
     pgraph_intr_en: u32,
     start: u32,
@@ -177,6 +251,8 @@ impl Nv2a {
         Self {
             regs: HashMap::new(),
             pramin: vec![0; PRAMIN_SIZE],
+            kelvin_state: vec![0; 0x2000 / 4],
+            other_methods: std::collections::BTreeMap::new(),
             pmc_intr_en: 0,
             pmc_software: false,
             ptimer_intr: 0,
@@ -190,6 +266,7 @@ impl Nv2a {
             pcrtc_intr_en: 0,
             pfifo_intr: 0,
             pfifo_intr_en: 0,
+            traps: Traps { fifo_access: 1, ..Traps::default() },
             pgraph_intr: 0,
             pgraph_intr_en: 0,
             start: 0,
@@ -298,6 +375,13 @@ impl Nv2a {
             reg::PFIFO_INTR_EN_0 => self.pfifo_intr_en,
             reg::PGRAPH_INTR => self.pgraph_intr,
             reg::PGRAPH_INTR_EN => self.pgraph_intr_en,
+            reg::PGRAPH_NSOURCE => self.traps.nsource,
+            reg::PGRAPH_TRAPPED_ADDR => self.traps.trapped_addr,
+            reg::PGRAPH_TRAPPED_DATA => self.traps.trapped_data,
+            reg::PGRAPH_SURFACE => self.traps.surface,
+            reg::PGRAPH_FIFO => self.traps.fifo_access,
+            reg::PGRAPH_COLORCLEARVALUE => self.kelvin_state[0x1D90 / 4],
+            reg::PGRAPH_ZSTENCILCLEARVALUE => self.kelvin_state[0x1D8C / 4],
             reg::PCRTC_INTR_0 => self.pcrtc_intr,
             reg::PCRTC_INTR_EN_0 => self.pcrtc_intr_en,
             reg::PCRTC_START => self.start,
@@ -359,7 +443,30 @@ impl Nv2a {
             reg::PTIMER_ALARM_0 => self.alarm = v & !0x1F,
             reg::PFIFO_INTR_0 => self.pfifo_intr &= !v,
             reg::PFIFO_INTR_EN_0 => self.pfifo_intr_en = v,
-            reg::PGRAPH_INTR => self.pgraph_intr &= !v,
+            reg::PGRAPH_INTR => {
+                self.pgraph_intr &= !v;
+                // Acknowledging the trap lets the FIFO go on.
+                if self.traps.waiting_for_nop && self.pgraph_intr & PGRAPH_INTR_ERROR == 0 {
+                    self.traps.waiting_for_nop = false;
+                    self.push(ram);
+                }
+            }
+            reg::PGRAPH_SURFACE => self.traps.surface = v,
+            reg::PGRAPH_COLORCLEARVALUE => self.kelvin_state[0x1D90 / 4] = v,
+            reg::PGRAPH_ZSTENCILCLEARVALUE => self.kelvin_state[0x1D8C / 4] = v,
+            reg::PGRAPH_INCREMENT => {
+                if v & 2 != 0 {
+                    self.traps.advance(24);
+                    if self.traps.waiting_for_flip && self.traps.flip_done() {
+                        self.traps.waiting_for_flip = false;
+                    }
+                }
+                self.push(ram);
+            }
+            reg::PGRAPH_FIFO => {
+                self.traps.fifo_access = v;
+                self.push(ram);
+            }
             reg::PGRAPH_INTR_EN => self.pgraph_intr_en = v,
             reg::PCRTC_INTR_0 => self.pcrtc_intr &= !v,
             reg::PCRTC_INTR_EN_0 => self.pcrtc_intr_en = v & 1,
@@ -433,6 +540,21 @@ impl Nv2a {
         self.kelvin.vertex_program()
     }
 
+    /// The last value written to each Kelvin method, indexed by method / 4
+    /// (methods 0x0000–0x1FFC), for diagnostics.
+    #[must_use]
+    pub fn kelvin_state(&self) -> &[u32] {
+        &self.kelvin_state
+    }
+
+    /// Methods sent to classes other than Kelvin (2D surfaces, blits,
+    /// memory copies), by (class, method): how many and the last value,
+    /// for diagnostics.
+    #[must_use]
+    pub fn other_methods(&self) -> &std::collections::BTreeMap<(u32, u32), (u64, u32)> {
+        &self.other_methods
+    }
+
     /// What Kelvin's drawing has done since power-on, for diagnostics.
     #[must_use]
     pub fn draw_stats(&self) -> DrawStats {
@@ -441,7 +563,21 @@ impl Nv2a {
 
     /// Runs the push buffer up to PUT and hands the methods out.
     fn push(&mut self, ram: &mut [u8]) {
-        let Self { pfifo, kelvin, methods, method_count, pramin, .. } = self;
+        if self.traps.stalled() {
+            return;
+        }
+        let Self {
+            pfifo,
+            kelvin,
+            methods,
+            method_count,
+            pramin,
+            kelvin_state,
+            other_methods,
+            traps,
+            pgraph_intr,
+            ..
+        } = self;
         let pramin = &pramin[..];
         pfifo.run(ram, pramin, |fifo, ram, m| {
             let sub = usize::from(m.subchannel);
@@ -457,6 +593,29 @@ impl Nv2a {
                 0x0050 => fifo.reference = m.param,
                 // Other PFIFO methods (semaphores): not yet.
                 0x0004..=0x00FC => {}
+                // NO_OPERATION with a parameter: PGRAPH traps and waits
+                // for the CPU, which reads the method and parameter.
+                0x0100 if m.param != 0 && fifo.bound[sub].1 == KELVIN => {
+                    traps.trapped_addr = m.method | u32::from(m.subchannel) << 16;
+                    traps.trapped_data = m.param;
+                    traps.nsource = 1;
+                    traps.waiting_for_nop = true;
+                    *pgraph_intr |= PGRAPH_INTR_ERROR;
+                    return true;
+                }
+                // The 3D flip counters.
+                0x0120 if fifo.bound[sub].1 == KELVIN => traps.set_field(24, m.param),
+                0x0124 if fifo.bound[sub].1 == KELVIN => traps.set_field(20, m.param),
+                0x0128 if fifo.bound[sub].1 == KELVIN => traps.set_field(28, m.param),
+                0x012C if fifo.bound[sub].1 == KELVIN => traps.advance(20),
+                // FLIP_STALL: wait until the read counter moves on.
+                0x0130 if fifo.bound[sub].1 == KELVIN => {
+                    traps.waiting_for_flip = true;
+                    if !traps.flip_done() {
+                        return true;
+                    }
+                    traps.waiting_for_flip = false;
+                }
                 _ => {
                     let class = fifo.bound[sub].1;
                     // Context methods carry object handles.
@@ -470,11 +629,19 @@ impl Nv2a {
                     }
                     methods.push_back(Method { class, param, ..m });
                     *method_count += 1;
+                    if class != KELVIN {
+                        let e = other_methods.entry((class, m.method)).or_insert((0, 0));
+                        *e = (e.0 + 1, param);
+                    }
                     if class == KELVIN {
+                        if let Some(slot) = kelvin_state.get_mut((m.method / 4) as usize) {
+                            *slot = param;
+                        }
                         kelvin.method(m.method, param, ram, pramin);
                     }
                 }
             }
+            false
         });
     }
 

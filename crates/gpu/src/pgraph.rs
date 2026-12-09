@@ -87,7 +87,8 @@ pub(crate) struct Vertex {
     /// The secondary (specular) colour.
     pub(crate) specular: [f32; 4],
     /// Texture coordinates (s, t) per unit.
-    pub(crate) tex: [[f32; 2]; UNITS],
+    /// Texture coordinates (s, t, r, q) per unit.
+    pub(crate) tex: [[f32; 4]; UNITS],
     /// The fog coordinate.
     pub(crate) fog: f32,
 }
@@ -112,6 +113,9 @@ pub(crate) struct Surface {
     pub(crate) z_offset: u32,
     pub(crate) z_pitch: u32,
     pub(crate) z_format: u32,
+    /// A swizzled surface's size (both buffers are laid out in Morton
+    /// order, the pitches unused); `None` for a pitch-linear one.
+    pub(crate) swizzle: Option<(u32, u32)>,
 }
 
 impl Surface {
@@ -120,13 +124,22 @@ impl Surface {
         if self.z_format == 1 { 0xFFFF } else { 0xFF_FFFF }
     }
 
+    /// A pixel's byte offset in a buffer of `pitch` and `bpp` bytes per
+    /// pixel.
+    pub(crate) fn pixel_offset(&self, x: u32, y: u32, pitch: u32, bpp: u32) -> u32 {
+        match self.swizzle {
+            Some((w, h)) => crate::texture::swizzle(x, y, w, h) * bpp,
+            None => y * pitch + x * bpp,
+        }
+    }
+
     fn zeta_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
         let bpp = match self.z_format {
             1 => 2,
             2 => 4,
             _ => return None,
         };
-        let off = self.z_offset + y as u32 * self.z_pitch + x as u32 * bpp;
+        let off = self.z_offset + self.pixel_offset(x as u32, y as u32, self.z_pitch, bpp);
         if off.saturating_add(bpp - 1) > self.z_limit {
             return None;
         }
@@ -169,6 +182,17 @@ impl Surface {
     }
 }
 
+/// Texture shader stage modes (SET_SHADER_STAGE_PROGRAM, 5 bits per
+/// stage). A stage in NONE reads as (0, 0, 0, 1); PASSTHRU hands the
+/// combiners its texture coordinates, clamped to 0–1, as a colour; the
+/// dependent and dot-product modes are not done yet (they read as NONE).
+pub(crate) mod stage {
+    pub(crate) const PROJECT2D: u32 = 1;
+    pub(crate) const PROJECT3D: u32 = 2;
+    pub(crate) const CUBEMAP: u32 = 3;
+    pub(crate) const PASSTHRU: u32 = 4;
+}
+
 /// What the geometry path has done since power-on, for diagnostics: where
 /// a draw's work went (see [`crate::Nv2a::draw_stats`]).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -193,6 +217,8 @@ pub struct DrawStats {
     pub written: u64,
     /// The last vertices emitted: x, y, z, 1/w.
     pub last_vertices: Vec<[f32; 4]>,
+    /// Primitives drawn per colour surface: (address, format) -> count.
+    pub targets: std::collections::BTreeMap<(u32, u32), u64>,
     /// The colour surface as now set: its address in RAM (DMA base plus
     /// offset), pitch, format and clip (x, y, width, height).
     pub color_surface: (u32, u32, u32, [i32; 4]),
@@ -243,6 +269,8 @@ pub(crate) struct Geometry {
     fog_mode: u32,
     fog_params: [f32; 3],
     point_size: f32,
+    /// SET_SHADER_STAGE_PROGRAM: each texture stage's mode, 5 bits each.
+    shader_stages: u32,
     cull: bool,
     cull_face: u32,
     front_face: u32,
@@ -279,6 +307,7 @@ impl Default for Geometry {
             fog_mode: 0x2601,
             fog_params: [0.0, 0.0, 0.0],
             point_size: 1.0,
+            shader_stages: 0,
             cull: false,
             cull_face: 0x405,
             front_face: 0x901,
@@ -318,6 +347,7 @@ impl Geometry {
             0x02A4 => self.fog_enabled = v != 0,
             0x09C0..=0x09C8 => self.fog_params[((method - 0x09C0) / 4) as usize] = f,
             0x043C => self.point_size = (v as f32 / 8.0).max(1.0),
+            0x1E70 => self.shader_stages = v,
             0x0308 => self.cull = v != 0,
             0x039C => self.cull_face = v,
             0x03A0 => self.front_face = v,
@@ -401,10 +431,7 @@ impl Geometry {
                 color: out[attr::DIFFUSE],
                 specular: out[attr::SPECULAR],
                 fog: out[attr::FOG][0],
-                tex: std::array::from_fn(|u| {
-                    let t = out[attr::TEXTURE0 + u];
-                    [t[0], t[1]]
-                }),
+                tex: std::array::from_fn(|u| out[attr::TEXTURE0 + u]),
             }
         } else {
             let p = self.attrs[attr::POSITION];
@@ -420,10 +447,7 @@ impl Geometry {
                 color: self.attrs[attr::DIFFUSE],
                 specular: self.attrs[attr::SPECULAR],
                 fog: self.attrs[attr::FOG][0],
-                tex: std::array::from_fn(|u| {
-                    let t = self.attrs[attr::TEXTURE0 + u];
-                    [t[0], t[1]]
-                }),
+                tex: std::array::from_fn(|u| self.attrs[attr::TEXTURE0 + u]),
             }
         };
         self.stats.vertices += 1;
@@ -432,6 +456,17 @@ impl Geometry {
         }
         self.stats.last_vertices.push([vertex.x, vertex.y, vertex.z, vertex.w_inv]);
         self.vertices.push(vertex);
+    }
+
+    /// Texture stage `u`'s shader mode.
+    fn stage_mode(&self, u: usize) -> u32 {
+        (self.shader_stages >> (5 * u)) & 0x1F
+    }
+
+    /// Whether texture stage `u` samples its (enabled) texture.
+    fn samples(&self, u: usize) -> bool {
+        matches!(self.stage_mode(u), stage::PROJECT2D | stage::PROJECT3D | stage::CUBEMAP)
+            && self.units[u].enabled()
     }
 
     /// The vertex program and constants, for diagnostics.
@@ -556,6 +591,8 @@ impl Geometry {
     fn begin_end(&mut self, v: u32, ram: &mut [u8], surface: &Surface) {
         if v != 0 {
             self.stats.primitives += 1;
+            let target = (surface.base.wrapping_add(surface.offset), surface.format);
+            *self.stats.targets.entry(target).or_insert(0) += 1;
             self.primitive = v;
             self.vertices.clear();
             self.inline.clear();
@@ -619,7 +656,7 @@ impl Geometry {
 struct Frag {
     color: [f32; 4],
     specular: [f32; 4],
-    tex: [[f32; 2]; UNITS],
+    tex: [[f32; 4]; UNITS],
     /// The level of detail per unit (0 for points and lines).
     lod: [f32; UNITS],
     fog: f32,
@@ -632,7 +669,7 @@ fn blend3(v: [&Vertex; 3], w: [f32; 3]) -> Frag {
     Frag {
         color: std::array::from_fn(|i| mix(&|x| x.color[i])),
         specular: std::array::from_fn(|i| mix(&|x| x.specular[i])),
-        tex: std::array::from_fn(|u| [mix(&|x| x.tex[u][0]), mix(&|x| x.tex[u][1])]),
+        tex: std::array::from_fn(|u| std::array::from_fn(|i| mix(&|x| x.tex[u][i]))),
         lod: [0.0; UNITS],
         fog: mix(&|x| x.fog),
         z: 0.0,
@@ -709,7 +746,7 @@ impl Geometry {
                 let (_, py1) = weights(px, py + 1.0);
                 let (fx, fy) = (blend3([a, b, c], px1), blend3([a, b, c], py1));
                 for u in 0..UNITS {
-                    if self.units[u].enabled() {
+                    if self.samples(u) {
                         let (w, h) = self.units[u].scale();
                         let d = |g: &Frag| {
                             ((g.tex[u][0] - f.tex[u][0]) * w).hypot((g.tex[u][1] - f.tex[u][1]) * h)
@@ -776,7 +813,9 @@ impl Geometry {
     fn shade(&self, x: i32, y: i32, f: &Frag, ram: &mut [u8], s: &Surface) {
         bump(&self.counters.fragments);
         let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
-            if self.units[u].enabled() {
+            if self.stage_mode(u) == stage::PASSTHRU {
+                f.tex[u].map(|c| c.clamp(0.0, 1.0))
+            } else if self.samples(u) {
                 self.units[u].sample(ram, self.dma_texture, f.tex[u][0], f.tex[u][1], f.lod[u])
             } else {
                 [0.0, 0.0, 0.0, 1.0]
@@ -792,7 +831,7 @@ impl Geometry {
                 fog,
             });
         } else {
-            if self.units[0].enabled() {
+            if self.samples(0) {
                 for (c, t) in color.iter_mut().zip(textures[0]) {
                     *c *= t;
                 }
@@ -825,7 +864,8 @@ impl Geometry {
 /// Reads a pixel as RGBA 0–1.
 fn read_pixel(ram: &[u8], s: &Surface, x: i32, y: i32) -> [f32; 4] {
     let bpp: u32 = if matches!(s.format & 0xF, 1..=3) { 2 } else { 4 };
-    let at = s.base.wrapping_add(s.offset + y as u32 * s.pitch + x as u32 * bpp) as usize;
+    let at =
+        s.base.wrapping_add(s.offset + s.pixel_offset(x as u32, y as u32, s.pitch, bpp)) as usize;
     let Some(px) = ram.get(at..at + bpp as usize) else { return [0.0; 4] };
     if bpp == 4 {
         let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
@@ -843,7 +883,7 @@ fn read_pixel(ram: &[u8], s: &Surface, x: i32, y: i32) -> [f32; 4] {
 /// Writes a pixel in the surface's format.
 fn write_pixel(ram: &mut [u8], s: &Surface, x: i32, y: i32, color: [f32; 4]) {
     let bpp: u32 = if matches!(s.format & 0xF, 1..=3) { 2 } else { 4 };
-    let off = s.offset + y as u32 * s.pitch + x as u32 * bpp;
+    let off = s.offset + s.pixel_offset(x as u32, y as u32, s.pitch, bpp);
     if off.saturating_add(bpp - 1) > s.limit {
         return;
     }
@@ -886,6 +926,7 @@ mod tests {
             z_offset: 0,
             z_pitch: 0,
             z_format: 0,
+            swizzle: None,
         };
         let mut g = Geometry::default();
         let mut m = |method: u32, v: u32, ram: &mut Vec<u8>| g.method(method, v, ram, &s);

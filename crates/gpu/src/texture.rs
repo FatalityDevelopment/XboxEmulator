@@ -137,7 +137,7 @@ fn dxt(ram: &[u8], base: usize, color: u32, w: u32, x: u32, y: u32) -> [f32; 4] 
 }
 
 /// The bit-interleaved (Morton) offset of texel (x, y), x first.
-fn swizzle(x: u32, y: u32, w: u32, h: u32) -> u32 {
+pub(crate) fn swizzle(x: u32, y: u32, w: u32, h: u32) -> u32 {
     let (mut offset, mut bit, mut mask) = (0, 0, 1);
     while mask < w || mask < h {
         if mask < w {
