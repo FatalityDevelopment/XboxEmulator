@@ -147,13 +147,7 @@ impl Machine {
         let mut done = 0;
         while done < n {
             self.bus.now = self.cpu.cycles();
-            let ran = self.cpu.run_jit(&mut self.bus, n - done).unwrap();
-            if ran == 0 {
-                self.cpu.step(&mut self.bus).unwrap();
-                done += 1;
-            } else {
-                done += ran;
-            }
+            done += self.cpu.run_jit(&mut self.bus, n - done).unwrap();
         }
     }
 }

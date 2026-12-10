@@ -154,30 +154,19 @@ impl Xbox {
     /// A [`CpuError`]: something the CPU cannot do yet, or a triple fault.
     pub fn run(&mut self, cycles: u64) -> Result<(), CpuError> {
         if self.cpu.jit_enabled() {
-            self.run_loop::<true>(cycles, |_| false).map(|_| ())
-        } else {
-            self.run_loop::<false>(cycles, |_| false).map(|_| ())
+            return self.run_jit(cycles);
         }
+        self.run_until(cycles, |_| false).map(|_| ())
     }
 
     /// Like [`Xbox::run`], asking `stop` before each instruction (not while
-    /// halted); returns whether it stopped there, before running it.
+    /// halted); returns whether it stopped there, before running it. The
+    /// interpreter runs everything, so `stop` sees every instruction.
     ///
     /// # Errors
     ///
     /// As [`Xbox::run`].
     pub fn run_until(
-        &mut self,
-        cycles: u64,
-        stop: impl FnMut(&Cpu) -> bool,
-    ) -> Result<bool, CpuError> {
-        self.run_loop::<false>(cycles, stop)
-    }
-
-    /// The run loop; with `JIT`, compiled blocks run up to the next device
-    /// deadline (`stop` is then asked only between them, so callers that
-    /// stop at instructions use the interpreter).
-    fn run_loop<const JIT: bool>(
         &mut self,
         cycles: u64,
         mut stop: impl FnMut(&Cpu) -> bool,
@@ -198,14 +187,7 @@ impl Xbox {
                 return Ok(true);
             }
             self.machine.now = self.cpu.cycles();
-            if JIT {
-                let budget = deadline.min(end).saturating_sub(self.cpu.cycles());
-                if self.cpu.run_jit(&mut self.machine, budget)? == 0 {
-                    self.cpu.step(&mut self.machine)?;
-                }
-            } else {
-                self.cpu.step(&mut self.machine)?;
-            }
+            self.cpu.step(&mut self.machine)?;
             if self.machine.attention {
                 self.machine.attention = false;
                 self.attend();
@@ -213,6 +195,34 @@ impl Xbox {
             }
         }
         Ok(false)
+    }
+
+    /// [`Xbox::run`] with the JIT: the same loop, with compiled blocks
+    /// running up to the next device deadline where they can. (Kept apart
+    /// from [`Xbox::run_until`] so the interpreter's loop stays as tight
+    /// as it was.)
+    fn run_jit(&mut self, cycles: u64) -> Result<(), CpuError> {
+        let end = self.cpu.cycles().saturating_add(cycles);
+        let mut deadline = self.next_deadline();
+        while self.cpu.cycles() < end && !self.powered_off {
+            if self.cpu.cycles() >= deadline {
+                self.fire_events();
+                deadline = self.next_deadline();
+            }
+            if self.cpu.is_halted() && !self.machine.pic.intr() {
+                self.cpu.advance_to(deadline.min(end));
+                continue;
+            }
+            self.machine.now = self.cpu.cycles();
+            let budget = deadline.min(end).saturating_sub(self.cpu.cycles());
+            self.cpu.run_jit(&mut self.machine, budget.max(1))?;
+            if self.machine.attention {
+                self.machine.attention = false;
+                self.attend();
+                deadline = self.next_deadline();
+            }
+        }
+        Ok(())
     }
 }
 
