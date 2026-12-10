@@ -52,45 +52,62 @@ compute shader instead of translating it to graphics pipelines:
   interpolation, the level of detail, every texture format and address
   mode, mipmaps, cube and shadow maps, the register combiners, fog, the
   alpha, stencil and depth tests, blending, the write masks, and the
-  colour and zeta surface formats (swizzled targets included). One
-  invocation per pixel of the draw's box walks the draw's triangles in
-  order. 16-bit pixels are written with atomics, since two share a word.
+  colour and zeta surface formats (swizzled targets included). 16-bit
+  pixels are written with atomics, since two share a word.
+- **Tiles.** The draw's box is cut into tiles of 8×8 pixels, and the job
+  lists, per tile, the triangles whose boxes touch it, in draw order. A
+  workgroup runs per tile, so each pixel walks only the triangles near it
+  (about a fifth of the work of the boot's draws against walking all of
+  them).
 - It runs on a GPU copy of RAM at the console's own addresses, so
   surfaces, textures and palettes need no conversion.
   - Before a draw, the 4 KiB pages the draw touches that differ from a
-    host-side shadow of the copy are uploaded.
-  - After it, the rows of the surfaces it covered are read back into RAM.
-  - Each draw is waited for, so RAM is always current for the CPU, the
-    software renderer and the display.
+    host-side shadow of the copy are uploaded. Pages still holding
+    results of earlier draws are not compared: nothing else can have
+    written them (see below).
+  - **Deferred read-back.** Draws are submitted without waiting. What
+    they wrote comes back to RAM only when the NV2A asks
+    (`Raster::flush`): at the end of each push buffer run, before RAM
+    goes back to the CPU, or before anything else in the NV2A looks at
+    or writes bytes the renderer holds (`Raster::holds`: a software draw,
+    a clear, vertex fetch, a semaphore release). A run's draws are then
+    waited for and read back once.
 - Vertex fetch, transform (vertex programs included) and triangle setup
   stay on the CPU; they are cheap here.
 - The boundary is `xbox_gpu::Raster`, with the job packed by `host.rs`.
   `crates/render` (`xbox-render`) implements it with Ps2Emulator's
   `vk.rs`, the crate's only `unsafe` module.
-- Draws whose triangles' boxes cover at least 16,384 pixels go to the GPU.
-  Smaller ones, and every draw while a pixel's history is watched, stay in
-  software.
+- Draws whose triangles' boxes cover at least 16,384 pixels go to the GPU,
+  and so do smaller ones that touch what the renderer holds: drawing
+  them here would mean waiting for the GPU and reading back first. Other
+  small draws, and every draw while a pixel's history is watched, stay in
+  software. Clears and software draws bring back only when their own
+  range is held.
 - `--renderer auto` (the default) uses the GPU when a Vulkan device is
-  usable, preferring a discrete one.
+  usable, preferring a discrete one. The renderer prints what it did on
+  stderr when the run ends (`renderer: ...`).
 
-**Results on the real boot:**
-- The picture at 400 ms matches the software renderer's to within 16
-  pixels off by one step out of 255, and the console's state is the same.
-- About 1,500 draws in the first 400 ms take about 6 s on a GTX 1050 Ti
-  (4.2 s on the GPU, 1.3 s preparing and reading back), where the software
-  renderer spent most of the run.
+**Results on the real boot** (first 400 ms with the JIT, GTX 1050 Ti):
+- The picture matches the software renderer's to within 16 pixels off by
+  one step out of 255, and the console's state is the same, with and
+  without idle skipping.
+- 5,448 draws on the GPU with 77 read-backs (105 MiB): preparing 0.7 s,
+  waiting for the device 2.0 s, copying back 0.04 s. The whole run takes
+  10 to 12 s (29 s with the interpreter and the software renderer).
+  Before small draws followed held surfaces, 1,595 draws needed 451
+  read-backs (810 MiB); before that, a software draw read everything
+  back, 950 times (1.9 GiB).
+- The first run of a new build takes about 40 s more: the driver
+  compiles the shader once and caches it.
 
 **What is left, by payoff:**
-1. **Overlap with the CPU.** Each draw is waited for. Submitting
-   asynchronously, and waiting only when RAM under a draw is looked at,
-   needs the page tracking of G4 below.
-2. **A faster shader.** About 35M pixels/s is slow for a GPU: register
-   pressure from the per-pixel state and the loop over every triangle.
-   Binning triangles to tiles, and specializing the shader per state as
-   xemu does, would help.
-3. **Smaller draws on the GPU** once the per-draw cost is down.
-4. **Surfaces kept on the GPU between draws** (G4), instead of reading
-   back after each one.
+1. **A faster shader.** Shading is most of the device time. Specializing
+   the shader per state (it is big: the driver's compile takes 40 s), and
+   early-out paths, would help.
+2. **Startup.** Opening the device and building the pipeline takes about
+   0.7 s.
+3. **Surfaces kept on the GPU across runs** (G4), instead of reading back
+   at the end of each push buffer run, with page tracking of CPU access.
 
 The stages below are the original plan. G0 to G3 are covered by the
 compute port; G4 and G5 still apply.
