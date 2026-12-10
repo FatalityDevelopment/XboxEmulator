@@ -84,8 +84,12 @@ interpreter's own form (`flags.rs`: operands, result and mode). The
 lowering knows the mode at each point at compile time, as QEMU knows
 `cc_op`. So `cmp; jz` becomes "result == 0", and `cmp; jb` becomes
 "a < b". The mode is written to its slots only where the block leaves or
-calls `EXEC`. A block that reads the flags before setting any is given
-their explicit form by the runtime, and is not a chain target.
+calls `EXEC`. The dispatch loop hands a block the CPU's flags in their
+lazy form. A block that reads the flags before setting any (an `inc` at
+a loop's head keeps the carry from before), whose mode is then known only
+at run time, starts by turning them into their explicit form itself: a
+short prologue does what `Flags::arith` does. So every block can be
+chained and dispatched to.
 
 ## Memory: the softmmu
 
@@ -139,10 +143,25 @@ An exit to a constant target on the block's own page is a link exit. The
 first time it is taken it returns to the dispatch loop, which compiles the
 target if needed and links the exit to it, so later passes jump straight
 there. Linking stays within a page, as in QEMU, because the page's mapping
-was checked when the chain was entered. Other exits (returns, indirect
-jumps, other pages) go back to the dispatch loop. The loop looks the next
-block up in a direct-mapped cache in front of a hash map. Blocks that need
-their entry flags made explicit are not link targets.
+was checked when the chain was entered (the target's physical address is
+found by translating its EIP afresh: a run may have left the page it
+started on).
+
+Returns, indirect jumps and jumps to other pages go through the arena's
+**dispatch table**, like QEMU's `lookup_and_goto_ptr`: a direct-mapped
+table of EIP → block, looked up by the generated code, which jumps
+straight to the block on a hit and returns to the dispatch loop on a miss.
+The loop registers each block it enters there. A block found in the table
+relies on what the loop checked when it was registered: the mapping of
+its EIP (the TLB's generation), the segments, CR0 and the privilege level.
+So the table is emptied when any of those changes (checked at each
+`run_jit`), and when blocks are dropped. Blocks that end after an STI
+return instead, so interrupts are looked at.
+
+Between them, links and dispatch keep the boot in generated code: about
+280,000 returns to the dispatch loop in the first 400 ms, down from 32
+million. The loop itself looks blocks up in a direct-mapped cache in
+front of a hash map.
 
 ## Self-modifying code and DMA
 

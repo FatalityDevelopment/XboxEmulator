@@ -57,7 +57,7 @@ pub(crate) mod slot {
     pub(crate) const FLAG_B: usize = 9;
     pub(crate) const FLAG_RES: usize = 10;
     pub(crate) const FLAG_AUX: usize = 11;
-    /// The lazy mode ([`crate::flags::lazy`]), or [`super::UNCHANGED`].
+    /// The lazy mode ([`crate::flags::lazy`]).
     pub(crate) const FLAG_OP: usize = 12;
     /// The operand size of the lazy mode, in bytes.
     pub(crate) const FLAG_SIZE: usize = 13;
@@ -94,8 +94,6 @@ pub(crate) mod helper {
     pub(crate) const EXEC: u32 = 2;
 }
 
-/// [`slot::FLAG_OP`] when no block has changed the flags.
-const UNCHANGED: u64 = 0xFF;
 /// The longest block.
 const MAX_INSNS: usize = 64;
 /// Bytes of host code before the arena is emptied and filled again.
@@ -197,7 +195,6 @@ struct Block {
     /// The code segment's limit it was compiled for.
     limit: u32,
     count: usize,
-    entry_flags: bool,
     /// Link exits of other blocks that jump here.
     incoming: Vec<LinkId>,
     live: bool,
@@ -261,6 +258,24 @@ pub(crate) struct Jit {
     /// The state at the last block exit of the dispatch loop that wrote
     /// nothing, if the one before it wrote nothing either.
     spin: Option<Spin>,
+    /// What the dispatch table's entries were registered under (see
+    /// [`DispatchKey`]).
+    dispatch_key: Option<DispatchKey>,
+}
+
+/// What a block found in the dispatch table relies on beyond what blocks
+/// check themselves: the mapping of its EIP (the TLB's generation) and the
+/// segments and mode the dispatch loop checks before entering. The table
+/// is emptied when it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DispatchKey {
+    tlb: u32,
+    cs: crate::Segment,
+    ss: crate::Segment,
+    ds: crate::Segment,
+    es: crate::Segment,
+    cr0: u32,
+    cpl: u8,
 }
 
 impl std::fmt::Debug for Jit {
@@ -324,6 +339,7 @@ impl Jit {
             decoder: Box::new(Cpu::new()),
             ram_len: 0,
             spin: None,
+            dispatch_key: None,
         })
     }
 
@@ -376,6 +392,10 @@ impl Jit {
 
     /// Drops the blocks of the pages noted as written.
     fn apply_stale(&mut self) {
+        if !self.stale.is_empty() {
+            // Dropped blocks may be in the dispatch table.
+            self.arena.clear_dispatch();
+        }
         while let Some(page) = self.stale.pop() {
             let Some(list) = self.pages.remove(&page) else { continue };
             for i in list {
@@ -514,13 +534,13 @@ impl Jit {
                 first_opcode(page, page_eip, self.execs[e as usize].insn.eip) == Some(0xFB)
             })
         });
-        let (id, entry_flags) = if list.is_empty() {
-            (None, false)
+        let id = if list.is_empty() {
+            None
         } else {
             let lowered = lower::lower(&list, limit, unchained);
             let layout = Layout { slots: slot::COUNT, memory: self.ram_len, second: FAST_BYTES };
             match self.arena.add(&lowered.ops, layout) {
-                Ok(id) => (Some(id), lowered.entry_flags),
+                Ok(id) => Some(id),
                 Err(xbox_jit::Error::Full) => {
                     // Start again with an empty arena (the EXEC entries
                     // went with it: compile anew).
@@ -538,7 +558,6 @@ impl Jit {
             eip,
             limit,
             count: list.len(),
-            entry_flags,
             incoming: Vec::new(),
             live: true,
         });
@@ -973,12 +992,9 @@ impl<B: Bus> Ctx<'_, B> {
     }
 }
 
-/// Sets the CPU's arithmetic flags from the slots, if a block changed them.
+/// Sets the CPU's arithmetic flags from the slots.
 fn load_flags(cpu: &mut Cpu, state: &[u64]) {
     let code = state[slot::FLAG_OP];
-    if code == UNCHANGED {
-        return;
-    }
     let size = match state[slot::FLAG_SIZE] {
         1 => Size::Byte,
         2 => Size::Word,
@@ -1182,6 +1198,19 @@ impl Cpu {
         }
         bus.device_writes(&mut |addr, len| jit.note_range(addr, len));
         jit.apply_stale();
+        let key = DispatchKey {
+            tlb: self.tlb.generation,
+            cs: self.segs[Seg::Cs as usize],
+            ss: self.segs[Seg::Ss as usize],
+            ds: self.segs[Seg::Ds as usize],
+            es: self.segs[Seg::Es as usize],
+            cr0: self.cr0,
+            cpl: self.cpl,
+        };
+        if jit.dispatch_key != Some(key) {
+            jit.arena.clear_dispatch();
+            jit.dispatch_key = Some(key);
+        }
         let mut done = 0;
         jit.spin = None;
         while done < budget {
@@ -1213,20 +1242,26 @@ impl Cpu {
                 break;
             }
             jit.stats.entries += 1;
-            let entry_flags = block.entry_flags;
+            // Blocks may dispatch to it from now on: entered here, its
+            // assumptions hold for the dispatch key.
+            jit.arena.set_dispatch(u64::from(eip), Some(id));
 
             let Jit { arena, state, execs, code, stale, .. } = jit;
             for (s, r) in state[slot::REGS..slot::REGS + 8].iter_mut().zip(&self.regs) {
                 *s = u64::from(*r);
             }
-            state[slot::FLAG_OP] = UNCHANGED;
+            // The flags, in the interpreter's lazy form.
+            let (mode, size, res, a, b, aux) = self.flags.lazy();
+            state[slot::FLAG_OP] = u64::from(mode);
+            state[slot::FLAG_SIZE] = u64::from(size.bytes());
+            state[slot::FLAG_RES] = u64::from(res);
+            state[slot::FLAG_A] = u64::from(a);
+            state[slot::FLAG_B] = u64::from(b);
+            state[slot::FLAG_AUX] = u64::from(aux);
             state[slot::END] = 0;
             state[slot::WROTE] = 0;
             state[slot::DEVICE] = 0;
             state[slot::BUDGET] = left;
-            if entry_flags {
-                state[slot::FLAG_AUX] = u64::from(self.flags.arith());
-            }
             let start_cycles = self.cycles;
             let mut ctx = Ctx {
                 cpu: self,
@@ -1262,7 +1297,7 @@ impl Cpu {
             match result & exit::KIND {
                 exit::NEXT => {
                     if let Some(link) = jit.arena.returned_link(result) {
-                        self.link(jit, bus, link, phys, result as u32);
+                        self.link(jit, bus, link, result as u32);
                     }
                     if self.jit.skip_idle {
                         done += self.skip_spin(jit, wrote, device, budget - done);
@@ -1316,10 +1351,15 @@ impl Cpu {
         skip
     }
 
-    /// Links exit `link` of a block on the page of `phys` to the block at
-    /// `eip`, on the same page, compiling it if need be.
-    fn link<B: Bus>(&mut self, jit: &mut Jit, bus: &mut B, link: LinkId, phys: u32, eip: u32) {
-        let target_phys = (phys & !0xFFF) | (eip & 0xFFF);
+    /// Links exit `link`, which leads to `eip` on its own block's page, to
+    /// the block there, compiling it if need be. The run may have left the
+    /// page it started on (through the dispatch table), so the target is
+    /// found by translating `eip` afresh.
+    fn link<B: Bus>(&mut self, jit: &mut Jit, bus: &mut B, link: LinkId, eip: u32) {
+        let saved = std::mem::replace(&mut self.eip, eip);
+        let target = self.code_phys().filter(|&p| (p as usize) + 0x1000 <= jit.ram_len);
+        self.eip = saved;
+        let Some(target_phys) = target else { return };
         let limit = self.segs[Seg::Cs as usize].limit;
         let index = match jit.find(target_phys, eip, limit) {
             Some(i) => i,
@@ -1335,7 +1375,7 @@ impl Cpu {
             }
         };
         let target = &mut jit.blocks[index];
-        if let Some(id) = target.id.filter(|_| !target.entry_flags) {
+        if let Some(id) = target.id {
             jit.arena.link(link, id);
             target.incoming.push(link);
         }

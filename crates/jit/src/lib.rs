@@ -50,6 +50,6 @@ mod memory;
 mod x64;
 
 pub use block::{
-    Arena, Block, BlockId, Context, Error, KEPT, Label, Layout, LinkId, Op, Region, TEMPS, Temp,
-    Width,
+    Arena, Block, BlockId, Context, DISPATCH_ENTRIES, Error, KEPT, Label, Layout, LinkId, Op,
+    Region, TEMPS, Temp, Width,
 };

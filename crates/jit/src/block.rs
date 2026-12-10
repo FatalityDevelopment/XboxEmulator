@@ -229,6 +229,11 @@ pub enum Op {
         /// Where the helper's result goes.
         result: Temp,
     },
+    /// Leaves the block for the block registered under `temp`'s value in
+    /// the arena's dispatch table ([`Arena::set_dispatch`]), which runs on
+    /// the same context; if none is, returns `temp`, as [`Op::Return`]
+    /// does. Temporaries below [`KEPT`] are clobbered either way.
+    Dispatch(Temp),
     /// Leaves the block for the block this exit is linked to
     /// ([`Arena::link`]), which runs on the same context. While the exit
     /// is linked to none (as when compiled), returns `value | (n + 1) <<
@@ -282,6 +287,9 @@ pub enum Error {
     UnsupportedHost,
     /// A [`Op::Link`] value wider than 44 bits.
     BadLinkValue(u64),
+    /// A block using [`Op::Dispatch`] works on another layout than the
+    /// arena's dispatch table.
+    DispatchLayout,
 }
 
 impl fmt::Display for Error {
@@ -299,6 +307,9 @@ impl fmt::Display for Error {
             Self::Memory(kind) => write!(f, "no executable memory: {kind}"),
             Self::UnsupportedHost => f.write_str("no native code backend for this processor"),
             Self::BadLinkValue(value) => write!(f, "link exit value {value:#x} is too wide"),
+            Self::DispatchLayout => {
+                f.write_str("a dispatching block works on another layout than its arena's table")
+            }
         }
     }
 }
@@ -335,6 +346,15 @@ struct LinkSlot {
 /// Largest number of link exits: results keep `index + 1` in bits 44-63.
 const MAX_LINKS: usize = (1 << 20) - 1;
 
+/// Entries of an arena's dispatch table ([`Op::Dispatch`]), a power of
+/// two: a key is looked up at entry `(key >> 2) % DISPATCH_ENTRIES`.
+pub const DISPATCH_ENTRIES: usize = 8192;
+
+/// Bytes the arena keeps at the start of its code for the dispatch table's
+/// miss stub, a lone `ret`.
+#[cfg(target_arch = "x86_64")]
+const MISS_STUB: usize = 16;
+
 /// Where a block's code starts and what it works on.
 #[derive(Debug, Clone, Copy)]
 struct Entry {
@@ -350,6 +370,13 @@ struct Entry {
 /// return stub or of the entry of a block with the same [`Layout`]
 /// ([`Arena::link`]). The table never moves, so code refers to its slots
 /// by address.
+///
+/// An [`Op::Dispatch`] exit looks its value up in the arena's dispatch
+/// table instead: [`DISPATCH_ENTRIES`] pairs of a code address and a key,
+/// direct-mapped. Each code address is the entry of a block of the table's
+/// one layout or the *miss stub*, a `ret` at the start of the arena's code.
+/// Free entries hold the miss stub with key 0, so a lookup of 0 that finds
+/// one returns 0, which is what a miss returns anyway.
 pub struct Arena {
     #[cfg(target_arch = "x86_64")]
     code: crate::memory::Code,
@@ -360,6 +387,11 @@ pub struct Arena {
     links: Box<[u64]>,
     /// The link slots in use.
     link_slots: Vec<LinkSlot>,
+    /// The dispatch table: per entry, the code address, then the key.
+    dispatch: Box<[u64]>,
+    /// What the blocks the dispatch table names and the blocks that
+    /// dispatch work on, once one of either exists.
+    dispatch_layout: Option<Layout>,
     /// Bumped by [`Arena::clear`], so older ids are refused.
     epoch: u32,
 }
@@ -385,14 +417,25 @@ impl Arena {
             // A link exit is more than 16 bytes of code, so this many
             // slots are never what fills an arena.
             let links = vec![0; (code.capacity() / 16).min(MAX_LINKS)].into_boxed_slice();
-            Ok(Self {
+            let used = crate::memory::Code::RESERVED;
+            let mut arena = Self {
                 code,
-                used: crate::memory::Code::RESERVED,
+                used,
                 blocks: Vec::new(),
                 links,
                 link_slots: Vec::new(),
+                dispatch: vec![0; 2 * DISPATCH_ENTRIES].into_boxed_slice(),
+                dispatch_layout: None,
                 epoch: 0,
-            })
+            };
+            if arena.code.capacity() < used + MISS_STUB {
+                return Err(Error::Full);
+            }
+            // The miss stub: `ret`, with the value already in `rax`.
+            arena.code.write(used, &[0xc3]).map_err(|error| Error::Memory(error.kind()))?;
+            arena.used = used + MISS_STUB;
+            arena.clear_dispatch();
+            Ok(arena)
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -410,8 +453,15 @@ impl Arena {
         if first + exits > self.links.len() {
             return Err(Error::Full);
         }
+        if ops.iter().any(|op| matches!(op, Op::Dispatch(_))) {
+            match self.dispatch_layout {
+                Some(dispatch) if dispatch != layout => return Err(Error::DispatchLayout),
+                _ => self.dispatch_layout = Some(layout),
+            }
+        }
         let table = Links { address: self.links.as_ptr() as usize as u64, first };
-        let Emitted { code: bytes, stubs } = emit(ops, layout, table)?;
+        let dispatch = self.dispatch.as_ptr() as usize as u64;
+        let Emitted { code: bytes, stubs } = emit(ops, layout, table, dispatch)?;
         #[cfg(target_arch = "x86_64")]
         {
             // Blocks start on 16-byte boundaries, which suits the fetcher.
@@ -465,6 +515,53 @@ impl Arena {
         self.links[from.index as usize] = slot.stub;
     }
 
+    /// Registers block `to` under `key` in the dispatch table: an
+    /// [`Op::Dispatch`] exit with that value runs it. It replaces whatever
+    /// shared its entry. With `None`, only takes `key` out.
+    ///
+    /// # Panics
+    ///
+    /// If `to` is not a block of this arena since its last clear, or works
+    /// on another layout than the blocks that dispatch.
+    pub fn set_dispatch(&mut self, key: u64, to: Option<BlockId>) {
+        let at = 2 * ((key >> 2) as usize % DISPATCH_ENTRIES);
+        let Some(to) = to else {
+            if self.dispatch[at + 1] == key {
+                self.dispatch[at] = self.miss_stub();
+                self.dispatch[at + 1] = 0;
+            }
+            return;
+        };
+        let entry = self.entry(to);
+        let layout = *self.dispatch_layout.get_or_insert(entry.layout);
+        assert_eq!(layout, entry.layout, "dispatched blocks work on the dispatching layout");
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.dispatch[at] = self.code.address(entry.offset);
+            self.dispatch[at + 1] = key;
+        }
+    }
+
+    /// Empties the dispatch table: every [`Op::Dispatch`] returns.
+    pub fn clear_dispatch(&mut self) {
+        let miss = self.miss_stub();
+        for pair in self.dispatch.chunks_exact_mut(2) {
+            pair.copy_from_slice(&[miss, 0]);
+        }
+    }
+
+    /// Address of the miss stub.
+    fn miss_stub(&self) -> u64 {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.code.address(crate::memory::Code::RESERVED)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0
+        }
+    }
+
     /// The unlinked exit that returned `result`, if any: blocks that link
     /// keep bits 44-63 of their other results clear.
     pub fn returned_link(&self, result: u64) -> Option<LinkId> {
@@ -510,9 +607,11 @@ impl Arena {
         // The slots' targets are stale, but only code compiled from now on
         // (which sets its slots first) can reach them.
         self.link_slots.clear();
+        self.clear_dispatch();
         #[cfg(target_arch = "x86_64")]
         {
-            self.used = crate::memory::Code::RESERVED;
+            // The miss stub stays.
+            self.used = crate::memory::Code::RESERVED + MISS_STUB;
         }
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -570,9 +669,9 @@ impl Block {
     /// Compiles `ops` for `layout`. Execution starts at the first
     /// operation; running off the end returns 0.
     pub fn compile(ops: &[Op], layout: Layout) -> Result<Self, Error> {
-        let size = emit(ops, layout, Links { address: 0, first: 0 })?.code.len();
+        let size = emit(ops, layout, Links { address: 0, first: 0 }, 0)?.code.len();
         #[cfg(target_arch = "x86_64")]
-        let size = size + crate::memory::Code::RESERVED.next_multiple_of(16);
+        let size = size + (crate::memory::Code::RESERVED + MISS_STUB).next_multiple_of(16);
         let mut arena = Arena::new(size)?;
         let id = arena.add(ops, layout)?;
         Ok(Self { arena, id })
@@ -603,10 +702,12 @@ impl Block {
 /// its calls (caller-saved, or saved by the trampoline), calls only the
 /// frame's callback with the frame as argument, jumps only inside itself
 /// or through its slots of the link table `links` (whose targets [`Arena`]
-/// keeps to its own stubs and blocks of the same layout), and always
+/// keeps to its own stubs and blocks of the same layout) or through the
+/// dispatch table at `dispatch` (whose targets [`Arena`] keeps to its miss
+/// stub and blocks of the layout of every block that dispatches), and always
 /// returns unless the program loops forever. `Arena::run` is sound because
 /// of exactly these properties, so each arm below must keep them.
-fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
+fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitted, Error> {
     let Layout { slots, memory, second } = layout;
     for size in [memory, second] {
         if size != 0 && !(size.is_power_of_two() && (8..=MAX_MEMORY).contains(&size)) {
@@ -806,6 +907,29 @@ fn emit(ops: &[Op], layout: Layout, links: Links) -> Result<Emitted, Error> {
                     assembler.mov(result, Reg::Rax);
                 }
             }
+            Op::Dispatch(temp) => {
+                // The value goes to `rax` first: a miss, or the miss stub,
+                // returns it. `rcx` and `rdx` (a temporary below KEPT,
+                // clobbered) then address the entry; the key is compared
+                // and the jump goes through the entry's code address.
+                let value = register(temp)?;
+                if value != Reg::Rax {
+                    assembler.mov(Reg::Rax, value);
+                }
+                let mask = i32::try_from((DISPATCH_ENTRIES - 1) << 4).expect("a small table");
+                assembler.mov(SCRATCH, Reg::Rax);
+                assembler.shift(Shift::Left, SCRATCH, 2);
+                assembler.and_immediate(SCRATCH, mask);
+                assembler.mov_immediate64(Reg::Rdx, dispatch);
+                assembler.alu(Alu::Add, Reg::Rdx, SCRATCH);
+                assembler.load(SCRATCH, Reg::Rdx, 8);
+                assembler.alu(Alu::Cmp, SCRATCH, Reg::Rax);
+                let miss = assembler.label();
+                assembler.jump_if(Condition::NotZero, miss);
+                assembler.jump_through(Reg::Rdx);
+                assembler.bind(miss);
+                assembler.ret();
+            }
             Op::Link(value) => {
                 if value >> 44 != 0 {
                     return Err(Error::BadLinkValue(value));
@@ -845,7 +969,7 @@ mod tests {
     #[test]
     fn rejects_programs_that_could_leave_their_state() {
         let compile =
-            |ops: &[Op], layout| emit(ops, layout, Links { address: 0, first: 0 }).map(|_| ());
+            |ops: &[Op], layout| emit(ops, layout, Links { address: 0, first: 0 }, 0).map(|_| ());
         assert_eq!(
             compile(&[Op::Load(A, 4)], slots(4)),
             Err(Error::SlotOutOfRange { slot: 4, slots: 4 })
@@ -1099,6 +1223,25 @@ mod tests {
             assert_eq!(context.second, (0..16).collect::<Vec<u8>>(), "nothing written outside");
             store(7).run(&mut context);
             assert_eq!(&context.second[6..10], [6, 0xbb, 0xaa, 9]);
+        }
+
+        #[test]
+        fn dispatch_jumps_to_registered_blocks() {
+            let mut arena = Arena::new(1 << 12).unwrap();
+            let target = arena.add(&[Op::Const(A, 9), Op::Return(A)], slots(1)).unwrap();
+            let from = arena.add(&[Op::Load(B, 0), Op::Dispatch(B)], slots(1)).unwrap();
+            let mut context = with_state(&[0x40]);
+            assert_eq!(arena.run(from, &mut context), 0x40, "a miss returns the key");
+            arena.set_dispatch(0x40, Some(target));
+            assert_eq!(arena.run(from, &mut context), 9);
+            context.state[0] = 0x44;
+            assert_eq!(arena.run(from, &mut context), 0x44, "another key misses");
+            arena.set_dispatch(0x40, None);
+            context.state[0] = 0x40;
+            assert_eq!(arena.run(from, &mut context), 0x40, "taken out");
+            arena.set_dispatch(0x40, Some(target));
+            arena.clear_dispatch();
+            assert_eq!(arena.run(from, &mut context), 0x40, "cleared");
         }
 
         #[test]
