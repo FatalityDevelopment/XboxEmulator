@@ -29,8 +29,8 @@
 //! time (as QEMU's translator knows `cc_op`), so a condition becomes a few
 //! operations on those slots. The mode is written to its two slots only
 //! where the block leaves or calls `EXEC`. A block that reads flags before
-//! setting any starts from their explicit form, which the runtime
-//! prepares.
+//! setting any (their mode then known only when it runs) first turns them
+//! into their explicit form itself ([`Lower::materialize`]).
 //!
 //! Time: a block subtracts its length from the budget slot on entry and
 //! refuses to start if that goes negative; an exit before its end gives
@@ -160,9 +160,9 @@ const LIN: Temp = Temp(9);
 /// interpreter's lazy modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
-    /// As on entry: in the slots as the previous block left them (or the
-    /// CPU's, when [`slot::FLAG_OP`] says so). Read only through the
-    /// explicit form the runtime prepares.
+    /// As on entry: in the slots as the CPU or the previous block left
+    /// them, in a mode known only at run time. Read only through the
+    /// explicit form the block makes first.
     Entry,
     /// A [`lazy`] code and the operand size.
     Lazy(u8, Size),
@@ -171,9 +171,6 @@ enum Mode {
 /// The lowered block.
 pub(super) struct Lowered {
     pub(super) ops: Vec<Op>,
-    /// The runtime must put the entry flags in explicit form in
-    /// [`slot::FLAG_AUX`] (so the block cannot be chained to).
-    pub(super) entry_flags: bool,
 }
 
 /// An exit stub, emitted after the code.
@@ -314,12 +311,21 @@ pub(super) fn lower(insns: &[Compiled], limit: u32, unchained: bool) -> Lowered 
             } else {
                 l.push(Op::Link(e.value));
             }
+        } else if e.value & exit::KIND == exit::NEXT && !l.unchained {
+            // To another page: through the dispatch table.
+            l.push(Op::Const(X, e.value));
+            l.push(Op::Dispatch(X));
         } else {
             l.push(Op::Const(X, e.value));
             l.push(Op::Return(X));
         }
     }
-    Lowered { ops: l.ops, entry_flags: l.entry_flags }
+    if l.entry_flags {
+        // The block reads flags it has not set: make them explicit first.
+        let ops = l.materialize();
+        l.ops.splice(body..body, ops);
+    }
+    Lowered { ops: l.ops }
 }
 
 /// The access width of an operand size.
@@ -630,8 +636,140 @@ impl Lower {
         self.mode = Mode::Lazy(code, size);
     }
 
-    /// The mode the flags are read in: reading the entry flags asks the
-    /// runtime for their explicit form.
+    /// Operations that turn the lazy flags in the slots, whatever their
+    /// mode (known only when the block runs), into the explicit form, as
+    /// `Flags::arith` computes it. Spliced at the start of a block that
+    /// reads flags before setting any: nothing before that read changed
+    /// them, so they are the same flags in another form.
+    fn materialize(&mut self) -> Vec<Op> {
+        use crate::eflags::{AF, ARITH, CF, OF};
+        let (op, res, t, u, v, w) = (TLB_A, TLB_B, PHYS, X, Y, Z);
+        let (acc, shift) = (A, B);
+        let (not_explicit, arith, sub, add_cf, sub_cf, done) =
+            (self.label(), self.label(), self.label(), self.label(), self.label(), self.label());
+        let mut o = vec![
+            Op::Load(op, slot::FLAG_OP),
+            Op::Const(t, u64::from(lazy::EXPLICIT)),
+            Op::Move(u, op),
+            Op::Xor(u, t),
+            Op::JumpIfNotZero(u, not_explicit),
+            Op::Load(acc, slot::FLAG_AUX),
+            Op::AndConst(acc, ARITH as i32),
+            Op::Jump(done),
+            Op::Label(not_explicit),
+            // The sign bit's position: size × 8 − 1.
+            Op::Load(shift, slot::FLAG_SIZE),
+            Op::ShiftLeft(shift, 3),
+            Op::AddConst(shift, -1),
+            Op::Load(res, slot::FLAG_RES),
+            // ZF, SF.
+            Op::Move(u, res),
+            Op::Const(v, 1),
+            Op::SetLessUnsigned(u, v),
+            Op::ShiftLeft(u, 6),
+            Op::Move(acc, u),
+            Op::Move(u, res),
+            Op::ShiftRightBy(u, shift),
+            Op::AndConst(u, 1),
+            Op::ShiftLeft(u, 7),
+            Op::Or(acc, u),
+            // PF: even parity of the low byte.
+            Op::Move(u, res),
+            Op::AndConst(u, 0xFF),
+        ];
+        for s in [4, 2, 1] {
+            o.extend([Op::Move(v, u), Op::ShiftRight(v, s), Op::Xor(u, v)]);
+        }
+        o.extend([
+            Op::AndConst(u, 1),
+            Op::Const(v, 1),
+            Op::Xor(u, v),
+            Op::ShiftLeft(u, 2),
+            Op::Or(acc, u),
+            // STORED: CF, OF and AF are in aux.
+            Op::Const(t, u64::from(lazy::STORED)),
+            Op::Move(u, op),
+            Op::Xor(u, t),
+            Op::JumpIfNotZero(u, arith),
+            Op::Load(u, slot::FLAG_AUX),
+            Op::AndConst(u, (CF | OF | AF) as i32),
+            Op::Or(acc, u),
+            Op::Jump(done),
+            Op::Label(arith),
+            Op::Load(v, slot::FLAG_A),
+            Op::Load(w, slot::FLAG_B),
+            // AF: bit 4 of a ^ b ^ res.
+            Op::Move(u, v),
+            Op::Xor(u, w),
+            Op::Xor(u, res),
+            Op::AndConst(u, 0x10),
+            Op::Or(acc, u),
+            // SUB and SBB have bit 1 of the code set.
+            Op::Move(u, op),
+            Op::AndConst(u, 2),
+            Op::JumpIfNotZero(u, sub),
+            // ADD, ADC: OF from (a ^ res) & (b ^ res); CF: res < a, or
+            // res == a with a carry in.
+            Op::Move(u, v),
+            Op::Xor(u, res),
+            Op::Move(t, w),
+            Op::Xor(t, res),
+            Op::And(u, t),
+            Op::ShiftRightBy(u, shift),
+            Op::AndConst(u, 1),
+            Op::ShiftLeft(u, 11),
+            Op::Or(acc, u),
+            Op::Move(u, res),
+            Op::SetLessUnsigned(u, v),
+            Op::Move(t, op),
+            Op::AndConst(t, 1),
+            Op::JumpIfZero(t, add_cf),
+            Op::Move(t, res),
+            Op::Xor(t, v),
+            Op::Const(w, 1),
+            Op::SetLessUnsigned(t, w),
+            Op::Load(w, slot::FLAG_AUX),
+            Op::And(t, w),
+            Op::Or(u, t),
+            Op::Label(add_cf),
+            Op::Or(acc, u),
+            Op::Jump(done),
+            // SUB, SBB: OF from (a ^ b) & (a ^ res); CF: a < b, or a == b
+            // with a borrow in.
+            Op::Label(sub),
+            Op::Move(u, v),
+            Op::Xor(u, w),
+            Op::Move(t, v),
+            Op::Xor(t, res),
+            Op::And(u, t),
+            Op::ShiftRightBy(u, shift),
+            Op::AndConst(u, 1),
+            Op::ShiftLeft(u, 11),
+            Op::Or(acc, u),
+            Op::Move(u, v),
+            Op::SetLessUnsigned(u, w),
+            Op::Move(t, op),
+            Op::AndConst(t, 1),
+            Op::JumpIfZero(t, sub_cf),
+            Op::Move(t, v),
+            Op::Xor(t, w),
+            Op::Const(w, 1),
+            Op::SetLessUnsigned(t, w),
+            Op::Load(w, slot::FLAG_AUX),
+            Op::And(t, w),
+            Op::Or(u, t),
+            Op::Label(sub_cf),
+            Op::Or(acc, u),
+            Op::Label(done),
+            Op::Store(slot::FLAG_AUX, acc),
+            Op::Const(t, u64::from(lazy::EXPLICIT)),
+            Op::Store(slot::FLAG_OP, t),
+        ]);
+        o
+    }
+
+    /// The mode the flags are read in: reading the entry flags makes the
+    /// block put them in explicit form first (see [`Lower::materialize`]).
     fn reading(&mut self) -> (u8, Size) {
         match self.mode {
             Mode::Entry => {
@@ -832,12 +970,21 @@ impl Lower {
         self.flag_stores(self.mode);
         self.push(Op::Move(X, t));
         if self.called {
-            // exit::STOP is the END slot's 1 moved to bit 40.
+            // A stop returns: exit::STOP is the END slot's 1 moved to bit 40.
+            let go = self.label();
             self.push(Op::Load(Y, slot::END));
+            self.push(Op::JumpIfZero(Y, go));
             self.push(Op::ShiftLeft(Y, 40));
             self.push(Op::Or(X, Y));
+            self.push(Op::Return(X));
+            self.push(Op::Label(go));
         }
-        self.push(Op::Return(X));
+        if self.unchained {
+            self.push(Op::Return(X));
+        } else {
+            // On through the dispatch table, which returns on a miss.
+            self.push(Op::Dispatch(X));
+        }
     }
 
     /// Leaves for `eip` after this, the last instruction.

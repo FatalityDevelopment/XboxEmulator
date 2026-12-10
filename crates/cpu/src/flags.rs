@@ -252,6 +252,20 @@ pub(crate) mod lazy {
 }
 
 impl Flags {
+    /// The arithmetic flags in lazy form, for the JIT: the mode's [`lazy`]
+    /// code, the size, and the result, operands and aux fields.
+    pub(crate) fn lazy(&self) -> (u8, Size, u32, u32, u32, u32) {
+        let code = match self.op {
+            Op::Add => lazy::ADD,
+            Op::Adc => lazy::ADC,
+            Op::Sub => lazy::SUB,
+            Op::Sbb => lazy::SBB,
+            Op::Stored => lazy::STORED,
+            Op::Explicit => lazy::EXPLICIT,
+        };
+        (code, self.size, self.res, self.a, self.b, self.aux)
+    }
+
     /// The arithmetic flags as the JIT left them: mode `code` (a [`lazy`]
     /// code) of `size` with its fields; the other bits as they are.
     pub(crate) fn set_lazy(&mut self, code: u8, size: Size, res: u32, a: u32, b: u32, aux: u32) {
