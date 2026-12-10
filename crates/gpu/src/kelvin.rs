@@ -78,8 +78,11 @@ impl Kelvin {
             }
             0x1D90 => self.clear_value = v,
             0x1D94 => {
-                // Cleared here: the host renderer's draws land first.
-                self.geometry.settle(ram, None);
+                // Cleared here: the host renderer's draws land first
+                // where it writes.
+                for range in self.clear_ranges(v, ram.len()) {
+                    self.geometry.settle(ram, Some(range));
+                }
                 self.clear(v, ram);
             }
             0x1D98 => self.clear_h = v,
@@ -119,6 +122,45 @@ impl Kelvin {
                 s.write_zeta(ram, x, y, d, st);
             }
         }
+    }
+
+    /// The RAM a CLEAR_SURFACE with `flags` may write: the rows of the
+    /// clear rectangle in the colour and zeta surfaces (all of a swizzled
+    /// surface).
+    fn clear_ranges(&self, flags: u32, ram: usize) -> Vec<(u32, u32)> {
+        let s = self.surface();
+        let span = |clip: u32, rect: u32| {
+            let (lo, size) = (clip & 0xFFFF, clip >> 16);
+            let (a, b) = (rect & 0xFFFF, rect >> 16);
+            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
+            (u64::from(a.max(lo)), u64::from(b.min(hi)))
+        };
+        let (x0, x1) = span(self.clip_h, self.clear_h);
+        let (y0, y1) = span(self.clip_v, self.clear_v);
+        let rows = |base: u32, offset: u32, pitch: u32, bpp: u32| {
+            let start = u64::from(base.wrapping_add(offset));
+            let (pitch, bpp) = (u64::from(pitch), u64::from(bpp));
+            match s.swizzle {
+                Some((w, h)) => crate::host::clip(start, u64::from(w * h) * bpp, ram),
+                None if x0 <= x1 && y0 <= y1 => {
+                    // Whole rows, and past them if the rectangle is wider
+                    // than the pitch.
+                    let length = ((y1 - y0 + 1) * pitch).max((y1 - y0) * pitch + (x1 + 1) * bpp);
+                    crate::host::clip(start + y0 * pitch, length, ram)
+                }
+                None => None,
+            }
+        };
+        let mut ranges = Vec::with_capacity(2);
+        if (flags >> 4) & 0xF != 0 {
+            ranges.extend(rows(s.base, s.offset, s.pitch, self.bytes_per_pixel()));
+        }
+        if flags & 3 != 0
+            && let Some(bpp) = s.zeta_bpp()
+        {
+            ranges.extend(rows(s.z_base, s.z_offset, s.z_pitch, bpp as u32));
+        }
+        ranges
     }
 
     /// The semaphore's address, if inside its DMA object.

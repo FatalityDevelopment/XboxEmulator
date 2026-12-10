@@ -19,9 +19,10 @@ An original Xbox emulator written in Rust. The crates (see
   executable memory, links and a dispatch table), ported from
   Ps2Emulator's.
 - `crates/render` ✱ — `xbox-render`: the NV2A's drawing on the host GPU,
-  Vulkan compute through `ash` (Ps2Emulator's `vk.rs`): big draws run the
-  WGSL port of the pixel pipeline (`crates/gpu/shaders/draw.wgsl`) on a
-  GPU copy of RAM (see `docs/gpu-host.md`).
+  Vulkan compute through `ash` (Ps2Emulator's `vk.rs`): big draws (and
+  small ones into surfaces it holds) run the WGSL port of the pixel
+  pipeline (`crates/gpu/shaders/draw.wgsl`) in 8×8 tiles on a GPU copy of
+  RAM, read back once per push buffer run (see `docs/gpu-host.md`).
 - `crates/system` ✱ — `xbox-system`: the console (`Xbox`): the physical
   memory map (RAM, the NV2A aperture, flash and the MCPX ROM overlay),
   PCI configuration, the 8259 PICs, the 8254 PIT, the ACPI timer, CMOS,

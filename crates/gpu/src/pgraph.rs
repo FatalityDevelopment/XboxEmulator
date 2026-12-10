@@ -93,8 +93,11 @@ pub(crate) struct Vertex {
     pub(crate) fog: f32,
 }
 
+/// RAM a draw reads and RAM it may write: (address, length) ranges.
+type Touched = (Vec<(u32, u32)>, Vec<(u32, u32)>);
+
 /// Where and how to draw: the colour surface.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Surface {
     pub(crate) base: u32,
     pub(crate) limit: u32,
@@ -145,7 +148,7 @@ impl Surface {
     }
 
     /// Bytes per zeta pixel (`None` without a zeta surface).
-    fn zeta_bpp(&self) -> Option<usize> {
+    pub(crate) fn zeta_bpp(&self) -> Option<usize> {
         match self.z_format {
             1 => Some(2),
             2 => Some(4),
@@ -325,7 +328,8 @@ pub(crate) struct Geometry {
     front_face: u32,
     clip_min: f32,
     clip_max: Option<f32>,
-    /// A renderer on another device for big draws (see [`crate::host`]).
+    /// A renderer on another device for big draws, and small ones into
+    /// what it holds (see [`crate::host`]).
     pub(crate) raster: crate::host::HostRaster,
 }
 
@@ -1048,7 +1052,10 @@ impl Geometry {
         Some(Tri { v: [*a, *b, *c], area, min_x, max_x, min_y, max_y })
     }
 
-    /// Draws a draw call's triangles. Big ones go to all cores: the
+    /// Draws a draw call's triangles. With a host renderer, big ones go
+    /// there, and so do small ones that touch what it holds (else it would
+    /// have to be waited for and read back). Big ones drawn here go to all
+    /// cores: the
     /// surface is cut into bands of rows, each band renders every triangle
     /// that touches it, in order, into its own copy of those pixels, and
     /// the copies go back to RAM — the same result as drawing them one by
@@ -1064,16 +1071,29 @@ impl Geometry {
         let set: Vec<Tri> =
             tris.iter().filter_map(|&[a, b, c]| self.setup(&vs[a], &vs[b], &vs[c], s)).collect();
         let pixels: usize = set.iter().map(Tri::pixels).sum();
-        if let Some(raster) = raster {
-            if pixels >= self.parallel_pixels
+        if let Some(raster) = raster
+            && !set.is_empty()
+        {
+            let bounds = (
+                set.iter().map(|t| t.min_x).min().unwrap_or(0),
+                set.iter().map(|t| t.max_x).max().unwrap_or(-1),
+                set.iter().map(|t| t.min_y).min().unwrap_or(0),
+                set.iter().map(|t| t.max_y).max().unwrap_or(-1),
+            );
+            let (reads, writes) = self.touches(bounds, s, ram.len());
+            // A small draw goes there too when it looks at what the
+            // renderer holds: cheaper than waiting for it and reading back.
+            let held = reads.iter().chain(&writes).any(|&(a, n)| raster.holds(a, n));
+            if (pixels >= self.parallel_pixels || held)
                 && self.watch.is_none()
-                && !set.is_empty()
-                && raster.draw(&self.raster_job(&set, s, ram.len()), ram)
+                && raster.draw(&self.raster_job(&set, bounds, s, (reads, writes)), ram)
             {
                 return;
             }
             // Drawing here: the renderer's draws land first.
-            raster.flush(ram);
+            if held {
+                raster.flush(ram);
+            }
         }
         let shader = self.shader();
         if pixels < self.parallel_pixels || self.watch.is_some() {
@@ -1141,12 +1161,16 @@ impl Geometry {
 
     /// The job for a host renderer to draw `set` on `s` (see
     /// [`crate::host`] for the layout).
-    fn raster_job(&self, set: &[Tri], s: &Surface, ram: usize) -> crate::host::RasterJob {
+    /// The job of drawing `set` (inside `bounds`: min x, max x, min y, max
+    /// y) for a host renderer, with what it touches ([`Self::touches`]).
+    fn raster_job(
+        &self,
+        set: &[Tri],
+        (min_x, max_x, min_y, max_y): (i32, i32, i32, i32),
+        s: &Surface,
+        (reads, writes): Touched,
+    ) -> crate::host::RasterJob {
         use crate::host::at;
-        let min_x = set.iter().map(|t| t.min_x).min().unwrap_or(0);
-        let max_x = set.iter().map(|t| t.max_x).max().unwrap_or(-1);
-        let min_y = set.iter().map(|t| t.min_y).min().unwrap_or(0);
-        let max_y = set.iter().map(|t| t.max_y).max().unwrap_or(-1);
         let (width, height) = ((max_x - min_x + 1) as u32, (max_y - min_y + 1) as u32);
         let tile = crate::host::TILE as u32;
         let (across, down) = (width.div_ceil(tile), height.div_ceil(tile));
@@ -1228,8 +1252,20 @@ impl Geometry {
                 w[o + 28] = f(v.fog);
             }
         }
-        // What it touches: the surfaces under the box (those it may
-        // change), the textures.
+        let invocations = across * down * crate::host::RASTER_WORKGROUP;
+        crate::host::RasterJob { words: w, invocations, reads, writes }
+    }
+
+    /// What drawing into the box (`min_x`, `max_x`, `min_y`, `max_y`,
+    /// inclusive) touches in RAM of `ram` bytes: (reads, writes). It may
+    /// change the surfaces under the box and reads the sampled textures
+    /// (and the zeta surface when it only tests it).
+    fn touches(
+        &self,
+        (min_x, max_x, min_y, max_y): (i32, i32, i32, i32),
+        s: &Surface,
+        ram: usize,
+    ) -> Touched {
         let (mut writes, mut zeta_reads) = (Vec::new(), Vec::new());
         let rows = |writes: &mut Vec<(u32, u32)>, base: u32, offset: u32, pitch: u32, bpp: u32| {
             let start = u64::from(base.wrapping_add(offset));
@@ -1271,8 +1307,7 @@ impl Geometry {
             .filter_map(|(a, n)| crate::host::clip(a, n, ram))
             .chain(zeta_reads)
             .collect();
-        let invocations = across * down * crate::host::RASTER_WORKGROUP;
-        crate::host::RasterJob { words: w, invocations, reads, writes }
+        (reads, writes)
     }
 
     /// Draws a point as a square of the point size around its vertex.
@@ -1819,5 +1854,92 @@ mod tests {
         assert!(serial_counts[1] > 100, "and hide each other: {serial_counts:?}");
         assert_eq!(serial_counts, parallel_counts);
         assert!(serial == parallel, "same colour and depth bytes");
+    }
+
+    /// Draws taken, flushes that brought something back, and the ranges
+    /// held.
+    type Log = (u32, u32, Vec<(u32, u32)>);
+
+    /// A renderer that takes every draw and keeps its writes until a
+    /// flush; it counts both.
+    #[derive(Default)]
+    struct Recorder {
+        log: std::sync::Arc<std::sync::Mutex<Log>>,
+    }
+
+    impl crate::host::Raster for Recorder {
+        fn draw(&mut self, job: &crate::host::RasterJob, _ram: &mut [u8]) -> bool {
+            let mut log = self.log.lock().unwrap();
+            log.0 += 1;
+            log.2.extend(&job.writes);
+            true
+        }
+
+        fn flush(&mut self, _ram: &mut [u8]) {
+            let mut log = self.log.lock().unwrap();
+            if !log.2.is_empty() {
+                log.1 += 1;
+                log.2.clear();
+            }
+        }
+
+        fn holds(&self, address: u32, length: u32) -> bool {
+            let log = self.log.lock().unwrap();
+            log.2.iter().any(|&(a, n)| address < a + n && a < address + length)
+        }
+
+        fn name(&self) -> String {
+            "recorder".into()
+        }
+    }
+
+    #[test]
+    fn small_draws_follow_the_renderer_where_it_holds_the_surface() {
+        let surface = |offset: u32| Surface {
+            base: 0,
+            limit: u32::MAX,
+            offset,
+            pitch: 256,
+            format: 8,
+            x0: 0,
+            y0: 0,
+            x1: 63,
+            y1: 47,
+            ..Surface::default()
+        };
+        let recorder = Recorder::default();
+        let log = recorder.log.clone();
+        let mut g = Geometry { parallel_pixels: 500, ..Geometry::default() };
+        g.raster.0 = Some(Box::new(recorder));
+        let mut ram = vec![0u8; 0x4_0000];
+        // oPos = v0.
+        let program = [Ins { mac: 1, a: V, o_mask: 0xF, o_addr: 0, last: true, ..NOP }];
+        let s = surface(0x1000);
+        g.method(0x1E9C, 0, &mut ram, &s);
+        for w in encode(&program[0]) {
+            g.method(0x0B00, w, &mut ram, &s);
+        }
+        g.method(0x1E94, 2, &mut ram, &s);
+        let mut triangle = |size: f32, s: &Surface, ram: &mut Vec<u8>| {
+            g.method(0x17FC, 5, ram, s);
+            for (x, y) in [(0.0, 0.0), (size, 0.0), (0.0, size)] {
+                g.method(0x1500, f32::to_bits(x), ram, s);
+                g.method(0x1504, f32::to_bits(y), ram, s);
+                g.method(0x1508, 0, ram, s);
+            }
+            g.method(0x17FC, 0, ram, s);
+        };
+        let counts = |log: &std::sync::Mutex<Log>| {
+            let log = log.lock().unwrap();
+            (log.0, log.1)
+        };
+        triangle(4.0, &s, &mut ram);
+        assert_eq!(counts(&log), (0, 0), "small, and nothing held: drawn here");
+        triangle(48.0, &s, &mut ram);
+        assert_eq!(counts(&log), (1, 0), "big: the renderer's");
+        triangle(4.0, &s, &mut ram);
+        assert_eq!(counts(&log), (2, 0), "small, into what it holds: the renderer's");
+        triangle(4.0, &surface(0x2_0000), &mut ram);
+        assert_eq!(counts(&log), (2, 0), "small, elsewhere: drawn here, nothing waited for");
     }
 }

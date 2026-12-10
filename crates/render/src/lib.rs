@@ -167,17 +167,17 @@ impl VulkanRaster {
             .collect();
         pages.sort_unstable();
         pages.dedup();
+        // A page with pending results is not stale, and is not compared:
+        // the NV2A brings them back before anything else writes there and
+        // before RAM goes back to the CPU, so nothing but draws changed it
+        // since, and RAM and the shadow both still hold what was there
+        // before them. (The surfaces are most of what a draw touches.)
         let stale: Vec<usize> = pages
             .into_iter()
-            .filter(|&p| !self.valid[p] || ram[page(p)] != self.shadow[page(p)])
+            .filter(|&p| {
+                !self.valid[p] || !self.page_pending(p) && ram[page(p)] != self.shadow[page(p)]
+            })
             .collect();
-        // A stale page with pending results would be uploaded over them:
-        // bring those back first. (Otherwise a page with pending results
-        // is not stale: nothing but draws changed RAM since, and RAM and
-        // the shadow both still hold what was there before them.)
-        if stale.iter().any(|&p| self.page_pending(p)) {
-            self.flush_pending(ram)?;
-        }
         // Runs of consecutive stale pages: (first page, count).
         let mut runs: Vec<(usize, usize)> = Vec::new();
         for &p in &stale {
