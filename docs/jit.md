@@ -56,9 +56,9 @@ three ways:
   CALL, RET, and indirect CALL/JMP.
 - **Through the `EXEC` helper**, which runs the instruction on the CPU
   inside the block. This covers the other decoded-path instructions (MUL,
-  DIV, rotates, shifts by CL, accesses through FS or with 16-bit
+  DIV, rotates, shifts by CL, x87, accesses through FS or with 16-bit
   addressing), and a whitelist the whole interpreter runs from the bytes:
-  - x87, MMX and SSE,
+  - MMX and SSE,
   - BT, BSF/BSR, SHLD/SHRD, CMPXCHG, XADD, BSWAP, XCHG,
   - CDQ, CWDE, LAHF/SAHF, CLD/STD/CLC/STC/CMC, LEAVE.
 - **Not at all**: the block ends before the instruction and the
@@ -291,4 +291,8 @@ Most of the remaining boot time is not in compiled code:
   allocating code in larger writable chunks would cut that.
 - **GPU/APU RAM writes** reported to the JIT (see the gap above).
 - **More inline instructions**, in the order the profile asks: x87 inline
-  rather than through EXEC, and the common SSE moves.
+  rather than through EXEC, and the common SSE moves. x87 through the
+  decoded `EXEC` path (no fetch or decode per run) still costs about 1 s
+  of the 400 ms boot in the x87 code itself (memory reads, F80 to f64 and
+  back) and about 0.7 s in the helper call (registers and flags in and
+  out, the bus watch), for about 20M instructions.
