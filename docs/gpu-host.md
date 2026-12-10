@@ -84,7 +84,13 @@ compute shader instead of translating it to graphics pipelines:
   software. Clears and software draws bring back only when their own
   range is held.
 - `--renderer auto` (the default) uses the GPU when a Vulkan device is
-  usable, preferring a discrete one. The renderer prints what it did on
+  usable, preferring a discrete one. It makes the renderer on another
+  thread (`xbox_render::Starting`) while the console starts: opening the
+  device takes 1.1 to 1.6 s on the laptop (the driver's start-up; the
+  pipeline comes from the driver's cache), and the boot's first big draw,
+  which waits for it, comes about half a second in. If it cannot be made,
+  every draw stays in software, as before. `--renderer vulkan` still makes
+  it first and stops if it cannot. The renderer prints what it did on
   stderr when the run ends (`renderer: ...`).
 
 **Results on the real boot** (first 400 ms with the JIT, GTX 1050 Ti):
@@ -104,8 +110,8 @@ compute shader instead of translating it to graphics pipelines:
 1. **A faster shader.** Shading is most of the device time. Specializing
    the shader per state (it is big: the driver's compile takes 40 s), and
    early-out paths, would help.
-2. **Startup.** Opening the device and building the pipeline takes about
-   0.7 s.
+2. **Startup.** Opening the device still costs the first draw 0.5 to
+   1.2 s of waiting, even started early.
 3. **Surfaces kept on the GPU across runs** (G4), instead of reading back
    at the end of each push buffer run, with page tracking of CPU access.
 

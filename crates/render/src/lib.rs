@@ -368,3 +368,111 @@ impl Raster for VulkanRaster {
         )
     }
 }
+
+/// A [`VulkanRaster`] being made on another thread, so opening the device
+/// and building the pipeline (about half a second) overlaps the console
+/// starting up. It is waited for when first used: every draw goes where it
+/// would have with the renderer made up front, and if making it fails, the
+/// software renderer draws everything, as it would have then.
+pub struct Starting {
+    thread: Option<std::thread::JoinHandle<Result<VulkanRaster, Error>>>,
+    raster: Option<VulkanRaster>,
+    /// Told once whether the renderer could be made.
+    report: Option<Report>,
+}
+
+/// What [`Starting`] tells of the renderer it made, or could not.
+type Report = Box<dyn FnOnce(Result<&VulkanRaster, &Error>) + Send>;
+
+impl std::fmt::Debug for Starting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Starting")
+            .field("ready", &self.thread.is_none())
+            .field("raster", &self.raster)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Starting {
+    /// Starts making a [`VulkanRaster`] (as [`VulkanRaster::new`] with
+    /// `wanted`); `report` is told the outcome when it is first needed.
+    #[must_use]
+    pub fn new(
+        wanted: Option<String>,
+        report: impl FnOnce(Result<&VulkanRaster, &Error>) + Send + 'static,
+    ) -> Self {
+        let thread = std::thread::spawn(move || VulkanRaster::new(wanted.as_deref()));
+        Self { thread: Some(thread), raster: None, report: Some(Box::new(report)) }
+    }
+
+    /// The renderer, once made; `None` if it could not be.
+    fn ready(&mut self) -> Option<&mut VulkanRaster> {
+        if let Some(thread) = self.thread.take() {
+            let made = thread
+                .join()
+                .unwrap_or_else(|_| Err(Error("the renderer's thread panicked".into())));
+            if let Some(report) = self.report.take() {
+                report(made.as_ref());
+            }
+            self.raster = made.ok();
+        }
+        self.raster.as_mut()
+    }
+}
+
+impl Raster for Starting {
+    fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool {
+        self.ready().is_some_and(|r| r.draw(job, ram))
+    }
+
+    // Nothing is held before the first draw, which is what waits for the
+    // renderer.
+    fn flush(&mut self, ram: &mut [u8]) {
+        if let Some(r) = self.raster.as_mut() {
+            r.flush(ram);
+        }
+    }
+
+    fn holds(&self, address: u32, length: u32) -> bool {
+        self.raster.as_ref().is_some_and(|r| r.holds(address, length))
+    }
+
+    fn name(&self) -> String {
+        match &self.raster {
+            Some(r) => r.name(),
+            None if self.thread.is_some() => "vulkan (starting)".into(),
+            None => "software (no Vulkan)".into(),
+        }
+    }
+
+    fn stats(&self) -> String {
+        self.raster.as_ref().map(Raster::stats).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::Starting;
+    use xbox_gpu::{Raster, RasterJob};
+
+    #[test]
+    fn a_renderer_that_cannot_be_made_leaves_every_draw_to_software() {
+        let told = Arc::new(Mutex::new(None));
+        let t = told.clone();
+        let mut starting = Starting::new(Some("no device has this name".into()), move |made| {
+            *t.lock().unwrap() = Some(made.is_ok());
+        });
+        let job = RasterJob { invocations: 64, ..RasterJob::default() };
+        let mut ram = vec![0u8; 4096];
+        assert!(!starting.draw(&job, &mut ram), "refused: software draws it");
+        assert_eq!(*told.lock().unwrap(), Some(false), "told once, when first needed");
+        assert!(!starting.holds(0, 4096));
+        starting.flush(&mut ram);
+        let mut other = Starting::new(Some("no device has this name".into()), |_| {});
+        other.flush(&mut ram);
+        assert_eq!(other.name(), "vulkan (starting)", "a flush does not wait for it");
+        assert_eq!(starting.name(), "software (no Vulkan)");
+    }
+}
