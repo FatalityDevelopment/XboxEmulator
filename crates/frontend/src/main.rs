@@ -28,7 +28,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         Command::Info { path, files } => info(&path, files),
-        Command::Bench { millions } => bench::bench(millions),
+        Command::Bench { millions, jit } => bench::bench(millions, jit),
         Command::Disasm(o) => disasm::disasm(&o),
         Command::Run(o) => run::run(&o),
     };

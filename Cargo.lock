@@ -1123,6 +1123,7 @@ dependencies = [
 name = "xbox-cpu"
 version = "0.1.0"
 dependencies = [
+ "xbox-jit",
  "xbox-state",
 ]
 
@@ -1160,6 +1161,10 @@ dependencies = [
  "rayon",
  "xbox-state",
 ]
+
+[[package]]
+name = "xbox-jit"
+version = "0.1.0"
 
 [[package]]
 name = "xbox-state"

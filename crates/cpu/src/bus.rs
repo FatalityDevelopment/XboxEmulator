@@ -29,6 +29,36 @@ pub trait Bus {
         None
     }
 
+    /// All of RAM, if the bus has plain RAM at physical 0 whose accesses
+    /// have no side effects: compiled blocks read and write it directly.
+    /// `None` (the default) means no JIT.
+    #[inline]
+    fn ram(&mut self) -> Option<&mut [u8]> {
+        None
+    }
+
+    /// Tells the bus the time, in CPU cycles, of an access the JIT is about
+    /// to make in the middle of a block (the interpreter's run loop sets the
+    /// time before each instruction itself).
+    #[inline]
+    fn set_now(&mut self, cycles: u64) {
+        let _ = cycles;
+    }
+
+    /// Whether a device asked the run loop to look at it after this
+    /// instruction (the JIT then stops the block there).
+    #[inline]
+    fn needs_service(&mut self) -> bool {
+        false
+    }
+
+    /// Hands `f` each range of RAM (address, length) that devices wrote
+    /// since the last call (DMA), so code there is compiled again.
+    #[inline]
+    fn device_writes(&mut self, f: &mut dyn FnMut(u32, u32)) {
+        let _ = f;
+    }
+
     /// Reads a byte from an I/O port.
     fn io_read8(&mut self, port: u16) -> u8;
     /// Reads 16 bits from an I/O port.

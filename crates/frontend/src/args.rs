@@ -21,6 +21,8 @@ pub(crate) enum Command {
     Bench {
         /// Millions of instructions to run.
         millions: u64,
+        /// Run compiled blocks.
+        jit: bool,
     },
 }
 
@@ -41,7 +43,7 @@ usage:
   xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>]
            [--hdd <disk.img|disk.qcow2> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
-           [--load-state in.xst] [--save-state out.xst]
+           [--load-state in.xst] [--save-state out.xst] [--jit]
            [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
                     boot from the reset vector for N ms (default 100) and
                     print the CPU state, POST codes and unhandled accesses;
@@ -50,13 +52,14 @@ usage:
                     writes it as JSON; --paused waits at the reset vector);
                     --load-state starts from a save state (same flash and
                     MCPX; N ms then count from there), --save-state saves
-                    one when the run ends
+                    one when the run ends; --jit runs the CPU's compiled
+                    blocks (same results, faster) instead of interpreting
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
                     disassemble an XBE from its entry point, or a raw binary
                     loaded at --base (default 0)
-  xbox bench [--millions N]
+  xbox bench [--millions N] [--jit]
                     CPU speed on a fixed loop (default 100 million
-                    instructions), in MIPS
+                    instructions), in MIPS; --jit with compiled blocks
   xbox help         this text";
 
 /// Parses the arguments after the program name.
@@ -93,6 +96,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 paused: false,
                 load_state: None,
                 save_state: None,
+                jit: false,
             };
             while let Some(arg) = args.next() {
                 let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -109,6 +113,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--paused" => o.paused = true,
                     "--load-state" => o.load_state = Some(value()?),
                     "--save-state" => o.save_state = Some(value()?),
+                    "--jit" => o.jit = true,
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,
@@ -171,8 +176,10 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
         }
         "bench" => {
             let mut millions = 100;
+            let mut jit = false;
             while let Some(arg) = args.next() {
                 match arg.as_str() {
+                    "--jit" => jit = true,
                     "--millions" => {
                         let n = args.next().ok_or("--millions needs a number")?;
                         millions = n
@@ -184,7 +191,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     _ => return Err(format!("unexpected argument {arg}")),
                 }
             }
-            Ok(Command::Bench { millions })
+            Ok(Command::Bench { millions, jit })
         }
         other => Err(format!("unknown command {other}")),
     }
@@ -282,8 +289,11 @@ mod tests {
 
     #[test]
     fn parses_bench() {
-        assert_eq!(parse_str("bench"), Ok(Command::Bench { millions: 100 }));
-        assert_eq!(parse_str("bench --millions 5"), Ok(Command::Bench { millions: 5 }));
+        assert_eq!(parse_str("bench"), Ok(Command::Bench { millions: 100, jit: false }));
+        assert_eq!(
+            parse_str("bench --millions 5 --jit"),
+            Ok(Command::Bench { millions: 5, jit: true })
+        );
         assert!(parse_str("bench --millions 0").is_err());
         assert!(parse_str("bench --millions").is_err());
     }

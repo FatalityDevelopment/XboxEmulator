@@ -234,6 +234,39 @@ impl Flags {
     }
 }
 
+/// The lazy representation as the JIT keeps it in its state slots: the
+/// codes of [`Flags`]'s modes and the raw fields.
+pub(crate) mod lazy {
+    /// `res = a + b`.
+    pub(crate) const ADD: u8 = 0;
+    /// `res = a + b + aux`.
+    pub(crate) const ADC: u8 = 1;
+    /// `res = a - b`.
+    pub(crate) const SUB: u8 = 2;
+    /// `res = a - b - aux`.
+    pub(crate) const SBB: u8 = 3;
+    /// CF, OF and AF in `aux`; SF, ZF and PF from `res`.
+    pub(crate) const STORED: u8 = 4;
+    /// All six in `aux`.
+    pub(crate) const EXPLICIT: u8 = 5;
+}
+
+impl Flags {
+    /// The arithmetic flags as the JIT left them: mode `code` (a [`lazy`]
+    /// code) of `size` with its fields; the other bits as they are.
+    pub(crate) fn set_lazy(&mut self, code: u8, size: Size, res: u32, a: u32, b: u32, aux: u32) {
+        let op = match code {
+            lazy::ADD => Op::Add,
+            lazy::ADC => Op::Adc,
+            lazy::SUB => Op::Sub,
+            lazy::SBB => Op::Sbb,
+            lazy::STORED => Op::Stored,
+            _ => Op::Explicit,
+        };
+        *self = Self { op, size, res, a, b, aux, ..*self };
+    }
+}
+
 xbox_state::unit_enum!(Op { Op::Add, Op::Adc, Op::Sub, Op::Sbb, Op::Stored, Op::Explicit });
 xbox_state::fields!(Flags { other, op, size, res, a, b, aux });
 

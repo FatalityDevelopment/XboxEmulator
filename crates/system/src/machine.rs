@@ -103,6 +103,9 @@ pub struct Machine {
     /// A timer was reprogrammed or the SMC asked for something: the run
     /// loop looks after the instruction.
     pub(crate) attention: bool,
+    /// All of RAM changed behind the CPU's back (a loader, a save state):
+    /// compiled code must go.
+    ram_replaced: bool,
 }
 
 impl Machine {
@@ -134,6 +137,7 @@ impl Machine {
             unhandled: Unhandled::default(),
             now: 0,
             attention: false,
+            ram_replaced: false,
         }
     }
 
@@ -194,6 +198,7 @@ impl Machine {
 
     /// RAM, writable (for loaders and tests).
     pub fn ram_mut(&mut self) -> &mut [u8] {
+        self.ram_replaced = true;
         &mut self.ram
     }
 
@@ -421,6 +426,31 @@ impl Bus for Machine {
         self.ram.get(start..(start | 0xFFF) + 1)
     }
 
+    /// RAM: its accesses have no side effects. (The GPU and the APU also
+    /// write it, without telling the JIT; they write surfaces and sound
+    /// structures, not code.)
+    fn ram(&mut self) -> Option<&mut [u8]> {
+        Some(&mut self.ram)
+    }
+
+    fn set_now(&mut self, cycles: u64) {
+        self.now = cycles;
+    }
+
+    fn needs_service(&mut self) -> bool {
+        self.attention
+    }
+
+    fn device_writes(&mut self, f: &mut dyn FnMut(u32, u32)) {
+        if std::mem::take(&mut self.ram_replaced) {
+            self.ide.written.clear();
+            f(0, self.ram.len() as u32);
+        }
+        for (addr, len) in self.ide.written.drain(..) {
+            f(addr, len);
+        }
+    }
+
     #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
         match self.ram.get(addr as usize) {
@@ -615,6 +645,7 @@ impl Machine {
                 )));
             }
             self.ram.copy_from_slice(r.bytes(len)?);
+            self.ram_replaced = true;
             let mut chipset = (self.mcpx_visible, self.nv2a_base);
             chipset.load(r)?;
             (self.mcpx_visible, self.nv2a_base) = chipset;

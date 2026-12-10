@@ -121,6 +121,9 @@ pub struct Ide {
     /// count), drive 0 the disk and 1 the DVD drive (an ATAPI packet's
     /// opcode is logged as its command, with 0xA0 dropped).
     pub commands: std::collections::VecDeque<(u8, u8, u32, u8)>,
+    /// RAM written by DMA since the machine last took the list: (address,
+    /// length), so compiled code there is dropped.
+    pub(crate) written: Vec<(u32, u32)>,
 }
 
 /// How many commands [`Ide::commands`] keeps.
@@ -160,6 +163,7 @@ impl Ide {
             dma: None,
             irq: false,
             commands: std::collections::VecDeque::new(),
+            written: Vec::new(),
         }
     }
 
@@ -744,6 +748,7 @@ impl Ide {
                     return self.atapi_error(0x05);
                 };
                 mem.copy_from_slice(&self.buffer[self.pos..self.pos + n]);
+                self.written.push(((addr + copied) as u32, n as u32));
                 self.pos += n;
                 copied += n;
             }
@@ -789,6 +794,7 @@ impl Ide {
                         break 'entries;
                     }
                     mem.copy_from_slice(&sector[within..within + n]);
+                    self.written.push(((addr + copied) as u32, n as u32));
                 }
                 copied += n;
                 done += n;
