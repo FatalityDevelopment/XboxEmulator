@@ -142,6 +142,9 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     if let Some(s) = x.cpu.jit_stats() {
         println!("jit {s:?}");
     }
+    if let Some(s) = x.machine.gpu.raster_stats() {
+        eprintln!("renderer: {s}");
+    }
     if let Some(path) = &o.screenshot {
         match x.machine.gpu.picture(x.machine.ram()) {
             Some(p) => {

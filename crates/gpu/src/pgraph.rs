@@ -412,6 +412,16 @@ fn d3d_color(v: u32) -> [f32; 4] {
 
 impl Geometry {
     /// A geometry method; `surface` is where triangles go.
+    /// Brings RAM up to date with the host renderer's draws: all of them,
+    /// or (with a range) only if they may have written there.
+    pub(crate) fn settle(&mut self, ram: &mut [u8], range: Option<(u32, u32)>) {
+        if let Some(r) = self.raster.0.as_mut()
+            && range.is_none_or(|(a, n)| r.holds(a, n))
+        {
+            r.flush(ram);
+        }
+    }
+
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], surface: &Surface) {
         let f = f32::from_bits(v);
         if self.fragment.method(method, v)
@@ -666,7 +676,7 @@ impl Geometry {
     }
 
     /// Fetches vertex `index` from the vertex arrays and emits it.
-    fn fetch(&mut self, index: u32, ram: &[u8]) {
+    fn fetch(&mut self, index: u32, ram: &mut [u8]) {
         for a in 0..attr::COUNT {
             let format = self.array_format[a];
             let size = ((format >> 4) & 0xF) as usize;
@@ -678,6 +688,10 @@ impl Geometry {
             let dma = self.dma_vertex[usize::from(offset & 0x8000_0000 != 0)];
             let at =
                 dma.base.wrapping_add(offset & 0x7FFF_FFFF).wrapping_add(index * stride) as usize;
+            // Vertices drawn into by the host renderer (render to vertex
+            // buffer) are brought back first.
+            self.settle(ram, Some((at as u32, 4 * size as u32)));
+            let ram = &*ram;
             let bytes = |n: usize| ram.get(at..at + n);
             let mut value = [0.0, 0.0, 0.0, 1.0];
             match format & 0xF {
@@ -787,6 +801,13 @@ impl Geometry {
         }
         let vs = std::mem::take(&mut self.vertices);
         let n = vs.len();
+        match self.primitive {
+            prim::POINTS | prim::LINES | prim::LINE_STRIP | prim::LINE_LOOP => {
+                // Drawn here: the host renderer's draws land first.
+                self.settle(ram, None);
+            }
+            _ => {}
+        }
         match self.primitive {
             prim::POINTS => {
                 for v in &vs {
@@ -1043,13 +1064,16 @@ impl Geometry {
         let set: Vec<Tri> =
             tris.iter().filter_map(|&[a, b, c]| self.setup(&vs[a], &vs[b], &vs[c], s)).collect();
         let pixels: usize = set.iter().map(Tri::pixels).sum();
-        if let Some(raster) = raster
-            && pixels >= self.parallel_pixels
-            && self.watch.is_none()
-            && !set.is_empty()
-            && raster.draw(&self.raster_job(&set, s, ram.len()), ram)
-        {
-            return;
+        if let Some(raster) = raster {
+            if pixels >= self.parallel_pixels
+                && self.watch.is_none()
+                && !set.is_empty()
+                && raster.draw(&self.raster_job(&set, s, ram.len()), ram)
+            {
+                return;
+            }
+            // Drawing here: the renderer's draws land first.
+            raster.flush(ram);
         }
         let shader = self.shader();
         if pixels < self.parallel_pixels || self.watch.is_some() {
@@ -1124,8 +1148,25 @@ impl Geometry {
         let min_y = set.iter().map(|t| t.min_y).min().unwrap_or(0);
         let max_y = set.iter().map(|t| t.max_y).max().unwrap_or(-1);
         let (width, height) = ((max_x - min_x + 1) as u32, (max_y - min_y + 1) as u32);
-        let mut w = vec![0u32; at::TRIS + set.len() * at::TRI_WORDS];
-        w[..5].copy_from_slice(&[set.len() as u32, min_x as u32, min_y as u32, width, height]);
+        let tile = crate::host::TILE as u32;
+        let (across, down) = (width.div_ceil(tile), height.div_ceil(tile));
+        let bins = at::TRIS + set.len() * at::TRI_WORDS;
+        let mut w = vec![0u32; bins];
+        w[..7].copy_from_slice(&[
+            set.len() as u32,
+            min_x as u32,
+            min_y as u32,
+            width,
+            height,
+            across,
+            bins as u32,
+        ]);
+        crate::host::bins(
+            &mut w,
+            (min_x, min_y),
+            (across as usize, down as usize),
+            set.iter().map(|t| (t.min_x, t.max_x, t.min_y, t.max_y)),
+        );
         let (sw, sh) = s.swizzle.unwrap_or((0, 0));
         w[at::SURFACE..at::SURFACE + 16].copy_from_slice(&[
             s.base,
@@ -1187,33 +1228,51 @@ impl Geometry {
                 w[o + 28] = f(v.fog);
             }
         }
-        // What it touches: the surfaces under the box, the textures.
-        let mut writes = Vec::new();
-        let rows = |base: u32, offset: u32, pitch: u32, bpp: u32| -> (u64, u64) {
+        // What it touches: the surfaces under the box (those it may
+        // change), the textures.
+        let (mut writes, mut zeta_reads) = (Vec::new(), Vec::new());
+        let rows = |writes: &mut Vec<(u32, u32)>, base: u32, offset: u32, pitch: u32, bpp: u32| {
+            let start = u64::from(base.wrapping_add(offset));
+            let (pitch, bpp) = (u64::from(pitch), u64::from(bpp));
+            let (y0, y1) = (min_y as u64, max_y as u64);
+            let (x0, x1) = (min_x as u64 * bpp, (max_x + 1) as u64 * bpp);
             match s.swizzle {
-                Some((sw, sh)) => (u64::from(base.wrapping_add(offset)), u64::from(sw * sh * bpp)),
+                Some((sw, sh)) => {
+                    writes.extend(crate::host::clip(start, u64::from(sw * sh) * bpp, ram));
+                }
+                // Much narrower than the surface: the box's part of each
+                // row (most of the boot's draws are read back many times
+                // over otherwise).
+                None if 4 * (x1 - x0) < pitch => {
+                    for y in y0..=y1 {
+                        writes.extend(crate::host::clip(start + y * pitch + x0, x1 - x0, ram));
+                    }
+                }
                 None => {
-                    let first = u64::from(base.wrapping_add(offset))
-                        + u64::from(min_y as u32) * u64::from(pitch);
-                    let last = u64::from(max_y as u32) * u64::from(pitch)
-                        + u64::from((max_x + 1) as u32) * u64::from(bpp);
-                    (first, last - u64::from(min_y as u32) * u64::from(pitch))
+                    let first = start + y0 * pitch;
+                    writes.extend(crate::host::clip(first, y1 * pitch + x1 - y0 * pitch, ram));
                 }
             }
         };
-        let (a, n) = rows(s.base, s.offset, s.pitch, color_bpp(s.format) as u32);
-        writes.extend(crate::host::clip(a, n, ram));
+        if self.fragment.writes().iter().any(|&w| w) {
+            rows(&mut writes, s.base, s.offset, s.pitch, color_bpp(s.format) as u32);
+        }
         if let Some(zbpp) = s.zeta_bpp() {
-            let (a, n) = rows(s.z_base, s.z_offset, s.z_pitch, zbpp as u32);
-            writes.extend(crate::host::clip(a, n, ram));
+            if self.fragment.writes_zeta() {
+                rows(&mut writes, s.z_base, s.z_offset, s.z_pitch, zbpp as u32);
+            } else if self.fragment.reads_zeta() {
+                rows(&mut zeta_reads, s.z_base, s.z_offset, s.z_pitch, zbpp as u32);
+            }
         }
         let shader = self.shader();
         let reads = (0..UNITS)
             .filter(|&u| shader.samples(u))
             .flat_map(|u| self.units[u].extent(self.dma_texture))
             .filter_map(|(a, n)| crate::host::clip(a, n, ram))
+            .chain(zeta_reads)
             .collect();
-        crate::host::RasterJob { words: w, pixels: width * height, reads, writes }
+        let invocations = across * down * crate::host::RASTER_WORKGROUP;
+        crate::host::RasterJob { words: w, invocations, reads, writes }
     }
 
     /// Draws a point as a square of the point size around its vertex.

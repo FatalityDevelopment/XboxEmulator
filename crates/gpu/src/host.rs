@@ -15,21 +15,29 @@
 //!
 //! | Words | Contents |
 //! |---|---|
-//! | 0–15 | triangle count; the box's x, y, width, height |
+//! | 0–15 | triangle count; the box's x, y, width, height; its tiles across; where the bins start |
 //! | 16–31 | the colour surface (base, limit, offset, pitch, format, clip x0 y0 x1 y1), the zeta surface (base, limit, offset, pitch, format), a swizzled surface's width and height (0 for pitch-linear) |
 //! | 32–47 | texture stage modes, shadow function, texture DMA bases A and B, fog on, mode, three parameters, clip min, clip max, whether clip max is set |
 //! | 48–71 | the fragment tests and blending ([`crate::fragment`]) |
 //! | 72–127 | the combiners ([`crate::combiner`]) |
 //! | 128–383 | four texture units, 64 words each ([`crate::texture`]) |
 //! | 384– | triangles, 96 words each: twice the area, the clipped box, then three vertices of 29 words (x y z 1/w, colour, specular, four texture coordinates, fog) |
+//! | bins | for each tile of 8×8 pixels of the box (row-major), where its list starts, then where the last ends; then the lists: the triangles whose boxes touch the tile, in draw order |
+//!
+//! The shader runs a workgroup per tile, so each pixel looks only at the
+//! triangles near it: a draw's pixels each tested every triangle before,
+//! about five times the work of the boot's draws.
 
 /// The SPIR-V of the pixel pipeline (`shaders/draw.wgsl`): one storage
 /// buffer of RAM, one of the job, and 4 bytes of push constants (the
 /// first pixel of the dispatch).
 pub const RASTER_SPIRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv"));
 
-/// Invocations per workgroup of the shader.
+/// Invocations per workgroup of the shader: one per pixel of a tile.
 pub const RASTER_WORKGROUP: u32 = 64;
+
+/// A tile's side in pixels.
+pub(crate) const TILE: i32 = 8;
 
 /// Word offsets of the job's parts (mirrored by the shader).
 pub(crate) mod at {
@@ -43,14 +51,54 @@ pub(crate) mod at {
     pub(crate) const TRI_WORDS: usize = 96;
 }
 
+/// The bins of a box at (`min_x`, `min_y`), `across` × `down` tiles, of
+/// triangles with boxes `boxes` ((min x, max x, min y, max y), inside the
+/// draw's box), appended to `w`: the tiles' list starts (relative to the
+/// lists), the end, then the lists.
+pub(crate) fn bins(
+    w: &mut Vec<u32>,
+    (min_x, min_y): (i32, i32),
+    (across, down): (usize, usize),
+    boxes: impl Iterator<Item = (i32, i32, i32, i32)> + Clone,
+) {
+    let tiles = across * down;
+    let span =
+        |lo: i32, hi: i32, at: i32| ((lo - at) / TILE) as usize..=((hi - at) / TILE) as usize;
+    // Count, then place: the lists stay in draw order.
+    let mut starts = vec![0u32; tiles + 1];
+    for (x0, x1, y0, y1) in boxes.clone() {
+        for ty in span(y0, y1, min_y) {
+            for tx in span(x0, x1, min_x) {
+                starts[ty * across + tx + 1] += 1;
+            }
+        }
+    }
+    for i in 0..tiles {
+        starts[i + 1] += starts[i];
+    }
+    let lists = w.len() + tiles + 1;
+    w.extend_from_slice(&starts);
+    w.resize(lists + starts[tiles] as usize, 0);
+    let mut next = starts;
+    for (t, (x0, x1, y0, y1)) in boxes.enumerate() {
+        for ty in span(y0, y1, min_y) {
+            for tx in span(x0, x1, min_x) {
+                let at = &mut next[ty * across + tx];
+                w[lists + *at as usize] = t as u32;
+                *at += 1;
+            }
+        }
+    }
+}
+
 /// One draw call for a host renderer.
 #[derive(Debug, Clone, Default)]
 pub struct RasterJob {
     /// The job, as the shader reads it.
     pub words: Vec<u32>,
-    /// The pixels the shader runs on: the box's width × height, one
-    /// invocation each.
-    pub pixels: u32,
+    /// Invocations of the shader: [`RASTER_WORKGROUP`] per tile of the box
+    /// (one per pixel; those past the box's edges do nothing).
+    pub invocations: u32,
     /// RAM the draw reads: (address, length) ranges, inside RAM.
     pub reads: Vec<(u32, u32)>,
     /// RAM it may write (also read): the colour and zeta surfaces under its
@@ -59,13 +107,34 @@ pub struct RasterJob {
 }
 
 /// A renderer on another device.
+///
+/// A draw may leave its results (the bytes of its job's `writes` it
+/// changed) on the device: RAM has them after [`Raster::flush`]. The NV2A
+/// flushes before anything else reads or writes bytes a renderer
+/// [holds](Raster::holds) (its software drawing, clears, vertex fetch, a
+/// semaphore release), and at the end of each push buffer run, before RAM
+/// goes back to the CPU: then a run's draws are waited for once.
 pub trait Raster: Send {
     /// Draws `job` into `ram` (reading and writing only its ranges); false
     /// if it cannot, and the software renderer draws it instead.
     fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool;
 
+    /// Brings `ram` up to date with every draw so far.
+    fn flush(&mut self, _ram: &mut [u8]) {}
+
+    /// Whether draws may have changed `address..address + length` without
+    /// RAM having it yet.
+    fn holds(&self, _address: u32, _length: u32) -> bool {
+        false
+    }
+
     /// What it is, for reports: e.g. the device's name.
     fn name(&self) -> String;
+
+    /// What it has done so far (draws, time spent), for reports.
+    fn stats(&self) -> String {
+        String::new()
+    }
 }
 
 /// The geometry state's renderer, if any: not part of the console's state
@@ -103,6 +172,16 @@ mod tests {
         assert_eq!(super::clip(90, 20, 100), Some((90, 10)));
         assert_eq!(super::clip(100, 20, 100), None);
         assert_eq!(super::clip(u64::from(u32::MAX), 8, 100), None);
+    }
+
+    #[test]
+    fn bins_list_the_triangles_touching_each_tile_in_order() {
+        let mut w = vec![7];
+        // A 16×8 box at (8, 0): two tiles. Triangle 0 covers both, 1 only
+        // the right one, 2 only the left one.
+        let boxes = [(8, 23, 0, 7), (20, 21, 1, 2), (9, 15, 0, 7)];
+        super::bins(&mut w, (8, 0), (2, 1), boxes.into_iter());
+        assert_eq!(w, [7, 0, 2, 4, 0, 2, 0, 1]);
     }
 
     #[test]

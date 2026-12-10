@@ -228,6 +228,9 @@ impl Drop for Pipeline {
 pub(crate) enum Step<'a> {
     /// Copies `size` bytes between buffers.
     Copy { from: &'a Buffer, from_offset: u64, to: &'a Buffer, to_offset: u64, size: u64 },
+    /// Copies regions (from offset, to offset, size) between two buffers
+    /// in one command: the regions must not overlap in `to`.
+    Copies { from: &'a Buffer, to: &'a Buffer, regions: &'a [(u64, u64, u64)] },
     /// Runs `groups` workgroups of `pipeline` on `buffers` (in binding
     /// order) with `immediates` as its push constants.
     Dispatch {
@@ -732,7 +735,7 @@ impl Vulkan {
         self.next = (n + 1) % IN_FLIGHT;
         for step in steps {
             let buffers: &[&Buffer] = match step {
-                Step::Copy { from, to, .. } => &[from, to],
+                Step::Copy { from, to, .. } | Step::Copies { from, to, .. } => &[from, to],
                 Step::Dispatch { buffers, .. } => buffers,
             };
             for buffer in buffers.iter().filter(|b| b.is_host()) {
@@ -821,6 +824,16 @@ impl Vulkan {
                             && Arc::ptr_eq(&to.shared, &self.shared)
                     );
                 }
+                Step::Copies { from, to, regions } => {
+                    assert!(regions.iter().all(|&(f, t, size)| {
+                        f.checked_add(size).is_some_and(|end| end <= from.size)
+                            && t.checked_add(size).is_some_and(|end| end <= to.size)
+                    }));
+                    assert!(
+                        Arc::ptr_eq(&from.shared, &self.shared)
+                            && Arc::ptr_eq(&to.shared, &self.shared)
+                    );
+                }
                 Step::Dispatch { pipeline, buffers, immediates, groups } => {
                     assert_eq!(buffers.len() as u32, pipeline.buffers, "one buffer per binding");
                     assert_eq!(immediates.len() as u32, pipeline.immediates, "push constant size");
@@ -883,6 +896,19 @@ impl Vulkan {
                         let region =
                             vk::BufferCopy { src_offset: from_offset, dst_offset: to_offset, size };
                         device.cmd_copy_buffer(commands, from.buffer, to.buffer, &[region]);
+                    }
+                    Step::Copies { from, to, regions } => {
+                        let regions: Vec<vk::BufferCopy> = regions
+                            .iter()
+                            .map(|&(src_offset, dst_offset, size)| vk::BufferCopy {
+                                src_offset,
+                                dst_offset,
+                                size,
+                            })
+                            .collect();
+                        if !regions.is_empty() {
+                            device.cmd_copy_buffer(commands, from.buffer, to.buffer, &regions);
+                        }
                     }
                     Step::Dispatch { pipeline, buffers, immediates, groups } => {
                         let layouts = [pipeline.set_layout];

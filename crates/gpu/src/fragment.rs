@@ -153,6 +153,21 @@ impl Fragment {
         [m & 0x1_0000 != 0, m & 0x100 != 0, m & 1 != 0, m & 0x100_0000 != 0]
     }
 
+    /// Whether a draw reads the zeta surface: for the depth or stencil test.
+    pub(crate) fn reads_zeta(&self) -> bool {
+        self.depth_test || self.stencil_test
+    }
+
+    /// Whether a draw may change the zeta surface: a depth write (only
+    /// with the depth test on), or a stencil operation that writes.
+    pub(crate) fn writes_zeta(&self) -> bool {
+        let changes = |op: u32| matches!(op, 0 | 0x1E01..=0x1E03 | 0x150A | 0x8507 | 0x8508);
+        (self.depth_test && self.depth_write)
+            || (self.stencil_test
+                && self.stencil_write != 0
+                && self.stencil_ops.iter().any(|&op| changes(op)))
+    }
+
     fn stencil_op(&self, op: u32, s: u32) -> u32 {
         let v = match op {
             0 => 0,

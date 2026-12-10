@@ -572,6 +572,12 @@ impl Nv2a {
         self.kelvin.raster().as_ref().map(|r| r.name())
     }
 
+    /// What that renderer has done so far, if there is one.
+    #[must_use]
+    pub fn raster_stats(&mut self) -> Option<String> {
+        self.kelvin.raster().as_ref().map(|r| r.stats())
+    }
+
     /// physical address `at` from now on (`None` stops), for diagnostics.
     pub fn watch_pixel(&mut self, at: Option<u32>) {
         self.kelvin.watch_pixel(at);
@@ -589,8 +595,16 @@ impl Nv2a {
         self.kelvin.draw_stats()
     }
 
-    /// Runs the push buffer up to PUT and hands the methods out.
+    /// Runs the push buffer up to PUT and hands the methods out; RAM is up
+    /// to date with every draw when it returns.
     fn push(&mut self, ram: &mut [u8]) {
+        self.push_methods(ram);
+        if let Some(r) = self.kelvin.raster() {
+            r.flush(ram);
+        }
+    }
+
+    fn push_methods(&mut self, ram: &mut [u8]) {
         if self.traps.stalled() {
             return;
         }
