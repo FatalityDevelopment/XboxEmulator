@@ -43,7 +43,7 @@ usage:
   xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>]
            [--hdd <disk.img|disk.qcow2> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
-           [--load-state in.xst] [--save-state out.xst] [--jit]
+           [--load-state in.xst] [--save-state out.xst] [--jit | --no-jit]
            [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
                     boot from the reset vector for N ms (default 100) and
                     print the CPU state, POST codes and unhandled accesses;
@@ -54,6 +54,9 @@ usage:
                     MCPX; N ms then count from there), --save-state saves
                     one when the run ends; --jit runs the CPU's compiled
                     blocks (same results, faster) instead of interpreting
+                    (the default with --debug-server, where armed
+                    breakpoints still run the interpreter; --no-jit for
+                    the interpreter alone)
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
                     disassemble an XBE from its entry point, or a raw binary
                     loaded at --base (default 0)
@@ -98,6 +101,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 save_state: None,
                 jit: false,
             };
+            let mut jit = None;
             while let Some(arg) = args.next() {
                 let mut value = || args.next().ok_or(format!("{arg} needs a value"));
                 match arg.as_str() {
@@ -113,7 +117,8 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--paused" => o.paused = true,
                     "--load-state" => o.load_state = Some(value()?),
                     "--save-state" => o.save_state = Some(value()?),
-                    "--jit" => o.jit = true,
+                    "--jit" => jit = Some(true),
+                    "--no-jit" => jit = Some(false),
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,
@@ -131,6 +136,9 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             if o.flash.is_empty() {
                 return Err("run needs --flash".into());
             }
+            // Debugging runs compiled blocks unless told not to: the
+            // debugger interprets only while a breakpoint is armed.
+            o.jit = jit.unwrap_or(o.debug_server.is_some());
             if o.debug_server.is_none() && (o.port_file.is_some() || o.paused) {
                 return Err("--port-file and --paused need --debug-server".into());
             }
@@ -262,6 +270,18 @@ mod tests {
         assert_eq!(o.debug_server, Some(([0, 0, 0, 0], 1).into()));
         assert!(parse_str("run --flash f.bin --debug-server nope").is_err());
         assert!(parse_str("run --flash f.bin --paused").is_err(), "needs --debug-server");
+    }
+
+    #[test]
+    fn the_jit_is_on_for_debugging_unless_refused() {
+        let jit = |s: &str| match parse_str(s) {
+            Ok(Command::Run(o)) => o.jit,
+            other => panic!("{other:?}"),
+        };
+        assert!(!jit("run --flash f.bin"));
+        assert!(jit("run --flash f.bin --jit"));
+        assert!(jit("run --flash f.bin --debug-server 0"));
+        assert!(!jit("run --flash f.bin --debug-server 0 --no-jit"));
     }
 
     #[test]

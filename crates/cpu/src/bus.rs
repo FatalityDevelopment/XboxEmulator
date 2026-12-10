@@ -52,6 +52,15 @@ pub trait Bus {
         false
     }
 
+    /// After a device access in a block: whether the run must stop there,
+    /// because a device wants the run loop ([`Bus::needs_service`]) or an
+    /// interrupt is raised that the CPU would take (`interrupts`: IF is
+    /// set). One call, so the JIT pays one dispatch for it.
+    #[inline]
+    fn stop_after_device(&mut self, interrupts: bool) -> bool {
+        self.needs_service() || (interrupts && self.intr())
+    }
+
     /// Hands `f` each range of RAM (address, length) that devices wrote
     /// since the last call (DMA), so code there is compiled again.
     #[inline]

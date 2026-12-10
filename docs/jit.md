@@ -167,11 +167,32 @@ needs a change to `crates/gpu` and `crates/apu`.
 
 ## The debugger
 
-The JIT runs only from `Xbox::run`, `Cpu::run` and `Cpu::run_jit`.
-Anything that stops at instructions (`Xbox::run_until`, breakpoints,
-stepping) runs the interpreter, so the debugger keeps instruction
-precision. With `--jit` and the debug server, free-running slices use
-blocks and everything else is interpreted.
+The debugger works like Ps2Emulator's: it runs compiled blocks, and
+switches to the interpreter only while something needs every instruction
+(an armed breakpoint, a run-to target; memory watches, when they come).
+`Debugger::run` calls `Xbox::run` (blocks, when the JIT is on) when
+nothing is armed and `Xbox::run_until` (the interpreter, asking at each
+instruction) when something is; stepping is the interpreter's. The debug
+server turns the JIT on by default (`xbox run --debug-server … --no-jit`
+for the interpreter alone). The test
+`with_the_jit_breakpoints_stop_where_the_interpreter_does` in
+`crates/debug/tests/engine.rs` checks that breakpoints land exactly as
+without the JIT.
+
+## The interpreter's speed
+
+The JIT must not slow the interpreter down. Compiling the JIT's code for
+the console's own bus type (`Machine`) did, by about 8% on the boot: the
+interpreter for `Machine` is compiled in the same unit, and the extra
+instances changed how LLVM laid out its hot loop (forcing the bus methods
+inline did not help, nor did aligning branches for the JCC erratum).
+So the JIT reaches every bus through one type, `DynBus` (a `&mut dyn
+Bus`), and the interpreter's loops (`Xbox::run_until`, `Cpu::run`) are
+kept apart from the JIT's (`Xbox::run` with the JIT on, `Cpu::run_jit`).
+Measured as CPU time of the two binaries run side by side (to cancel the
+laptop's clock changes): interpreted boot 1.015× the pre-JIT build, bench
+0.98×; the JIT pays about 7% on the boot for the indirect calls (one per
+device access through a helper), which stage 2 can win back.
 
 ## Measurements (stage 1)
 
@@ -179,8 +200,8 @@ Measured on the owner's machine, release build, interleaved runs:
 - **`xbox bench`**: about 35 MIPS interpreted, 280 to 460 MIPS with
   `--jit`.
 - **First 95 ms of the real boot** (Complex 4627 BIOS, retail MCPX,
-  EEPROM, HDD): 2.7 to 2.8 s interpreted, 1.5 s with `--jit`. Text output
-  and screenshot are identical.
+  EEPROM, HDD): 2.4 to 2.8 s interpreted, 1.2 to 1.5 s with `--jit`. Text
+  output and screenshot are identical.
 - **First 400 ms**: 54.8 s interpreted, 24.3 s with `--jit`, identical.
 
 Most of the remaining boot time is not in compiled code:

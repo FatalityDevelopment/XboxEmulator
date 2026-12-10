@@ -156,3 +156,45 @@ fn registers_and_disassembly() {
     assert_eq!(texts, ["mov ax, 0x0", "inc ax", "inc ax", "jmp 0x3"]);
     assert_eq!((code[3].flow, code[3].target), (Flow::Jump, Some(3)));
 }
+
+/// A flat protected-mode loop in RAM at 0x1_0000 (inc eax; inc ebx; jmp
+/// back), with the JIT on or off.
+fn protected_loop(jit: bool) -> Xbox {
+    use xbox_cpu::{Seg, Segment, cr0, reg};
+    let mut x = Xbox::new(Machine::new(64, vec![0xF4; FLASH], None));
+    x.machine.ram_mut()[0x1_0000..0x1_0004].copy_from_slice(&[0x40, 0x43, 0xEB, 0xFC]);
+    x.cpu.set_cr0(cr0::PE);
+    x.cpu.set_segment(Seg::Cs, Segment::flat_code(8));
+    for seg in [Seg::Ds, Seg::Es, Seg::Ss, Seg::Fs, Seg::Gs] {
+        x.cpu.set_segment(seg, Segment::flat_data(0x10));
+    }
+    x.cpu.set_eip(0x1_0000);
+    x.cpu.set_reg(reg::ESP, 0x8000);
+    x.cpu.set_jit(jit);
+    x
+}
+
+#[test]
+fn with_the_jit_breakpoints_stop_where_the_interpreter_does() {
+    let stop = |jit: bool| {
+        let mut x = protected_loop(jit);
+        let mut d = Debugger::new();
+        // Free running: blocks compile and run.
+        d.run(&mut x, 100_000);
+        // Armed: the interpreter runs to the breakpoint.
+        let b = d.set_breakpoint(0x1_0001, false, 0, String::new());
+        d.run(&mut x, 100_000);
+        let p = d.paused().expect("paused").clone();
+        assert_eq!((p.reason, p.breakpoint, p.pc), (PauseReason::Breakpoint, Some(b.id), 0x1_0001));
+        // Disarmed, free again.
+        assert!(d.remove_breakpoint(b.id));
+        d.resume();
+        d.run(&mut x, 50_000);
+        (x.cpu.reg(0), x.cpu.reg(3), x.cycles(), x.cpu.eip(), x.cpu.jit_blocks())
+    };
+    let (interpreted, compiled) = (stop(false), stop(true));
+    let state = |s: (u32, u32, u64, u32, usize)| (s.0, s.1, s.2, s.3);
+    assert_eq!(state(interpreted), state(compiled));
+    assert!(compiled.4 > 0, "blocks ran");
+    assert_eq!(interpreted.4, 0);
+}

@@ -530,6 +530,72 @@ impl Bus for CodeBus<'_> {
     fn io_write32(&mut self, _port: u16, _value: u32) {}
 }
 
+/// Any bus, behind one type for the JIT (see [`Cpu::run_jit`]).
+pub(crate) struct DynBus<'a>(pub(crate) &'a mut dyn Bus);
+
+impl Bus for DynBus<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.0.read8(addr)
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.0.read16(addr)
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.0.read32(addr)
+    }
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.0.write8(addr, value);
+    }
+    fn write16(&mut self, addr: u32, value: u16) {
+        self.0.write16(addr, value);
+    }
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.0.write32(addr, value);
+    }
+    fn code(&mut self, addr: u32) -> Option<&[u8]> {
+        self.0.code(addr)
+    }
+    fn ram(&mut self) -> Option<&mut [u8]> {
+        self.0.ram()
+    }
+    fn set_now(&mut self, cycles: u64) {
+        self.0.set_now(cycles);
+    }
+    fn needs_service(&mut self) -> bool {
+        self.0.needs_service()
+    }
+    fn stop_after_device(&mut self, interrupts: bool) -> bool {
+        self.0.stop_after_device(interrupts)
+    }
+    fn device_writes(&mut self, f: &mut dyn FnMut(u32, u32)) {
+        self.0.device_writes(f);
+    }
+    fn io_read8(&mut self, port: u16) -> u8 {
+        self.0.io_read8(port)
+    }
+    fn io_read16(&mut self, port: u16) -> u16 {
+        self.0.io_read16(port)
+    }
+    fn io_read32(&mut self, port: u16) -> u32 {
+        self.0.io_read32(port)
+    }
+    fn io_write8(&mut self, port: u16, value: u8) {
+        self.0.io_write8(port, value);
+    }
+    fn io_write16(&mut self, port: u16, value: u16) {
+        self.0.io_write16(port, value);
+    }
+    fn io_write32(&mut self, port: u16, value: u32) {
+        self.0.io_write32(port, value);
+    }
+    fn intr(&mut self) -> bool {
+        self.0.intr()
+    }
+    fn acknowledge_interrupt(&mut self) -> u8 {
+        self.0.acknowledge_interrupt()
+    }
+}
+
 /// A bus that notes what the CPU does through it while blocks exist:
 /// writes to pages holding blocks, and any access outside RAM (a device).
 pub(crate) struct Watch<'a, B: Bus> {
@@ -541,6 +607,9 @@ pub(crate) struct Watch<'a, B: Bus> {
     device: bool,
     /// A page holding blocks was written.
     wrote_code: bool,
+    /// The time to tell the bus before the first device access, if not
+    /// told yet.
+    now: Option<u64>,
 }
 
 impl<'a, B: Bus> Watch<'a, B> {
@@ -550,26 +619,42 @@ impl<'a, B: Bus> Watch<'a, B> {
     /// loop's attention. Otherwise blocks go on, as the interpreter would
     /// have stepped on with nothing to do in between.
     fn must_stop(&mut self, if_set: bool) -> bool {
-        self.wrote_code
-            || (self.device && (self.bus.needs_service() || (if_set && self.bus.intr())))
+        self.wrote_code || (self.device && self.bus.stop_after_device(if_set))
     }
 
-    fn new(bus: &'a mut B, code: &'a [bool], ram_len: usize, stale: &'a mut Vec<u32>) -> Self {
+    /// A watching bus; `now`, if given, is told to the bus before the
+    /// first device access.
+    fn new(
+        bus: &'a mut B,
+        code: &'a [bool],
+        ram_len: usize,
+        stale: &'a mut Vec<u32>,
+        now: Option<u64>,
+    ) -> Self {
         let ram_len = u32::try_from(ram_len).unwrap_or(u32::MAX);
-        Self { bus, code, ram_len, stale, device: false, wrote_code: false }
+        Self { bus, code, ram_len, stale, device: false, wrote_code: false, now }
+    }
+
+    /// Before a device access.
+    #[inline]
+    fn device(&mut self) {
+        self.device = true;
+        if let Some(now) = self.now.take() {
+            self.bus.set_now(now);
+        }
     }
 
     #[inline]
     fn read(&mut self, addr: u32) {
         if addr >= self.ram_len {
-            self.device = true;
+            self.device();
         }
     }
 
     #[inline]
     fn write(&mut self, addr: u32) {
         if addr >= self.ram_len {
-            self.device = true;
+            self.device();
         } else if self.code.get((addr >> 12) as usize).copied().unwrap_or(false) {
             self.wrote_code = true;
             self.stale.push(addr >> 12);
@@ -624,28 +709,31 @@ impl<B: Bus> Bus for Watch<'_, B> {
     fn needs_service(&mut self) -> bool {
         self.bus.needs_service()
     }
+    fn stop_after_device(&mut self, interrupts: bool) -> bool {
+        self.bus.stop_after_device(interrupts)
+    }
     fn io_read8(&mut self, port: u16) -> u8 {
-        self.device = true;
+        self.device();
         self.bus.io_read8(port)
     }
     fn io_read16(&mut self, port: u16) -> u16 {
-        self.device = true;
+        self.device();
         self.bus.io_read16(port)
     }
     fn io_read32(&mut self, port: u16) -> u32 {
-        self.device = true;
+        self.device();
         self.bus.io_read32(port)
     }
     fn io_write8(&mut self, port: u16, value: u8) {
-        self.device = true;
+        self.device();
         self.bus.io_write8(port, value);
     }
     fn io_write16(&mut self, port: u16, value: u16) {
-        self.device = true;
+        self.device();
         self.bus.io_write16(port, value);
     }
     fn io_write32(&mut self, port: u16, value: u32) {
-        self.device = true;
+        self.device();
         self.bus.io_write32(port, value);
     }
     #[inline]
@@ -668,6 +756,9 @@ struct Ctx<'a, B: Bus> {
     ram_len: usize,
     /// The fault a helper met.
     fault: Option<Fault>,
+    /// The time of the instruction a helper is running, told to the bus
+    /// before a device access.
+    now: u64,
     /// The cycle count and budget when the run started.
     start_cycles: u64,
     budget: u64,
@@ -693,7 +784,7 @@ impl<B: Bus> Context for Ctx<'_, B> {
         // before its block, plus its index.
         let (index, count) = ((meta >> 8) & 0xFF, (meta >> 16) & 0xFF);
         let ran = self.budget - self.state[slot::BUDGET];
-        self.bus.set_now(self.start_cycles + ran - count + index);
+        self.now = self.start_cycles + ran - count + index;
         match helper as u32 {
             helper::LOAD => self.load(args[0] as u32, size_of(meta)),
             helper::STORE => self.store(args[0] as u32, size_of(meta), args[1] as u32),
@@ -714,7 +805,7 @@ fn size_of(meta: u64) -> Size {
 impl<B: Bus> Ctx<'_, B> {
     fn load(&mut self, linear: u32, size: Size) -> u64 {
         let (cpu, code, ram_len) = (&mut *self.cpu, self.code, self.ram_len);
-        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale);
+        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale, Some(self.now));
         match cpu.read_linear(&mut w, linear, size, false) {
             Ok(v) => {
                 let stop = w.must_stop(cpu.flags.other & eflags::IF != 0);
@@ -730,7 +821,7 @@ impl<B: Bus> Ctx<'_, B> {
 
     fn store(&mut self, linear: u32, size: Size, value: u32) -> u64 {
         let (cpu, code, ram_len) = (&mut *self.cpu, self.code, self.ram_len);
-        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale);
+        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale, Some(self.now));
         match cpu.write_linear(&mut w, linear, size, value, false) {
             Ok(()) => {
                 let stop = w.must_stop(cpu.flags.other & eflags::IF != 0);
@@ -754,7 +845,7 @@ impl<B: Bus> Ctx<'_, B> {
         load_flags(cpu, self.state);
         cpu.start_eip = insn.eip;
         let (code, ram_len) = (self.code, self.ram_len);
-        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale);
+        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale, Some(self.now));
         let result = if raw {
             // The whole interpreter, from the instruction's bytes, as a
             // step would (the fetch window is checked as there).
@@ -870,17 +961,43 @@ impl Cpu {
         self.jit.jit.as_ref().map(|j| j.stats)
     }
 
-    /// Runs compiled blocks for at most `budget` instructions, stopping
-    /// early where only the interpreter can go on (an instruction blocks
-    /// do not compile, a device access, a fault delivered, an interrupt
-    /// to take). Returns how many instructions ran (counting a faulting
-    /// one); 0 means the caller should [`Cpu::step`].
+    /// Runs compiled blocks for at most `budget` (at least 1)
+    /// instructions, stopping early where only the interpreter can go on
+    /// (an instruction blocks do not compile, a device access, a fault
+    /// delivered, an interrupt to take); where no block can run, steps the
+    /// interpreter once instead, as [`Cpu::step`]. Returns how many steps
+    /// that was (a faulting instruction counts, as in the interpreter).
+    /// With the JIT off, it is one [`Cpu::step`].
     ///
     /// # Errors
     ///
-    /// As [`Cpu::step`], for a fault in a block.
-    #[inline(never)]
+    /// As [`Cpu::step`].
     pub fn run_jit<B: Bus>(&mut self, bus: &mut B, budget: u64) -> Result<u64, CpuError> {
+        // The JIT sees every bus through one type: its code is compiled
+        // once, and the interpreter's code for `B` is left as it was.
+        self.run_jit_dyn(&mut DynBus(bus), budget)
+    }
+
+    /// [`Cpu::run_jit`] on any bus.
+    #[inline(never)]
+    fn run_jit_dyn(&mut self, bus: &mut DynBus<'_>, budget: u64) -> Result<u64, CpuError> {
+        let ran = self.run_blocks(bus, budget)?;
+        if ran > 0 {
+            return Ok(ran);
+        }
+        // The interpreter, watched while blocks exist (not `step`, so the
+        // interpreter's own loop stays its only caller and keeps it
+        // inline).
+        if self.jit.jit.is_some() {
+            self.step_watched(bus)?;
+        } else {
+            self.step_inner(bus)?;
+        }
+        Ok(1)
+    }
+
+    /// The blocks of [`Cpu::run_jit`]; 0 when none could run.
+    fn run_blocks<B: Bus>(&mut self, bus: &mut B, budget: u64) -> Result<u64, CpuError> {
         if !self.jit.enabled || budget == 0 {
             return Ok(0);
         }
@@ -1014,6 +1131,7 @@ impl Cpu {
                 ram_len,
                 fault: None,
                 start_cycles,
+                now: start_cycles,
                 budget: left,
             };
             let result = arena.run(id, &mut ctx);
@@ -1095,7 +1213,7 @@ impl Cpu {
         let result = match fault {
             Fault::Exception(vector, code) => {
                 let Jit { code: pages, stale, ram_len, .. } = jit;
-                let mut w = Watch::new(bus, pages, *ram_len, stale);
+                let mut w = Watch::new(bus, pages, *ram_len, stale, Some(self.cycles));
                 self.deliver_event(&mut w, vector, code, crate::cpu::Event::Fault)
             }
             Fault::Unimplemented(what) => Err(CpuError::Unimplemented { eip: self.eip, what }),
@@ -1106,12 +1224,13 @@ impl Cpu {
 
     /// [`Cpu::step`] with the JIT's caches present: the bus is watched for
     /// writes to code.
-    pub(crate) fn step_watched<B: Bus>(&mut self, bus: &mut B) -> Result<(), CpuError> {
+    #[inline(never)]
+    pub(crate) fn step_watched(&mut self, bus: &mut DynBus<'_>) -> Result<(), CpuError> {
         let Some(mut jit) = self.jit.jit.take() else { return self.step_inner(bus) };
         jit.stats.interpreted += 1;
         let result = {
             let Jit { code, stale, ram_len, .. } = &mut *jit;
-            let mut w = Watch::new(bus, code, *ram_len, stale);
+            let mut w = Watch::new(bus, code, *ram_len, stale, None);
             self.step_inner(&mut w)
         };
         jit.apply_stale();

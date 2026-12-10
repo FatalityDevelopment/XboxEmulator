@@ -416,7 +416,7 @@ impl Cpu {
     /// [`CpuError::TripleFault`].
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Result<(), CpuError> {
         if self.jit.jit.is_some() {
-            return self.step_watched(bus);
+            return self.step_watched(&mut crate::jit::DynBus(bus));
         }
         self.step_inner(bus)
     }
@@ -471,18 +471,28 @@ impl Cpu {
     ///
     /// As [`Cpu::step`].
     pub fn run<B: Bus>(&mut self, bus: &mut B, instructions: u64) -> Result<u64, CpuError> {
+        if self.jit.enabled {
+            return self.run_with_jit(bus, instructions);
+        }
+        for done in 0..instructions {
+            if self.halted && !(self.flags.other & eflags::IF != 0 && bus.intr()) {
+                return Ok(done);
+            }
+            self.step(bus)?;
+        }
+        Ok(instructions)
+    }
+
+    /// [`Cpu::run`] with the JIT on (apart, so the interpreter's loop stays
+    /// as tight as it was).
+    #[inline(never)]
+    fn run_with_jit<B: Bus>(&mut self, bus: &mut B, instructions: u64) -> Result<u64, CpuError> {
         let mut done = 0;
         while done < instructions {
             if self.halted && !(self.flags.other & eflags::IF != 0 && bus.intr()) {
                 return Ok(done);
             }
-            let ran = self.run_jit(bus, instructions - done)?;
-            if ran == 0 {
-                self.step(bus)?;
-                done += 1;
-            } else {
-                done += ran;
-            }
+            done += self.run_jit(bus, instructions - done)?;
         }
         Ok(done)
     }
