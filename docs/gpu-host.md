@@ -156,7 +156,7 @@ software renderer stays exact for tests.
 
 | Stage | Content | Expected result |
 |---|---|---|
-| **W1** | `--window` in the frontend (`minifb`): the scanned-out picture live, F-keys for screenshots and save states (as Ps2Emulator); runs until closed, alone or with `--debug-server` | Watch the boot outside Studio. Independent of the renderer, so it can come first |
+| **W1** (done) | `--window` in the frontend (`minifb`): the scanned-out picture live, paced to real time, F1/F3 save and load state (as Ps2Emulator); runs until closed, alone or with `--debug-server` | Watch the boot outside Studio. Independent of the renderer, so it can come first |
 | **G0** | Renderer boundary in `crates/gpu` (software behind the trait, no behaviour change); `crates/render` with `vk.rs` (device, memory, images, submissions) loaded at run time; `--renderer` | Identical output; the cut and the unsafe module in place |
 | **G1** | Surface cache with download at sync points; clears; fixed-function untextured triangles; depth, culling, blending, masks; fallback for the rest | Simple scenes on the GPU, the rest still correct |
 | **G2** | Textures (decode, upload, cache, samplers, mipmaps); render to texture | Most of the boot animation's draws on the GPU |

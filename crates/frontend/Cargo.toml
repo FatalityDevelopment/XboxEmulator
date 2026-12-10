@@ -13,6 +13,7 @@ xbox-debug-server = { path = "../debug-server" }
 xbox-disc = { path = "../disc" }
 xbox-system = { path = "../system" }
 xbox-xbe = { path = "../xbe" }
+minifb = "0.29"
 
 [lints]
 workspace = true

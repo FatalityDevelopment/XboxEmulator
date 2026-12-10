@@ -35,7 +35,8 @@ An original Xbox emulator written in Rust. The crates (see
   lines, cube maps and shadow maps, a pixel history and a vertex program
   disassembler for debugging, and big draws shaded on all cores (rayon);
   later the remaining texture shader modes. The picture goes to Code
-  Designer Studio over the debug protocol: no window for now.
+  Designer Studio over the debug protocol (headless), or to a window with
+  `xbox run --window`; a Vulkan renderer is planned (`docs/gpu-host.md`).
 - `crates/apu` ✱ — `xbox-apu`: the MCPX APU at `0xFE80_0000` (IRQ 5) and
   the AC'97 controller at `0xFEC0_0000`: the voice processor's front end
   (PIO methods, voice structures and lists in RAM, voice on/off/pause,
@@ -61,7 +62,8 @@ An original Xbox emulator written in Rust. The crates (see
   emulation thread, as in NdsEmulator. Code Designer Studio drives it
   through its `packs/xbox` pack (see `docs/codedesigner-plugin.md`).
 - `crates/mcp` — `xbox-mcp`: the MCP server, a client of the debug server.
-- `crates/frontend` ✱ — the `xbox` CLI (`info`, `run`, `disasm`, `bench`).
+- `crates/frontend` ✱ — the `xbox` CLI (`info`, `run`, `disasm`, `bench`);
+  `run --window` shows the picture live (`minifb`, as in Ps2Emulator).
 
 No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide), with
 one exception the owner approved: `crates/jit`, and inside it only
@@ -126,6 +128,7 @@ cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or 
 cargo run --release -p xbox -- bench [--millions N] [--jit] # CPU speed in MIPS (--jit: compiled blocks)
 cargo run --release -p xbox -- run --flash flash.bin ... --jit   # the same boot with the JIT (spin loops skip time)
 cargo run --release -p xbox -- run --flash flash.bin ... --jit --no-idle-skip   # JIT, instruction for instruction the interpreter's
+cargo run --release -p xbox -- run --flash flash.bin ... --jit --window   # the picture live in a window until closed (F1/F3 save/load state, Escape quits); also with --debug-server
 cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed
 python tools/testflash/build.py                            # rebuild tests/flash/demo.bin (our own demo flash: draws a moving pattern)
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched

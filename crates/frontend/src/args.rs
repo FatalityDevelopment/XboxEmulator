@@ -44,10 +44,15 @@ usage:
            [--hdd <disk.img|disk.qcow2> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
            [--load-state in.xst] [--save-state out.xst] [--jit | --no-jit]
-           [--no-idle-skip]
+           [--no-idle-skip] [--window]
            [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
-                    boot from the reset vector for N ms (default 100) and
-                    print the CPU state, POST codes and unhandled accesses;
+                    boot from the reset vector for N ms (default 100, with
+                    --window until the window closes) and print the CPU
+                    state, POST codes and unhandled accesses; --window
+                    shows the picture live, at most at a real console's
+                    speed (F1 saves to the --save-state file, default
+                    xbox.xst, F3 loads it; Escape quits), also with
+                    --debug-server;
                     with --debug-server, run until stopped under a Console
                     Debug Protocol server (port 0 picks one; --port-file
                     writes it as JSON; --paused waits at the reset vector);
@@ -97,7 +102,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 dvd: None,
                 screenshot: None,
                 ram: 64,
-                ms: 100,
+                ms: None,
                 debug_server: None,
                 port_file: None,
                 paused: false,
@@ -105,6 +110,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 save_state: None,
                 jit: false,
                 idle_skip: true,
+                window: false,
             };
             let mut jit = None;
             while let Some(arg) = args.next() {
@@ -125,6 +131,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--jit" => jit = Some(true),
                     "--no-jit" => jit = Some(false),
                     "--no-idle-skip" => o.idle_skip = false,
+                    "--window" => o.window = true,
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,
@@ -134,7 +141,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     }
                     "--ms" => {
                         let v = value()?;
-                        o.ms = v.parse().map_err(|_| format!("bad --ms {v}"))?;
+                        o.ms = Some(v.parse().map_err(|_| format!("bad --ms {v}"))?);
                     }
                     _ => return Err(format!("unexpected argument {arg}")),
                 }
@@ -147,6 +154,9 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             o.jit = jit.unwrap_or(o.debug_server.is_some());
             if o.debug_server.is_none() && (o.port_file.is_some() || o.paused) {
                 return Err("--port-file and --paused need --debug-server".into());
+            }
+            if o.debug_server.is_some() && o.ms.is_some() {
+                return Err("--ms is for a timed run (the debug server runs until stopped)".into());
             }
             if o.debug_server.is_some() && o.save_state.is_some() {
                 return Err("--save-state is for a timed run (with --debug-server, use the                             debugger's State service)"
@@ -254,11 +264,16 @@ mod tests {
             panic!("not parsed");
         };
         assert_eq!(
-            (o.flash.as_str(), o.mcpx.as_deref(), o.ram, o.ms),
-            ("f.bin", Some("m.bin"), 64, 5)
+            (o.flash.as_str(), o.mcpx.as_deref(), o.ram, o.ms, o.window),
+            ("f.bin", Some("m.bin"), 64, Some(5), false)
         );
         assert!(parse_str("run").is_err());
         assert!(parse_str("run --flash f.bin --ram 32").is_err());
+        let Ok(Command::Run(o)) = parse_str("run --flash f.bin --window --debug-server 0") else {
+            panic!("not parsed");
+        };
+        assert!(o.window && o.debug_server.is_some() && o.ms.is_none());
+        assert!(parse_str("run --flash f.bin --debug-server 0 --ms 5").is_err());
     }
 
     #[test]

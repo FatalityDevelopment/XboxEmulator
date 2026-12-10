@@ -1,0 +1,265 @@
+//! `--window`: the console's picture, live.
+//!
+//! The console runs on a worker thread, one video frame at a time, alone
+//! or under the debug server. After each frame it offers the scanned-out
+//! picture to the window, which lives on the main thread (Windows delivers
+//! a window's messages to the thread that made it). Pictures are offered
+//! with `try_send`, so emulation never waits for the window and the window
+//! never waits for a slow emulator.
+//!
+//! Emulation is paced to a real console: a frame that finishes early
+//! waits for its time, and one that finishes late does not make the next
+//! ones hurry. The title shows frames per second, the speed relative to a
+//! real console and EIP. Escape or closing the window stops the console.
+//!
+//! F1 saves the whole console to the save state file and F3 loads it; the
+//! worker does it between frames.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
+use xbox_debug_server::Session;
+use xbox_system::{FRAME_CYCLES, Xbox};
+
+/// The window's size before the console sets a display mode.
+const WIDTH: usize = 640;
+const HEIGHT: usize = 480;
+/// A real console's frame rate (NTSC), for pacing and the speed figure.
+const FRAMES_PER_SECOND: f64 = 60.0;
+/// How often the title's figures refresh.
+const TITLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// What the window asks the worker to do with the save state file (F1 and
+/// F3), in a shared [`AtomicU8`].
+mod request {
+    pub(super) const NONE: u8 = 0;
+    pub(super) const SAVE: u8 = 1;
+    pub(super) const LOAD: u8 = 2;
+}
+
+/// What runs: the console alone, or under the debug server.
+pub(crate) enum Console {
+    /// Alone.
+    Plain(Box<Xbox>),
+    /// Under the debug server.
+    Debugged(Box<Session>),
+}
+
+impl Console {
+    fn xbox(&self) -> &Xbox {
+        match self {
+            Self::Plain(x) => x,
+            Self::Debugged(s) => &s.machine.xbox,
+        }
+    }
+
+    fn xbox_mut(&mut self) -> &mut Xbox {
+        match self {
+            Self::Plain(x) => x,
+            Self::Debugged(s) => &mut s.machine.xbox,
+        }
+    }
+}
+
+/// What the worker reports after each frame.
+struct Update {
+    /// The scanned-out picture, as `0RGB` words, if the display is on.
+    picture: Option<Image>,
+    frames: u64,
+    eip: u32,
+}
+
+struct Image {
+    width: usize,
+    height: usize,
+    pixels: Vec<u32>,
+}
+
+/// The console after the window closed, and how the run ended.
+pub(crate) struct Outcome {
+    pub(crate) console: Console,
+    pub(crate) result: Result<(), String>,
+}
+
+/// Runs `console` (for `cycles`, or until the window closes) while
+/// showing its picture in a window. F1 and F3 save to and load from
+/// `state`.
+pub(crate) fn run(
+    console: Console,
+    cycles: Option<u64>,
+    state: PathBuf,
+) -> Result<Outcome, String> {
+    let options = WindowOptions {
+        resize: true,
+        scale_mode: ScaleMode::AspectRatioStretch,
+        ..Default::default()
+    };
+    let mut window = Window::new("xbox", WIDTH, HEIGHT, options)
+        .map_err(|e| format!("cannot open a window: {e}"))?;
+    window.set_target_fps(60);
+    println!("save state: F1 saves, F3 loads ({}); Escape quits", state.display());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let requested = Arc::new(AtomicU8::new(request::NONE));
+    let (sender, receiver) = sync_channel(1);
+    let worker = {
+        let worker =
+            Worker { stop: Arc::clone(&stop), request: Arc::clone(&requested), state, sender };
+        thread::Builder::new()
+            .name("console".into())
+            .spawn(move || emulate(console, cycles, &worker))
+            .map_err(|e| format!("cannot start the console's thread: {e}"))?
+    };
+    let shown = show(&mut window, &requested, &receiver, &worker);
+    stop.store(true, Ordering::Relaxed);
+    let outcome = worker.join().map_err(|_| "the console's thread panicked".to_string())?;
+    shown.map(|()| outcome)
+}
+
+/// Presents pictures until the window closes, Escape is pressed or the
+/// worker finishes.
+fn show(
+    window: &mut Window,
+    requested: &AtomicU8,
+    receiver: &Receiver<Update>,
+    worker: &thread::JoinHandle<Outcome>,
+) -> Result<(), String> {
+    let mut image = Image { width: WIDTH, height: HEIGHT, pixels: vec![0; WIDTH * HEIGHT] };
+    let mut last_title = Instant::now();
+    let mut last_frames = None;
+    loop {
+        if !window.is_open() || window.is_key_down(Key::Escape) || worker.is_finished() {
+            return Ok(());
+        }
+        if window.is_key_pressed(Key::F1, KeyRepeat::No) {
+            requested.store(request::SAVE, Ordering::Relaxed);
+        } else if window.is_key_pressed(Key::F3, KeyRepeat::No) {
+            requested.store(request::LOAD, Ordering::Relaxed);
+        }
+        if let Some(update) = receiver.try_iter().last() {
+            if let Some(picture) = update.picture {
+                image = picture;
+            }
+            let since = last_title.elapsed();
+            let frames = *last_frames.get_or_insert(update.frames);
+            if since >= TITLE_INTERVAL {
+                let rate = update.frames.saturating_sub(frames) as f64 / since.as_secs_f64();
+                window.set_title(&format!(
+                    "xbox | {rate:.1} fps ({:.0}% speed) | eip {:08x}",
+                    100.0 * rate / FRAMES_PER_SECOND,
+                    update.eip
+                ));
+                (last_title, last_frames) = (Instant::now(), Some(update.frames));
+            }
+        }
+        window
+            .update_with_buffer(&image.pixels, image.width, image.height)
+            .map_err(|e| format!("cannot draw the window: {e}"))?;
+    }
+}
+
+/// What the worker shares with the window.
+struct Worker {
+    stop: Arc<AtomicBool>,
+    /// A [`request`] from the window.
+    request: Arc<AtomicU8>,
+    /// The save state file.
+    state: PathBuf,
+    sender: SyncSender<Update>,
+}
+
+/// The worker: runs a frame at a time, no faster than a real console,
+/// until `cycles` (if given), an error, the console switching off, or
+/// `stop`.
+fn emulate(mut console: Console, cycles: Option<u64>, worker: &Worker) -> Outcome {
+    let frame_time = Duration::from_secs_f64(1.0 / FRAMES_PER_SECOND);
+    let end = cycles.map(|c| console.xbox().cycles().saturating_add(c));
+    let mut due = Instant::now();
+    let mut shown = console.xbox().frames();
+    let mut result = Ok(());
+    while !worker.stop.load(Ordering::Relaxed) {
+        match worker.request.swap(request::NONE, Ordering::Relaxed) {
+            request::SAVE => report(save(console.xbox(), &worker.state)),
+            request::LOAD => {
+                report(load(console.xbox_mut(), &worker.state));
+                // The loaded console's time starts now.
+                due = Instant::now();
+            }
+            _ => {}
+        }
+        match &mut console {
+            Console::Plain(x) => {
+                let now = x.cycles();
+                let slice = end.map_or(FRAME_CYCLES, |end| FRAME_CYCLES.min(end - now));
+                result = x.run(slice).map_err(|e| e.to_string());
+                if result.is_err() || x.powered_off() || end.is_some_and(|end| x.cycles() >= end) {
+                    break;
+                }
+            }
+            Console::Debugged(session) => session.tick(),
+        }
+        let x = console.xbox();
+        if x.frames() == shown {
+            continue;
+        }
+        shown = x.frames();
+        let picture = x.machine.gpu.picture(x.machine.ram()).map(|p| Image {
+            width: p.width as usize,
+            height: p.height as usize,
+            pixels: words(&p.rgb),
+        });
+        let update = Update { picture, frames: shown, eip: x.cpu.eip() };
+        // A full channel means the window has not shown the last picture
+        // yet: drop this one rather than wait.
+        let _ = worker.sender.try_send(update);
+        due += frame_time;
+        let now = Instant::now();
+        match due.checked_duration_since(now) {
+            Some(early) => thread::sleep(early),
+            None => due = now,
+        }
+    }
+    Outcome { console, result }
+}
+
+/// RGB bytes as the window's `0RGB` words.
+fn words(rgb: &[u8]) -> Vec<u32> {
+    rgb.chunks_exact(3).map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect()
+}
+
+fn save(x: &Xbox, path: &PathBuf) -> Result<String, String> {
+    std::fs::write(path, x.save_state())
+        .map(|()| format!("saved the console to {}", path.display()))
+        .map_err(|e| format!("writing {}: {e}", path.display()))
+}
+
+fn load(x: &mut Xbox, path: &PathBuf) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+    x.load_state(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(format!("loaded the console from {}", path.display()))
+}
+
+/// Prints how a save or load went.
+fn report(outcome: Result<String, String>) {
+    match outcome {
+        Ok(message) => println!("{message}"),
+        Err(message) => eprintln!("save state: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn pictures_become_0rgb_words() {
+        assert_eq!(super::words(&[0x12, 0x34, 0x56, 0xFF, 0, 0x80]), [0x0012_3456, 0x00FF_0080]);
+    }
+}
