@@ -126,6 +126,38 @@ pub struct Cpu {
     pub(crate) start_eip: u32,
     start_esp: u32,
     start_flags: Flags,
+    /// Where instruction bytes come from without a limit check or a TLB
+    /// lookup (see [`FetchWindow`]).
+    pub(crate) fetch: FetchWindow,
+}
+
+/// A run of EIPs that are inside the code segment's limit and map, through
+/// one page, to physical memory: fetching from them is one compare and an
+/// add. It caches the mapping, never the bytes (self-modifying code needs
+/// no care). It is good while the code segment, the privilege level and
+/// the TLB stay as they were when it was made; [`Cpu::step`] checks that
+/// once per instruction (nothing an instruction does can change them
+/// before its last byte is fetched).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct FetchWindow {
+    /// The first EIP.
+    pub(crate) start: u32,
+    /// How many EIPs from `start` (0: empty).
+    pub(crate) len: u32,
+    /// Physical address minus EIP.
+    pub(crate) delta: u32,
+    /// What the window was made under.
+    pub(crate) key: CodeKey,
+}
+
+/// What a [`FetchWindow`] depends on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CodeKey {
+    base: u32,
+    limit: u32,
+    big: bool,
+    cpl: u8,
+    tlb: u32,
 }
 
 impl Default for Cpu {
@@ -166,6 +198,7 @@ impl Cpu {
             start_eip: 0,
             start_esp: 0,
             start_flags: Flags::new(),
+            fetch: FetchWindow::default(),
         };
         cpu.reset();
         cpu
@@ -390,6 +423,9 @@ impl Cpu {
         self.start_eip = self.eip;
         self.start_esp = self.regs[reg::ESP];
         self.start_flags = self.flags;
+        if self.fetch.key != self.code_key() {
+            self.fetch.len = 0;
+        }
         let trap = self.flags.other & eflags::TF != 0;
         let result = self.execute(bus);
         self.cycles += 1;
@@ -424,6 +460,19 @@ impl Cpu {
             self.step(bus)?;
         }
         Ok(instructions)
+    }
+
+    /// What fetching depends on now (see [`FetchWindow`]).
+    #[inline]
+    pub(crate) fn code_key(&self) -> CodeKey {
+        let cs = &self.segs[Seg::Cs as usize];
+        CodeKey {
+            base: cs.base,
+            limit: cs.limit,
+            big: cs.big,
+            cpl: self.cpl,
+            tlb: self.tlb.generation,
+        }
     }
 
     /// Puts EIP, ESP and EFLAGS back as they were before the instruction.

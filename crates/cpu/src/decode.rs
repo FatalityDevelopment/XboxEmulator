@@ -2,6 +2,7 @@
 //!
 //! Reference: Intel SDM volume 2, "Instruction Format".
 
+use crate::cpu::FetchWindow;
 use crate::error::{Result, gp};
 use crate::segment::Seg;
 use crate::{Bus, Cpu, reg};
@@ -130,14 +131,38 @@ impl Cpu {
     }
 
     /// The byte at CS:EIP, without consuming it.
+    #[inline]
     pub(crate) fn peek8<B: Bus>(&mut self, bus: &mut B) -> Result<u8> {
+        if self.eip.wrapping_sub(self.fetch.start) < self.fetch.len {
+            return Ok(bus.read8(self.eip.wrapping_add(self.fetch.delta)));
+        }
+        self.peek8_slow(bus)
+    }
+
+    /// [`Cpu::peek8`] outside the fetch window: the limit check and the
+    /// translation, then a new window around EIP — the rest of its page
+    /// before and after, within the limit (and 64 KiB for a 16-bit code
+    /// segment).
+    #[inline(never)]
+    fn peek8_slow<B: Bus>(&mut self, bus: &mut B) -> Result<u8> {
         let cs = &self.segs[Seg::Cs as usize];
-        if self.eip > cs.limit {
+        let (base, limit, big) = (cs.base, cs.limit, cs.big);
+        if self.eip > limit {
             return gp(0);
         }
-        let linear = cs.base.wrapping_add(self.eip);
+        let linear = base.wrapping_add(self.eip);
         let user = self.cpl == 3;
         let phys = self.translate(bus, linear, false, user)?;
+        let offset = linear & 0xFFF;
+        let start = self.eip - offset.min(self.eip);
+        let last = u64::from(self.eip) + u64::from(0xFFF - offset);
+        let last = last.min(u64::from(limit)).min(if big { u64::from(u32::MAX) } else { 0xFFFF });
+        self.fetch = FetchWindow {
+            start,
+            len: (last - u64::from(start) + 1).min(u64::from(u32::MAX)) as u32,
+            delta: phys.wrapping_sub(self.eip),
+            key: self.code_key(),
+        };
         Ok(bus.read8(phys))
     }
 

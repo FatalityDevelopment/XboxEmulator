@@ -320,3 +320,47 @@ fn privileged_instructions_fault_outside_ring_0() {
     assert!(cpu.step(&mut bus).is_err(), "delivering to ring 0 from ring 3 is unimplemented");
     assert_eq!(cpu.eip(), CODE);
 }
+
+#[test]
+fn code_that_patches_its_next_instruction_runs_the_patch() {
+    let (mut cpu, mut bus) = pm(&[
+        &[0xc6, 0x05, 0x07, 0x10, 0x00, 0x00, 0x40], // mov byte ptr [0x1007], 0x40 (inc eax)
+        &[0x41],                                     // inc ecx, until patched
+    ]);
+    run(&mut cpu, &mut bus, 2);
+    assert_eq!(cpu.reg(reg::EAX), 1, "the patched byte ran");
+    assert_eq!(cpu.reg(reg::ECX), 0);
+}
+
+#[test]
+fn a_new_page_directory_remaps_the_running_code() {
+    // Code at linear 0x400000: "mov cr3, ebx", then at 0x400003 "inc ecx"
+    // through the first directory, "inc eax" through the second.
+    const DIR2: u32 = 0x10_3000;
+    const TABLE2: u32 = 0x10_2000;
+    let (mut cpu, mut bus) = paged(&[]);
+    bus.load(DATA, &[0x0f, 0x22, 0xdb, 0x41]); // mov cr3, ebx; inc ecx
+    bus.load(DATA + 0x2003, &[0x40]); // inc eax
+    bus.set_dword(DIR2, 0x83);
+    bus.set_dword(DIR2 + 4, TABLE2 | 0x03);
+    bus.set_dword(TABLE2, (DATA + 0x2000) | 0x03);
+    cpu.set_eip(0x40_0000);
+    cpu.set_reg(reg::EBX, DIR2);
+    run(&mut cpu, &mut bus, 2);
+    assert_eq!(cpu.reg(reg::EAX), 1, "fetched through the new mapping");
+    assert_eq!(cpu.reg(reg::ECX), 0);
+}
+
+#[test]
+fn a_far_jump_to_another_code_base_fetches_from_it() {
+    // CS base 0 → 0x800, landing at offset 0x1005: inside the old base's
+    // run of offsets 0x1000–0x1FFF, but linear 0x1805.
+    let (mut cpu, mut bus) = real(&[
+        &[0xea, 0x05, 0x10, 0x80, 0x00], // jmp 0x80:0x1005
+        &[0x41, 0x41],                   // inc cx; inc cx — offset 0x1005 of the old base
+    ]);
+    bus.load(0x1805, &[0x40, 0x40]); // inc ax; inc ax
+    run(&mut cpu, &mut bus, 3);
+    assert_eq!(cpu.reg(reg::EAX) & 0xFFFF, 2);
+    assert_eq!(cpu.reg(reg::ECX) & 0xFFFF, 0);
+}

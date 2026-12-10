@@ -54,15 +54,19 @@ struct TlbEntry {
 #[derive(Debug, Clone)]
 pub(crate) struct Tlb {
     entries: Box<[TlbEntry]>,
+    /// Counts flushes and invalidations: translations cached elsewhere
+    /// (the fetch window) are good while it stays the same.
+    pub(crate) generation: u32,
 }
 
 impl Tlb {
     pub(crate) fn new() -> Self {
-        Self { entries: vec![TlbEntry::default(); TLB_SIZE].into_boxed_slice() }
+        Self { entries: vec![TlbEntry::default(); TLB_SIZE].into_boxed_slice(), generation: 0 }
     }
 
     /// Drops every entry, or every non-global one.
     pub(crate) fn flush(&mut self, keep_global: bool) {
+        self.generation = self.generation.wrapping_add(1);
         for e in self.entries.iter_mut() {
             if !keep_global || e.rights & right::GLOBAL == 0 {
                 e.tag = 0;
@@ -72,6 +76,7 @@ impl Tlb {
 
     /// Drops the entry for one linear address (INVLPG).
     pub(crate) fn invalidate(&mut self, linear: u32) {
+        self.generation = self.generation.wrapping_add(1);
         let e = &mut self.entries[index(linear)];
         if e.tag == (linear & !0xFFF) | VALID {
             e.tag = 0;
