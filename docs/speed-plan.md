@@ -38,6 +38,8 @@ reaches full speed while the NV2A is rendered in software.
 
 ## Track A: the GPU on the host GPU (the bigger win)
 
+The detailed plan is `docs/gpu-host.md`.
+
 Render the NV2A's draws with the PC's graphics card, as xemu does (it uses
 OpenGL; Vulkan is the modern choice), keeping today's software renderer
 as the reference for tests, the way the interpreter is for the CPU.
