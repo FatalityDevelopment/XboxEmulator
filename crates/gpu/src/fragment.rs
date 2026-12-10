@@ -142,6 +142,26 @@ impl Fragment {
     /// Runs the tests for a fragment of colour `src` (RGBA) at depth `z`
     /// against the buffer's `depth` and `stencil` (when there is a zeta
     /// surface).
+    /// Whether the fragment fails the stencil or depth test, decided
+    /// before its colour exists — `None` when that cannot be decided early:
+    /// the alpha test comes first and, with the stencil test on, a fragment
+    /// it rejects must leave the stencil alone. A failed fragment can skip
+    /// texturing and the combiners; [`Self::test`] with any colour then
+    /// gives its stencil update.
+    pub(crate) fn fails_early(&self, z: u32, zeta: Option<(u32, u32)>) -> Option<bool> {
+        if self.alpha_test && self.stencil_test {
+            return None;
+        }
+        let Some((depth, stencil)) = zeta else { return Some(false) };
+        let stencil_fails = self.stencil_test
+            && !compare(
+                self.stencil_func,
+                self.stencil_ref & self.stencil_mask,
+                stencil & self.stencil_mask,
+            );
+        Some(stencil_fails || (self.depth_test && !compare(self.depth_func, z, depth)))
+    }
+
     pub(crate) fn test(&self, src: [f32; 4], z: u32, zeta: Option<(u32, u32)>) -> Outcome {
         let mut out = Outcome { stencil: None, depth: None, color: None };
         if self.alpha_test {
@@ -257,5 +277,26 @@ mod tests {
         f.method(0x0368, 0xAB);
         assert_eq!(f.stencil_op(0x1E01, 0x50), 0x5B, "replace through mask 0x0F");
         assert_eq!(f.stencil_op(0x1E02, 0x5F), 0x50, "only the masked bits of 0x60 are written");
+    }
+
+    #[test]
+    fn hidden_fragments_are_found_before_shading_when_that_is_exact() {
+        let mut f = Fragment::default();
+        f.method(0x030C, 1);
+        f.method(0x0354, 0x201); // LESS
+        let zeta = Some((100, 0));
+        assert_eq!(f.fails_early(150, zeta), Some(true), "behind");
+        assert_eq!(f.fails_early(50, zeta), Some(false), "in front");
+        // The alpha test alone does not stop it: no stencil to protect.
+        f.method(0x0300, 1);
+        assert_eq!(f.fails_early(150, zeta), Some(true));
+        // With the stencil test too, an alpha-rejected fragment must leave
+        // the stencil alone: only the full test decides.
+        f.method(0x032C, 1);
+        assert_eq!(f.fails_early(150, zeta), None);
+        // Without the alpha test, the stencil test decides early as well.
+        f.method(0x0300, 0);
+        f.method(0x0364, 0x200); // NEVER
+        assert_eq!(f.fails_early(50, zeta), Some(true), "stencil fails");
     }
 }

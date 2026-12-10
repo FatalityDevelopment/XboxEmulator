@@ -19,8 +19,9 @@
 //! | A0X | 3, 1, 1 | constant reads are relative to a0.x |
 //! | FINAL | 3, 0, 1 | the last instruction |
 //!
-//! Muxes: 1 a temporary, 2 an input, 3 a constant. When both units write
-//! temporaries, the ILU's result goes to R1. R12 reads as oPos. Output
+//! Muxes: 1 a temporary, 2 an input, 3 a constant. When the ILU is paired
+//! with a MAC operation (any but NOP, even one that writes only an output),
+//! the ILU's temporary write goes to R1. R12 reads as oPos. Output
 //! addresses match the attribute slots: 0 oPos, 3 oD0, 4 oD1, 5 oFog,
 //! 6 oPts, 7 oB0, 8 oB1, 9–12 oT0–oT3.
 //!
@@ -241,7 +242,7 @@ impl VertexProgram {
                 }
             }
             if ilu != 0 && ilu_mask != 0 {
-                let target = if mac != 0 && mac_mask != 0 { 1 } else { out_r };
+                let target = if mac != 0 { 1 } else { out_r };
                 if target == 12 {
                     write(&mut out[0], ilu_mask, ilu_result);
                 } else if let Some(t) = r.get_mut(target) {
@@ -313,6 +314,122 @@ impl VertexProgram {
             _ => [0.0; 4],
         }
     }
+}
+
+/// Disassembles vertex program microcode, one line per instruction: the
+/// MAC operation, then the paired ILU one after "+", each with its
+/// destinations (temporaries, an output `o[n]` or a constant write `c[n]`)
+/// and sources (`R`, `v`, `c`, `c[a0.x+n]`, negation and swizzles).
+#[must_use]
+pub fn disassemble(code: &[[u32; 4]]) -> Vec<String> {
+    const MAC: [&str; 14] = [
+        "NOP", "MOV", "MUL", "ADD", "MAD", "DP3", "DPH", "DP4", "DST", "MIN", "MAX", "SLT", "SGE",
+        "ARL",
+    ];
+    const ILU: [&str; 8] = ["NOP", "MOV", "RCP", "RCC", "RSQ", "EXP", "LOG", "LIT"];
+    const OUT: [&str; 13] = [
+        "oPos", "o1", "o2", "oD0", "oD1", "oFog", "oPts", "oB0", "oB1", "oT0", "oT1", "oT2", "oT3",
+    ];
+    let mask = |m: u32| -> String {
+        if m == 0xF {
+            return String::new();
+        }
+        let s: String =
+            "xyzw".chars().enumerate().filter(|(i, _)| m & (8 >> i) != 0).map(|(_, c)| c).collect();
+        format!(".{s}")
+    };
+    code.iter()
+        .map(|ins| {
+            let f = |d, s, b| field(ins, d, s, b);
+            let src = |neg: u32, swz: [u32; 4], reg: u32, mux: u32| -> String {
+                let name = match mux {
+                    1 if reg == 12 => "oPos".to_owned(),
+                    1 => format!("R{reg}"),
+                    2 => format!("v{}", f(1, 9, 4)),
+                    3 if f(3, 1, 1) != 0 => format!("c[a0.x+{}]", f(1, 13, 8)),
+                    3 => format!("c[{}]", f(1, 13, 8)),
+                    _ => "?".to_owned(),
+                };
+                let comps: Vec<char> = swz.iter().map(|&i| b"xyzw"[i as usize] as char).collect();
+                let swizzle: String = if comps.iter().all(|&c| c == comps[0]) {
+                    format!(".{}", comps[0])
+                } else if comps == ['x', 'y', 'z', 'w'] {
+                    String::new()
+                } else {
+                    format!(".{}", comps.iter().collect::<String>())
+                };
+                format!("{}{name}{swizzle}", if neg != 0 { "-" } else { "" })
+            };
+            let a = src(
+                f(1, 8, 1),
+                [f(1, 6, 2), f(1, 4, 2), f(1, 2, 2), f(1, 0, 2)],
+                f(2, 28, 4),
+                f(2, 26, 2),
+            );
+            let b = src(
+                f(2, 25, 1),
+                [f(2, 23, 2), f(2, 21, 2), f(2, 19, 2), f(2, 17, 2)],
+                f(2, 13, 4),
+                f(2, 11, 2),
+            );
+            let c = src(
+                f(2, 10, 1),
+                [f(2, 8, 2), f(2, 6, 2), f(2, 4, 2), f(2, 2, 2)],
+                f(2, 0, 2) << 2 | f(3, 30, 2),
+                f(3, 28, 2),
+            );
+            let (mac, ilu) = (f(1, 21, 4), f(1, 25, 3));
+            let out_r = f(3, 20, 4);
+            let (mac_mask, ilu_mask, o_mask) = (f(3, 24, 4), f(3, 16, 4), f(3, 12, 4));
+            let output = |from_ilu: bool| -> Option<String> {
+                (o_mask != 0 && (f(3, 2, 1) != 0) == from_ilu).then(|| {
+                    let at = f(3, 3, 8);
+                    if f(3, 11, 1) != 0 {
+                        format!("{}{}", OUT.get(at as usize).copied().unwrap_or("o?"), mask(o_mask))
+                    } else {
+                        format!("c[{at}]{}", mask(o_mask))
+                    }
+                })
+            };
+            let reg = |r: u32| if r == 12 { "oPos".to_owned() } else { format!("R{r}") };
+            let mut parts = Vec::new();
+            if mac != 0 {
+                let mut dst = Vec::new();
+                if mac == 13 {
+                    dst.push("a0.x".to_owned());
+                } else if mac_mask != 0 {
+                    dst.push(format!("{}{}", reg(out_r), mask(mac_mask)));
+                }
+                dst.extend(output(false));
+                let args = match mac {
+                    1 | 13 => vec![a.clone()],
+                    3 => vec![a.clone(), c.clone()],
+                    4 => vec![a.clone(), b.clone(), c.clone()],
+                    _ => vec![a.clone(), b.clone()],
+                };
+                parts.push(format!(
+                    "{} {}, {}",
+                    MAC.get(mac as usize).copied().unwrap_or("MAC?"),
+                    dst.join("/"),
+                    args.join(", ")
+                ));
+            }
+            if ilu != 0 {
+                let mut dst = Vec::new();
+                if ilu_mask != 0 {
+                    let target = if mac != 0 { 1 } else { out_r };
+                    dst.push(format!("{}{}", reg(target), mask(ilu_mask)));
+                }
+                dst.extend(output(true));
+                parts.push(format!("{} {}, {c}", ILU[ilu as usize], dst.join("/")));
+            }
+            let mut line = if parts.is_empty() { "NOP".to_owned() } else { parts.join(" + ") };
+            if f(3, 0, 1) != 0 {
+                line.push_str(" (final)");
+            }
+            line
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -530,6 +647,59 @@ mod tests {
         );
         assert_eq!(out[3], [0.25; 4]);
         assert_eq!(out[0], [9.0; 4]);
+    }
+
+    #[test]
+    fn a_paired_ilu_writes_r1_even_when_the_mac_writes_only_an_output() {
+        // MUL oPos, v0, c0 + RCC "r7".x, c0.x — then oD0 = r1: the
+        // reciprocal went to R1, as programs' perspective divides expect.
+        let pair = Ins {
+            mac: 2,
+            ilu: 3,
+            a: V,
+            b: C,
+            c: C,
+            ilu_mask: 0x8,
+            out_r: 7,
+            o_mask: 0xF,
+            o_addr: 0,
+            ..NOP
+        };
+        let out = run(
+            &[pair, mov_out(3, 0, r(1), false), mov_out(4, 0, r(7), true)],
+            &[(0, [2.0, 0.0, 0.0, 0.0])],
+            &[(0, [3.0; 4])],
+        );
+        assert_eq!(out[0], [6.0, 0.0, 0.0, 0.0]);
+        assert_eq!(out[3][0], 0.5, "R1.x = 1 / c0.x");
+        assert_eq!(out[4], [0.0; 4], "R7 untouched");
+    }
+
+    #[test]
+    fn disassembles_paired_operations() {
+        // MUL oPos.xyz, v0, c[58] + RCC R1.x, oPos.w (final).
+        let mut c = C;
+        c.reg = 12;
+        c.mux = 1;
+        c.swz = [3, 3, 3, 3];
+        let pair = Ins {
+            mac: 2,
+            ilu: 3,
+            constant: 58,
+            a: V,
+            b: C,
+            c,
+            ilu_mask: 0x8,
+            out_r: 7,
+            o_mask: 0xE,
+            o_addr: 0,
+            last: true,
+            ..NOP
+        };
+        assert_eq!(
+            super::disassemble(&[encode(&pair)]),
+            ["MUL oPos.xyz, v0, c[58] + RCC R1.x, oPos.w (final)"]
+        );
     }
 
     #[test]
