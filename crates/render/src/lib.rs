@@ -4,20 +4,24 @@
 //! Besides `crates/jit`, this is the only crate allowed `unsafe`, and
 //! inside it only `vk.rs` uses it (ported from Ps2Emulator's `crates/gpu`,
 //! with its soundness argument): every Vulkan call goes through that
-//! module's small safe interface (buffers, compute pipelines, submissions
-//! that are waited for).
+//! module's small safe interface (buffers, compute pipelines, submissions).
 //!
 //! [`VulkanRaster`] implements [`xbox_gpu::Raster`]: it runs the NV2A's
 //! pixel pipeline (`xbox_gpu::RASTER_SPIRV`, the WGSL port of the software
 //! renderer) on a GPU copy of the console's RAM, at the same addresses.
 //! Before a draw it brings the copy up to date where the draw looks (4 KiB
 //! pages that differ from what the GPU holds, tracked by a host-side
-//! shadow of the copy); after it, it reads back the surfaces the draw
-//! wrote. The software renderer stays the reference and the fallback.
+//! shadow of the copy) and starts it without waiting. What draws wrote
+//! comes back to RAM when the NV2A asks ([`Raster::flush`]): at the end of
+//! a push buffer run, or before anything else touches those bytes, so a
+//! run's draws are waited for and read back once. The software renderer
+//! stays the reference and the fallback.
 
 mod vk;
 
-use vk::{Buffer, Memory, Pipeline, Step, Vulkan};
+use std::time::{Duration, Instant};
+
+use vk::{Buffer, IN_FLIGHT, Memory, Pipeline, Step, Vulkan};
 pub use vk::{Device, DeviceKind, Error};
 use xbox_gpu::{RASTER_SPIRV, RASTER_WORKGROUP, Raster, RasterJob};
 
@@ -28,18 +32,35 @@ const PAGE: usize = 4096;
 pub struct VulkanRaster {
     vulkan: Vulkan,
     pipeline: Pipeline,
-    /// The GPU copy of RAM, its host-side shadow (what the copy holds), and
-    /// which pages of it are valid.
+    /// The GPU copy of RAM, its host-side shadow (what the copy holds, but
+    /// for what draws wrote that is not back yet), and which pages of it
+    /// are valid.
     copy: Option<Buffer>,
     shadow: Vec<u8>,
     valid: Vec<bool>,
-    /// Host buffers for uploads and readbacks, and the job on the device.
-    staging: Option<Buffer>,
+    /// Host buffers for uploads, one per submission that may be running.
+    staging: Vec<Buffer>,
+    /// The host buffer results come back through, and the job on the
+    /// device.
     readback: Option<Buffer>,
     job: Option<Buffer>,
+    /// What draws wrote that RAM does not have yet: (address, length)
+    /// ranges, and a bit per page they touch.
+    pending: Vec<(u32, u32)>,
+    pending_pages: Vec<u64>,
     /// Draws done, and refused after an error.
     pub draws: u64,
     failed: bool,
+    /// Flushes that read something back.
+    flushes: u64,
+    /// Time spent preparing draws (finding and staging stale pages),
+    /// waiting for the device, and copying results back to RAM.
+    prepare: Duration,
+    device: Duration,
+    read_back: Duration,
+    /// Bytes uploaded and read back.
+    uploaded: u64,
+    downloaded: u64,
 }
 
 impl std::fmt::Debug for VulkanRaster {
@@ -73,11 +94,19 @@ impl VulkanRaster {
             copy: None,
             shadow: Vec::new(),
             valid: Vec::new(),
-            staging: None,
+            staging: Vec::new(),
             readback: None,
             job: None,
+            pending: Vec::new(),
+            pending_pages: Vec::new(),
             draws: 0,
             failed: false,
+            flushes: 0,
+            prepare: Duration::ZERO,
+            device: Duration::ZERO,
+            read_back: Duration::ZERO,
+            uploaded: 0,
+            downloaded: 0,
         })
     }
 
@@ -93,30 +122,43 @@ impl VulkanRaster {
         self.vulkan.others()
     }
 
-    /// A host buffer of at least `size` bytes in `slot`, grown to a power
-    /// of two.
-    fn ensure(
-        vulkan: &Vulkan,
-        slot: &mut Option<Buffer>,
-        size: usize,
-        memory: Memory,
-    ) -> Result<(), Error> {
-        if slot.as_ref().is_none_or(|b| (b.size() as usize) < size) {
-            *slot = None;
-            *slot = Some(vulkan.buffer(size.next_power_of_two().max(PAGE) as u64, memory)?);
+    /// A staging buffer of at least `size` bytes no running submission
+    /// uses: its index in the pool.
+    fn staging_for(&mut self, size: usize) -> Result<usize, Error> {
+        let size = size.next_power_of_two().max(PAGE);
+        if let Some(i) = self.staging.iter().position(|b| !b.is_busy() && b.size() as usize >= size)
+        {
+            return Ok(i);
         }
-        Ok(())
+        let buffer = self.vulkan.buffer(size as u64, Memory::Host)?;
+        // At most IN_FLIGHT submissions run, so one more buffer than that
+        // always leaves one free.
+        if let Some(i) = self.staging.iter().position(|b| !b.is_busy()) {
+            self.staging[i] = buffer;
+            return Ok(i);
+        }
+        assert!(self.staging.len() <= IN_FLIGHT, "a free staging buffer");
+        self.staging.push(buffer);
+        Ok(self.staging.len() - 1)
+    }
+
+    fn page_pending(&self, p: usize) -> bool {
+        self.pending_pages.get(p / 64).is_some_and(|w| w >> (p % 64) & 1 != 0)
     }
 
     fn run(&mut self, job: &RasterJob, ram: &mut [u8]) -> Result<(), Error> {
+        let start = Instant::now();
         let len = ram.len();
         if self.shadow.len() != len {
+            self.flush_pending(ram)?;
             self.copy = Some(self.vulkan.buffer(len as u64, Memory::Device)?);
             self.shadow = vec![0; len];
             self.valid = vec![false; len.div_ceil(PAGE)];
+            self.pending_pages = vec![0; len.div_ceil(PAGE).div_ceil(64)];
         }
 
         // The pages the draw looks at that the copy does not hold yet.
+        let page = |p: usize| p * PAGE..((p + 1) * PAGE).min(len);
         let mut pages: Vec<usize> = job
             .reads
             .iter()
@@ -125,11 +167,17 @@ impl VulkanRaster {
             .collect();
         pages.sort_unstable();
         pages.dedup();
-        let page = |p: usize| p * PAGE..((p + 1) * PAGE).min(len);
         let stale: Vec<usize> = pages
             .into_iter()
             .filter(|&p| !self.valid[p] || ram[page(p)] != self.shadow[page(p)])
             .collect();
+        // A stale page with pending results would be uploaded over them:
+        // bring those back first. (Otherwise a page with pending results
+        // is not stale: nothing but draws changed RAM since, and RAM and
+        // the shadow both still hold what was there before them.)
+        if stale.iter().any(|&p| self.page_pending(p)) {
+            self.flush_pending(ram)?;
+        }
         // Runs of consecutive stale pages: (first page, count).
         let mut runs: Vec<(usize, usize)> = Vec::new();
         for &p in &stale {
@@ -140,10 +188,9 @@ impl VulkanRaster {
         }
         let upload: usize = runs.iter().map(|&(p, n)| page(p + n - 1).end - p * PAGE).sum();
         let job_bytes = job.words.len() * 4;
-        Self::ensure(&self.vulkan, &mut self.staging, upload + job_bytes, Memory::Host)?;
-        let readback: usize = job.writes.iter().map(|&(_, n)| n as usize).sum();
-        Self::ensure(&self.vulkan, &mut self.readback, readback, Memory::Readback)?;
         if self.job.as_ref().is_none_or(|b| (b.size() as usize) < job_bytes) {
+            // Running draws may still read the old one.
+            self.vulkan.wait()?;
             self.job = None;
             self.job = Some(
                 self.vulkan
@@ -151,55 +198,47 @@ impl VulkanRaster {
             );
         }
 
-        // Fill the staging buffer: the pages, then the job.
-        let staging = self.staging.as_mut().expect("made above");
+        // Fill a staging buffer: the pages, then the job.
+        let s = self.staging_for(upload + job_bytes)?;
+        let staging = &mut self.staging[s];
+        let mut regions = Vec::with_capacity(runs.len());
         let mut at = 0;
         for &(p, n) in &runs {
             let range = p * PAGE..page(p + n - 1).end;
             staging.write(at, &ram[range.clone()]);
             self.shadow[range.clone()].copy_from_slice(&ram[range.clone()]);
             self.valid[p..p + n].fill(true);
+            regions.push((at as u64, range.start as u64, range.len() as u64));
             at += range.len();
         }
         let words: Vec<u8> = job.words.iter().flat_map(|w| w.to_le_bytes()).collect();
         staging.write(upload, &words);
 
-        let (staging, copy, readback_buffer, job_buffer) = (
-            self.staging.as_ref().expect("made above"),
+        let (staging, copy, job_buffer) = (
+            &self.staging[s],
             self.copy.as_ref().expect("made above"),
-            self.readback.as_ref().expect("made above"),
             self.job.as_ref().expect("made above"),
         );
-        let mut steps = Vec::new();
-        let mut at = 0u64;
-        for &(p, n) in &runs {
-            let size = (page(p + n - 1).end - p * PAGE) as u64;
-            steps.push(Step::Copy {
+        let mut steps = vec![
+            Step::Copies { from: staging, to: copy, regions: &regions },
+            Step::Copy {
                 from: staging,
-                from_offset: at,
-                to: copy,
-                to_offset: (p * PAGE) as u64,
-                size,
-            });
-            at += size;
-        }
-        steps.push(Step::Copy {
-            from: staging,
-            from_offset: upload as u64,
-            to: job_buffer,
-            to_offset: 0,
-            size: job_bytes as u64,
-        });
-        // The pixels, in dispatches of at most the device's group count.
+                from_offset: upload as u64,
+                to: job_buffer,
+                to_offset: 0,
+                size: job_bytes as u64,
+            },
+        ];
+        // The tiles, in dispatches of at most the device's group count.
         let per_dispatch =
             u64::from(self.vulkan.max_groups().min(65_535)) * u64::from(RASTER_WORKGROUP);
-        let firsts: Vec<[u8; 4]> = (0..u64::from(job.pixels))
+        let firsts: Vec<[u8; 4]> = (0..u64::from(job.invocations))
             .step_by(per_dispatch as usize)
             .map(|first| (first as u32).to_le_bytes())
             .collect();
         let buffers = [copy, job_buffer];
         for first in &firsts {
-            let left = u64::from(job.pixels) - u64::from(u32::from_le_bytes(*first));
+            let left = u64::from(job.invocations) - u64::from(u32::from_le_bytes(*first));
             let groups = left.min(per_dispatch).div_ceil(u64::from(RASTER_WORKGROUP)) as u32;
             steps.push(Step::Dispatch {
                 pipeline: &self.pipeline,
@@ -208,35 +247,79 @@ impl VulkanRaster {
                 groups,
             });
         }
-        let mut back = 0u64;
-        for &(a, n) in &job.writes {
-            steps.push(Step::Copy {
-                from: copy,
-                from_offset: u64::from(a),
-                to: readback_buffer,
-                to_offset: back,
-                size: u64::from(n),
-            });
-            back += u64::from(n);
-        }
-        self.vulkan.submit(&steps)?;
+        let submitting = Instant::now();
+        self.prepare += submitting - start;
+        // Waits only if every slot is running.
+        self.vulkan.submit_async(&steps)?;
+        self.device += submitting.elapsed();
+        self.uploaded += upload as u64;
 
-        // What it wrote, back to RAM (and the shadow, which now matches).
-        let mut back = 0;
         for &(a, n) in &job.writes {
-            let range = a as usize..a as usize + n as usize;
-            readback_buffer.read(back, &mut ram[range.clone()]);
-            self.shadow[range.clone()].copy_from_slice(&ram[range]);
-            back += n as usize;
+            self.pending.push((a, n));
+            for p in (a as usize / PAGE)..(a as usize + n as usize).div_ceil(PAGE) {
+                self.pending_pages[p / 64] |= 1 << (p % 64);
+            }
         }
         self.draws += 1;
+        Ok(())
+    }
+
+    /// Waits for the draws and copies what they wrote back to RAM (and the
+    /// shadow, which then matches the copy there again).
+    fn flush_pending(&mut self, ram: &mut [u8]) -> Result<(), Error> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let start = Instant::now();
+        let mut ranges = std::mem::take(&mut self.pending);
+        self.pending_pages.fill(0);
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for (a, n) in ranges {
+            let (a, end) = (a as usize, a as usize + n as usize);
+            match merged.last_mut() {
+                Some((_, last)) if a <= *last => *last = (*last).max(end),
+                _ => merged.push((a, end)),
+            }
+        }
+        let total: usize = merged.iter().map(|&(a, end)| end - a).sum();
+        let readback = self.readback.as_ref().map_or(0, |b| b.size() as usize);
+        if readback < total {
+            // The last flush waited for everything: no submission uses it.
+            self.readback = None;
+            self.readback = Some(
+                self.vulkan.buffer(total.next_power_of_two().max(PAGE) as u64, Memory::Readback)?,
+            );
+        }
+        let mut regions = Vec::with_capacity(merged.len());
+        let mut back = 0;
+        for &(a, end) in &merged {
+            regions.push((a as u64, back as u64, (end - a) as u64));
+            back += end - a;
+        }
+        let (copy, readback) = (
+            self.copy.as_ref().expect("made by the first draw"),
+            self.readback.as_ref().expect("made above"),
+        );
+        self.vulkan.submit(&[Step::Copies { from: copy, to: readback, regions: &regions }])?;
+        let copying = Instant::now();
+        self.device += copying - start;
+        let mut back = 0;
+        for &(a, end) in &merged {
+            readback.read(back, &mut ram[a..end]);
+            self.shadow[a..end].copy_from_slice(&ram[a..end]);
+            back += end - a;
+        }
+        self.read_back += copying.elapsed();
+        self.downloaded += total as u64;
+        self.flushes += 1;
         Ok(())
     }
 }
 
 impl Raster for VulkanRaster {
     fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool {
-        if self.failed || job.pixels == 0 {
+        if self.failed || job.invocations == 0 {
             return false;
         }
         match self.run(job, ram) {
@@ -249,7 +332,39 @@ impl Raster for VulkanRaster {
         }
     }
 
+    fn flush(&mut self, ram: &mut [u8]) {
+        if let Err(error) = self.flush_pending(ram) {
+            eprintln!(
+                "vulkan renderer: {error}; the last draws are lost, drawing in software from now on"
+            );
+            self.pending.clear();
+            self.pending_pages.fill(0);
+            self.failed = true;
+        }
+    }
+
+    fn holds(&self, address: u32, length: u32) -> bool {
+        !self.pending.is_empty() && {
+            let (a, n) = (address as usize, length as usize);
+            (a / PAGE..(a + n).div_ceil(PAGE)).any(|p| self.page_pending(p))
+        }
+    }
+
     fn name(&self) -> String {
         format!("vulkan ({})", self.vulkan.name())
+    }
+
+    fn stats(&self) -> String {
+        format!(
+            "{} draws, {} read-backs; preparing {:.2} s, waiting for the device {:.2} s, \
+             copying back {:.2} s; {} MiB uploaded, {} MiB read back",
+            self.draws,
+            self.flushes,
+            self.prepare.as_secs_f64(),
+            self.device.as_secs_f64(),
+            self.read_back.as_secs_f64(),
+            self.uploaded >> 20,
+            self.downloaded >> 20,
+        )
     }
 }

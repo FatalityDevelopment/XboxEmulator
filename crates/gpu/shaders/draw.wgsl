@@ -22,7 +22,8 @@
 @group(0) @binding(1) var<storage, read> job: array<u32>;
 
 struct Immediates {
-    // The first pixel (row-major in the box) this dispatch handles.
+    // The first invocation this dispatch handles (64 per tile of 8×8
+    // pixels, the tiles row-major in the box).
     first: u32,
 }
 
@@ -279,6 +280,16 @@ fn load_vertex(t: u32, k: u32) -> Vertex {
         v.tex[u] = vec4_at(b + 12u + 4u * u);
     }
     v.fog = fword(b + 28u);
+    return v;
+}
+
+// A vertex's position only: enough to test coverage, which most of a
+// tile's triangles fail (the rest of the vertex is 25 more loads each).
+fn load_position(t: u32, k: u32) -> Vertex {
+    let b = TRIS + t * TRI_WORDS + 8u + k * VERTEX_WORDS;
+    var v: Vertex;
+    v.x = fword(b);
+    v.y = fword(b + 1u);
     return v;
 }
 
@@ -1262,15 +1273,24 @@ fn tri_word(t: u32, i: u32) -> u32 {
 fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let width = word(HEADER + 3u);
     let height = word(HEADER + 4u);
+    let across = word(HEADER + 5u);
+    let bins = word(HEADER + 6u);
     let n = imm.first + id.x;
-    if width == 0u || n >= width * height {
+    let tile = n / 64u;
+    let tx = (tile % max(across, 1u)) * 8u + n % 8u;
+    let ty = (tile / max(across, 1u)) * 8u + (n % 64u) / 8u;
+    if width == 0u || tx >= width || ty >= height {
         return;
     }
-    let x = bitcast<i32>(word(HEADER + 1u)) + i32(n % width);
-    let y = bitcast<i32>(word(HEADER + 2u)) + i32(n / width);
+    let x = bitcast<i32>(word(HEADER + 1u)) + i32(tx);
+    let y = bitcast<i32>(word(HEADER + 2u)) + i32(ty);
     let px = f32(x) + 0.5;
     let py = f32(y) + 0.5;
-    let count = word(HEADER + 0u);
+    // The triangles whose boxes touch this tile, in draw order.
+    let tiles = across * ((height + 7u) / 8u);
+    let lists = bins + tiles + 1u;
+    let first_tri = word(bins + tile);
+    let last_tri = word(bins + tile + 1u);
     let z_max_default = select(f32(0xFFFFFFu), f32(0xFFFFu), z_format() == 1u);
     var z_max = z_max_default;
     if word(SHADER + 11u) != 0u {
@@ -1279,7 +1299,8 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let clip_min = fword(SHADER + 9u);
     let fog_on = word(SHADER + 4u) != 0u;
     let zbpp = zeta_bpp();
-    for (var t = 0u; t < count; t++) {
+    for (var k = first_tri; k < last_tri; k++) {
+        let t = word(lists + k);
         let min_x = bitcast<i32>(tri_word(t, 1u));
         let max_x = bitcast<i32>(tri_word(t, 2u));
         let min_y = bitcast<i32>(tri_word(t, 3u));
@@ -1287,12 +1308,17 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         if x < min_x || x > max_x || y < min_y || y > max_y {
             continue;
         }
+        {
+            let a = load_position(t, 0u);
+            let b = load_position(t, 1u);
+            let c = load_position(t, 2u);
+            if !(inside(b, c, px, py) && inside(c, a, px, py) && inside(a, b, px, py)) {
+                continue;
+            }
+        }
         let a = load_vertex(t, 0u);
         let b = load_vertex(t, 1u);
         let c = load_vertex(t, 2u);
-        if !(inside(b, c, px, py) && inside(c, a, px, py) && inside(a, b, px, py)) {
-            continue;
-        }
         let area = fword(TRIS + t * TRI_WORDS);
         let wt = weights(a, b, c, area, px, py);
         let depth = a.z * wt.l.x + b.z * wt.l.y + c.z * wt.l.z;

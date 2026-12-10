@@ -71,9 +71,17 @@ impl Kelvin {
             0x0210 => self.color_offset = v,
             0x01A4 => self.dma_semaphore = dma_object(pramin, v),
             0x1D6C => self.semaphore_offset = v,
-            0x1D70 => self.release_semaphore(v, ram),
+            0x1D70 => {
+                let at = self.semaphore_at();
+                self.geometry.settle(ram, at.map(|a| (a, 4)));
+                self.release_semaphore(v, ram);
+            }
             0x1D90 => self.clear_value = v,
-            0x1D94 => self.clear(v, ram),
+            0x1D94 => {
+                // Cleared here: the host renderer's draws land first.
+                self.geometry.settle(ram, None);
+                self.clear(v, ram);
+            }
             0x1D98 => self.clear_h = v,
             0x1D9C => self.clear_v = v,
             0x0184 => self.geometry.dma_texture[0] = dma_object(pramin, v),
@@ -111,6 +119,13 @@ impl Kelvin {
                 s.write_zeta(ram, x, y, d, st);
             }
         }
+    }
+
+    /// The semaphore's address, if inside its DMA object.
+    fn semaphore_at(&self) -> Option<u32> {
+        let dma = self.dma_semaphore;
+        (self.semaphore_offset.saturating_add(3) <= dma.limit)
+            .then(|| dma.base.wrapping_add(self.semaphore_offset))
     }
 
     /// Writes `v` at the semaphore: drawing is done by the time a method
