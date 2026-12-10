@@ -74,8 +74,32 @@ pub(crate) mod slot {
     /// The registers a block that writes no memory had on entry, for its
     /// loop back to itself to tell whether an iteration changed anything.
     pub(crate) const SAVED: usize = 18;
+    /// The x87 registers while blocks run (see [`super::fpu_to_slots`]):
+    /// the physical registers' significands, then their sign and
+    /// exponent words.
+    pub(crate) const FPU_M: usize = 26;
+    pub(crate) const FPU_SE: usize = 34;
+    /// TOP, the empty bits, the status word without TOP.
+    pub(crate) const FPU_TOP: usize = 42;
+    pub(crate) const FPU_EMPTY: usize = 43;
+    pub(crate) const FPU_SW: usize = 44;
+    /// Non-zero when x87 instructions may run (CR0.EM and TS clear).
+    pub(crate) const FPU_OK: usize = 45;
+    /// Set when a block changed the slots' x87 state, which the CPU then
+    /// takes back.
+    pub(crate) const FPU_DIRTY: usize = 46;
+    /// The last instruction's pointers: FIP, FOP, FDP, and the selectors
+    /// FCS and FDS (a selector, or [`FPU_SEG`] plus a segment register's
+    /// number for that register's selector).
+    pub(crate) const FPU_FIP: usize = 47;
+    pub(crate) const FPU_FOP: usize = 48;
+    pub(crate) const FPU_FDP: usize = 49;
+    pub(crate) const FPU_FCS: usize = 50;
+    pub(crate) const FPU_FDS: usize = 51;
+    /// Marks a selector slot as naming a segment register.
+    pub(crate) const FPU_SEG: u64 = 1 << 32;
     /// How many there are.
-    pub(crate) const COUNT: usize = 26;
+    pub(crate) const COUNT: usize = 52;
 }
 
 /// The helpers blocks call. Each takes three arguments, the last the
@@ -97,7 +121,7 @@ pub(crate) mod helper {
 /// The longest block.
 const MAX_INSNS: usize = 64;
 /// Bytes of host code before the arena is emptied and filled again.
-const ARENA_BYTES: usize = 32 << 20;
+const ARENA_BYTES: usize = 64 << 20;
 /// Entries of the lookup cache.
 const LOOKUP: usize = 1 << 12;
 /// `EXEC` entries per arena.
@@ -113,6 +137,8 @@ struct Exec {
     /// It changes nothing but registers, flags and memory (not the FPU
     /// or SIMD state, which the spin detection does not compare).
     pure: bool,
+    /// It may read or write the x87 state, which blocks keep in slots.
+    fpu: bool,
 }
 
 /// A stand-in [`Decoded`] for an instruction of `len` bytes that only the
@@ -132,9 +158,35 @@ fn raw_decoded(len: u8) -> Decoded {
 /// The first byte after the prefixes of the instruction at `eip` (in
 /// `page`, at EIP `page_eip`).
 fn first_opcode(page: &[u8], page_eip: u32, eip: u32) -> Option<u8> {
-    page[(eip - page_eip) as usize..].iter().copied().find(|b| {
-        !matches!(b, 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3)
-    })
+    opcode_bytes(page, page_eip, eip).first().copied()
+}
+
+/// The bytes of the instruction at `eip` from its opcode on (past the
+/// prefixes).
+fn opcode_bytes(page: &[u8], page_eip: u32, eip: u32) -> &[u8] {
+    let bytes = &page[(eip - page_eip) as usize..];
+    let prefixes = bytes
+        .iter()
+        .take_while(|b| {
+            matches!(b, 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3)
+        })
+        .count();
+    &bytes[prefixes..]
+}
+
+/// Whether an instruction blocks run through the whole interpreter, from
+/// its opcode bytes `op` on, may read or write the x87 state (and the MMX
+/// registers, which share it): x87 instructions, FWAIT, and every `0F`
+/// instruction but the SSE ones that only use XMM registers.
+fn touches_fpu(op: &[u8]) -> bool {
+    match op {
+        [0xD8..=0xDF | 0x9B, ..] => true,
+        [0x0F, second, ..] => !matches!(
+            second,
+            0x10..=0x17 | 0x28 | 0x29 | 0x2B | 0x2E | 0x2F | 0x50..=0x5F | 0xC2 | 0xC6
+        ),
+        _ => false,
+    }
 }
 
 /// The length of the instruction at `eip` (in `page`, at EIP `page_eip`)
@@ -510,7 +562,9 @@ impl Jit {
                     // The FPU and SIMD state is not compared.
                     let pure = !matches!(d.kind, Kind::X87(_))
                         && (!raw || !matches!(opcode, Some(0xD8..=0xDF | 0x9B | 0x0F)));
-                    self.execs.push(Exec { insn, raw, pure });
+                    let fpu = matches!(d.kind, Kind::X87(_))
+                        || (raw && touches_fpu(opcode_bytes(page, page_eip, at)));
+                    self.execs.push(Exec { insn, raw, pure, fpu });
                     Some(self.execs.len() as u32 - 1)
                 }
             };
@@ -940,8 +994,11 @@ impl<B: Bus> Ctx<'_, B> {
 
     /// Runs `EXEC` entry `id` on the CPU, from and back to the slots.
     fn exec(&mut self, id: usize) -> u64 {
-        let Exec { insn, raw, pure } = self.execs[id];
+        let Exec { insn, raw, pure, fpu } = self.execs[id];
         let cpu = &mut *self.cpu;
+        if fpu {
+            fpu_from_slots(cpu, self.state);
+        }
         for (r, v) in cpu.regs.iter_mut().zip(&self.state[slot::REGS..slot::REGS + 8]) {
             *r = *v as u32;
         }
@@ -970,6 +1027,10 @@ impl<B: Bus> Ctx<'_, B> {
             cpu.eip = insn.next();
             cpu.run_decoded(&mut w, &insn.d)
         };
+        if fpu {
+            // Whatever happened, the slots hold the CPU's x87 state again.
+            fpu_to_slots(cpu, self.state);
+        }
         match result {
             Ok(()) => {
                 let stop = w.must_stop(cpu.flags.other & eflags::IF != 0);
@@ -992,6 +1053,50 @@ impl<B: Bus> Ctx<'_, B> {
             }
         }
     }
+}
+
+/// Copies the CPU's x87 state to the slots, which then hold it (not
+/// dirty).
+fn fpu_to_slots(cpu: &Cpu, state: &mut [u64]) {
+    let f = &cpu.fpu;
+    for (i, r) in f.regs.iter().enumerate() {
+        state[slot::FPU_M + i] = r.m;
+        state[slot::FPU_SE + i] = u64::from(r.se);
+    }
+    state[slot::FPU_TOP] = u64::from(f.top);
+    state[slot::FPU_EMPTY] = u64::from(f.empty);
+    state[slot::FPU_SW] = u64::from(f.sw);
+    state[slot::FPU_OK] = u64::from(cpu.fpu_available().is_ok());
+    state[slot::FPU_DIRTY] = 0;
+    state[slot::FPU_FIP] = u64::from(f.fip);
+    state[slot::FPU_FOP] = u64::from(f.fop);
+    state[slot::FPU_FDP] = u64::from(f.fdp);
+    state[slot::FPU_FCS] = u64::from(f.fcs);
+    state[slot::FPU_FDS] = u64::from(f.fds);
+}
+
+/// Takes the slots' x87 state back into the CPU if a block changed it.
+fn fpu_from_slots(cpu: &mut Cpu, state: &mut [u64]) {
+    if state[slot::FPU_DIRTY] == 0 {
+        return;
+    }
+    state[slot::FPU_DIRTY] = 0;
+    let selector = |cpu: &Cpu, v: u64| {
+        if v & slot::FPU_SEG != 0 { cpu.segs[(v & 7) as usize].selector } else { v as u16 }
+    };
+    let (fcs, fds) = (selector(cpu, state[slot::FPU_FCS]), selector(cpu, state[slot::FPU_FDS]));
+    let f = &mut cpu.fpu;
+    for (i, r) in f.regs.iter_mut().enumerate() {
+        r.m = state[slot::FPU_M + i];
+        r.se = state[slot::FPU_SE + i] as u16;
+    }
+    f.top = state[slot::FPU_TOP] as u8 & 7;
+    f.empty = state[slot::FPU_EMPTY] as u8;
+    f.sw = state[slot::FPU_SW] as u16;
+    f.fip = state[slot::FPU_FIP] as u32;
+    f.fop = state[slot::FPU_FOP] as u16;
+    f.fdp = state[slot::FPU_FDP] as u32;
+    (f.fcs, f.fds) = (fcs, fds);
 }
 
 /// Sets the CPU's arithmetic flags from the slots.
@@ -1264,6 +1369,7 @@ impl Cpu {
             state[slot::WROTE] = 0;
             state[slot::DEVICE] = 0;
             state[slot::BUDGET] = left;
+            fpu_to_slots(self, state);
             let start_cycles = self.cycles;
             let mut ctx = Ctx {
                 cpu: self,
@@ -1287,6 +1393,7 @@ impl Cpu {
                 *r = *s as u32;
             }
             load_flags(self, state);
+            fpu_from_slots(self, state);
             self.eip = result as u32;
             self.cycles = start_cycles + ran;
             if ran > 0 {

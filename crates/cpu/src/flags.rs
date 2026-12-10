@@ -214,6 +214,8 @@ impl Flags {
     /// Sets the whole register (bit 1 stays set).
     pub(crate) fn set(&mut self, value: u32) {
         self.other = (value & !ARITH) | FIXED;
+        // One form for the same flags: the unused lazy fields cleared.
+        (self.size, self.res, self.a, self.b) = (Size::Dword, 0, 0, 0);
         self.set_arith(value);
     }
 

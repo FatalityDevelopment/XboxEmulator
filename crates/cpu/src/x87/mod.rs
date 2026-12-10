@@ -62,19 +62,19 @@ pub(crate) mod sw {
 #[derive(Debug, Clone)]
 pub(crate) struct Fpu {
     /// Physical registers R0–R7; ST(i) is `regs[(top + i) & 7]`.
-    regs: [F80; 8],
+    pub(crate) regs: [F80; 8],
     /// Which physical registers are empty (bit per register).
-    empty: u8,
-    top: u8,
+    pub(crate) empty: u8,
+    pub(crate) top: u8,
     /// The status word without TOP.
     pub(crate) sw: u16,
     pub(crate) cw: u16,
     /// Last instruction: CS:EIP, opcode (11 bits), data pointer DS:offset.
-    fip: u32,
-    fcs: u16,
-    fop: u16,
-    fdp: u32,
-    fds: u16,
+    pub(crate) fip: u32,
+    pub(crate) fcs: u16,
+    pub(crate) fop: u16,
+    pub(crate) fdp: u32,
+    pub(crate) fds: u16,
 }
 
 impl Fpu {

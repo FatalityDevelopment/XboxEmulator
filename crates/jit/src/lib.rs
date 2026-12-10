@@ -14,8 +14,9 @@
 //!   ([`Op::LoadMemory`]) or bounds-checked against it, branching away when
 //!   outside ([`Op::LoadChecked`]); and [`Arena::run`] refuses a shorter
 //!   state or memories of other sizes.
-//! - The code it becomes writes caller-saved registers and `r12`–`r15`
-//!   only, so it cannot disturb its caller: it is entered through a
+//! - The code it becomes writes caller-saved registers (`xmm0` and `xmm1`
+//!   among them, for [`Op::Float`]) and `r12`–`r15` only, so it cannot
+//!   disturb its caller: it is entered through a
 //!   trampoline that saves the registers the System V convention wants
 //!   kept and restores them after.
 //! - Its only calls ([`Op::Call`]) go to one callback, which runs a helper
@@ -50,6 +51,6 @@ mod memory;
 mod x64;
 
 pub use block::{
-    Arena, Block, BlockId, Context, DISPATCH_ENTRIES, Error, KEPT, Label, Layout, LinkId, Op,
-    Region, TEMPS, Temp, Width,
+    Arena, Block, BlockId, Context, DISPATCH_ENTRIES, Error, Float, KEPT, Label, Layout, LinkId,
+    Op, Region, TEMPS, Temp, Width,
 };

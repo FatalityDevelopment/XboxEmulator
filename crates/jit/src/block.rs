@@ -83,6 +83,19 @@ impl Width {
     }
 }
 
+/// An arithmetic operation on doubles ([`Op::Float`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Float {
+    /// Addition.
+    Add,
+    /// Subtraction.
+    Sub,
+    /// Multiplication.
+    Mul,
+    /// Division.
+    Div,
+}
+
 /// What a block works on: `slots` 64-bit state slots, `memory` bytes of
 /// memory and `second` bytes of a second memory (each 0, or a power of two
 /// from 8 to 1 GiB).
@@ -167,6 +180,30 @@ pub enum Op {
         /// The memory read.
         region: Region,
     },
+    /// `temp = state[base + (index & 7)]`: one of eight slots from `base`.
+    LoadIndexed {
+        /// Destination.
+        temp: Temp,
+        /// The first of the eight slots.
+        base: usize,
+        /// Which one (its low three bits).
+        index: Temp,
+    },
+    /// `state[base + (index & 7)] = value`.
+    StoreIndexed {
+        /// The first of the eight slots.
+        base: usize,
+        /// Which one (its low three bits).
+        index: Temp,
+        /// Value written.
+        value: Temp,
+    },
+    /// `destination = destination op source`, both holding the bits of
+    /// IEEE doubles, rounded to nearest (the host's default mode).
+    Float(Float, Temp, Temp),
+    /// `temp` = the bits of the single nearest to the double whose bits it
+    /// holds (zero-extended), as Rust's `as f32`.
+    DoubleToSingle(Temp),
     /// Writes the low `width` bytes of `value` to memory `region`, at an
     /// offset formed as for [`Op::LoadMemory`].
     StoreMemory {
@@ -698,8 +735,9 @@ impl Block {
 /// below `layout.memory` of the memory and bytes below `layout.second` of
 /// the second memory (loading the memories' pointers from the frame for
 /// each access, and the state pointer again after each call), writes only
-/// [`TEMP_REGISTERS`], [`SCRATCH`], [`BASE`] and the argument register of
-/// its calls (caller-saved, or saved by the trampoline), calls only the
+/// [`TEMP_REGISTERS`], [`SCRATCH`], [`BASE`], `xmm0`, `xmm1` and the
+/// argument register of its calls (caller-saved, or saved by the
+/// trampoline), calls only the
 /// frame's callback with the frame as argument, jumps only inside itself
 /// or through its slots of the link table `links` (whose targets [`Arena`]
 /// keeps to its own stubs and blocks of the same layout) or through the
@@ -861,6 +899,43 @@ fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitt
                 assembler.jump_if(Condition::Above, outside);
                 assembler.store_indexed(width.size(), at, value);
             }
+            // The index is masked into SCRATCH: the access is one of the
+            // eight slots from `base`, all checked to be inside the state.
+            Op::LoadIndexed { temp, base, index }
+            | Op::StoreIndexed { base, index, value: temp } => {
+                let displacement = offset(base)?;
+                offset(base + 7)?;
+                assembler.mov(SCRATCH, register(index)?);
+                assembler.and_immediate(SCRATCH, 7);
+                let at = Indexed { base: STATE, index: SCRATCH, scale: 8, displacement };
+                if matches!(op, Op::LoadIndexed { .. }) {
+                    assembler.load_indexed(Size::Double, false, register(temp)?, at);
+                } else {
+                    assembler.store_indexed(Size::Double, at, register(temp)?);
+                }
+            }
+            // Through xmm0 and xmm1, caller-saved in every convention (the
+            // trampoline's caller keeps nothing there); the rounding mode
+            // in MXCSR is the host's, left as it is.
+            Op::Float(operation, destination, source) => {
+                let opcode = match operation {
+                    Float::Add => 0x58,
+                    Float::Mul => 0x59,
+                    Float::Sub => 0x5c,
+                    Float::Div => 0x5e,
+                };
+                let destination = register(destination)?;
+                assembler.movq_to_xmm(0, destination);
+                assembler.movq_to_xmm(1, register(source)?);
+                assembler.scalar_double(opcode, 0, 1);
+                assembler.movq_from_xmm(destination, 0);
+            }
+            Op::DoubleToSingle(temp) => {
+                let temp = register(temp)?;
+                assembler.movq_to_xmm(0, temp);
+                assembler.scalar_double(0x5a, 0, 0);
+                assembler.movd_from_xmm(temp, 0);
+            }
             Op::Label(label) => {
                 let label = target(&mut assembler, label);
                 assembler.bind(label);
@@ -1001,6 +1076,12 @@ mod tests {
             Err(Error::BadMemorySize(24))
         );
         assert_eq!(compile(&[Op::Const(Temp(10), 0)], slots(1)), Err(Error::NoSuchTemp(10)));
+        assert_eq!(
+            compile(&[Op::LoadIndexed { temp: A, base: 2, index: B }], slots(9)),
+            Err(Error::SlotOutOfRange { slot: 9, slots: 9 }),
+            "all eight slots must be inside"
+        );
+        assert!(compile(&[Op::StoreIndexed { base: 2, index: B, value: A }], slots(10)).is_ok());
         assert_eq!(compile(&[Op::ShiftLeft(A, 64)], slots(1)), Err(Error::ShiftTooLong(64)));
         assert_eq!(compile(&[Op::Jump(Label(1))], slots(1)), Err(Error::UnboundLabel));
         let twice = [Op::Label(Label(1)), Op::Label(Label(1))];
@@ -1120,6 +1201,67 @@ mod tests {
                 0xffff_ffff_89ab_cdef
             );
             assert_eq!(result(&[Op::Const(A, y), Op::ZeroExtend32(A), Op::Return(A)]), 0x89ab_cdef);
+        }
+
+        #[test]
+        fn indexed_slots_wrap_to_eight() {
+            let ops = [
+                Op::Const(A, 13),
+                Op::LoadIndexed { temp: B, base: 1, index: A },
+                Op::AddConst(A, 1),
+                Op::StoreIndexed { base: 1, index: A, value: B },
+                Op::Return(B),
+            ];
+            let block = Block::compile(&ops, slots(10)).unwrap();
+            let state: Vec<u64> = (0..10).map(|n| 100 + n).collect();
+            let mut context = with_state(&state);
+            // 13 & 7 = 5: slot 6; then slot 7 gets it.
+            assert_eq!(block.run(&mut context), 106);
+            assert_eq!(context.state[7], 106);
+            assert_eq!(context.state[9], 109, "slot 9 is not one of the eight");
+        }
+
+        #[test]
+        fn doubles_compute_as_in_rust() {
+            let values = [1.5f64, -0.1, 3.0e300, 1.0e-310, 0.0, -0.0, f64::INFINITY, f64::NAN, 7.0];
+            type Rust = fn(f64, f64) -> f64;
+            let operations: [(Float, Rust); 4] = [
+                (Float::Add, |x, y| x + y),
+                (Float::Sub, |x, y| x - y),
+                (Float::Mul, |x, y| x * y),
+                (Float::Div, |x, y| x / y),
+            ];
+            for x in values {
+                for y in values {
+                    for (operation, rust) in operations {
+                        let ops = [
+                            Op::Const(A, x.to_bits()),
+                            Op::Const(Temp(7), y.to_bits()),
+                            Op::Float(operation, A, Temp(7)),
+                            Op::Return(A),
+                        ];
+                        let got = f64::from_bits(result(&ops));
+                        let want = rust(x, y);
+                        assert!(
+                            got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan()),
+                            "{x} {operation:?} {y}: {got} against {want}"
+                        );
+                    }
+                }
+                let ops = [
+                    Op::Const(Temp(9), x.to_bits()),
+                    Op::DoubleToSingle(Temp(9)),
+                    Op::Return(Temp(9)),
+                ];
+                let got = result(&ops);
+                assert!(got >> 32 == 0, "zero-extended");
+                let want = x as f32;
+                assert!(
+                    got as u32 == want.to_bits()
+                        || (want.is_nan() && f32::from_bits(got as u32).is_nan()),
+                    "{x} as f32"
+                );
+            }
         }
 
         #[test]
