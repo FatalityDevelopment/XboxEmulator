@@ -36,6 +36,8 @@
 //! refuses to start if that goes negative; an exit before its end gives
 //! back what did not run. So chained blocks never pass a device deadline.
 
+mod x87;
+
 use xbox_jit::{Label, Op, Region, Temp, Width};
 
 use super::{helper, slot};
@@ -500,6 +502,11 @@ impl Lower {
     /// The inline TLB lookup: `PHYS` = the RAM address of a `size` access
     /// at `LIN`, or a jump to `miss`.
     fn lookup(&mut self, size: Size, write: bool, miss: Label) {
+        self.lookup_bytes(size.bytes() as usize, write, miss);
+    }
+
+    /// [`Self::lookup`] for an access of `bytes` (1 to 8).
+    fn lookup_bytes(&mut self, bytes: usize, write: bool, miss: Label) {
         // The entry for LIN's page.
         self.push(Op::Move(TLB_A, LIN));
         self.push(Op::ShiftRight(TLB_A, 12));
@@ -517,8 +524,8 @@ impl Lower {
         });
         // The tag of the access's last byte (bit 32 set when it wraps).
         self.push(Op::Move(TLB_B, LIN));
-        if size.bytes() > 1 {
-            self.push(Op::AddConst(TLB_B, size.bytes() as i32 - 1));
+        if bytes > 1 {
+            self.push(Op::AddConst(TLB_B, bytes as i32 - 1));
         }
         self.push(Op::AndConst(TLB_B, -0x1000));
         self.push(Op::AddConst(TLB_B, 1));
@@ -1016,6 +1023,11 @@ impl Lower {
     fn instruction(&mut self, insn: &Compiled) {
         let (insn, exec) = (insn.insn, insn.exec);
         if let Some(id) = exec {
+            if let Kind::X87(op) = insn.d.kind
+                && let Some(form) = x87::Form87::of(op, &insn.d)
+            {
+                return self.x87(op, form, &insn, id);
+            }
             return self.exec(id, insn.eip);
         }
         let d = &insn.d;

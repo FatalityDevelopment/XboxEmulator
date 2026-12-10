@@ -214,6 +214,26 @@ impl Pair {
             panic!("RAM differs at {i:#x} after {at} steps: {} vs {}", a.bus.ram[i], b.bus.ram[i]);
         }
         assert_eq!(a.bus.log, b.bus.log, "device accesses after {at} steps");
+        // Everything else the CPU saves (the x87 and SSE state too), with
+        // the flags in one form: the lazy forms may differ.
+        let state = |cpu: &Cpu| {
+            let mut cpu = cpu.clone();
+            cpu.set_eflags(cpu.eflags());
+            let mut w = xbox_state::Writer::new();
+            xbox_state::State::save(&cpu, &mut w);
+            w.into_bytes()
+        };
+        let (sx, sy) = (state(x), state(y));
+        if sx != sy {
+            let i = sx.iter().zip(&sy).position(|(p, q)| p != q).unwrap_or(0);
+            let near = |s: &[u8]| s[i.saturating_sub(4)..(i + 12).min(s.len())].to_vec();
+            panic!(
+                "the saved state differs at byte {i} after {at} steps (eip {:#x}): {:02x?} vs {:02x?}",
+                x.eip(),
+                near(&sx),
+                near(&sy)
+            );
+        }
         assert_eq!(a.bus.ports, b.bus.ports, "port writes after {at} steps");
     }
 }
@@ -537,6 +557,97 @@ fn random_programs_in_one_go() {
         let mut pair = Pair::new(&[&code], random_setup(seed));
         pair.run(20_000, 20_000);
         assert!(pair.interp.cpu.is_halted(), "seed {seed}: the program finished");
+    }
+}
+
+/// One random x87 instruction of the forms blocks compile inline (and
+/// some they do not): loads, stores and arithmetic on `[esi + disp8]`
+/// (some accesses cross the page end), the register forms on any ST(i),
+/// and the odd FNINIT, FLDZ, FLD1 or FNSTSW AX.
+fn random_x87(rng: &mut Rng) -> Vec<u8> {
+    let disp = |rng: &mut Rng| {
+        let d = rng.below(0x40) as u8;
+        // Mostly aligned to the element.
+        if rng.below(8) == 0 { d } else { d & !3 }
+    };
+    let i = |rng: &mut Rng| rng.below(8) as u8;
+    let arith = |rng: &mut Rng| [0, 1, 4, 5, 6, 7, 2, 3][rng.below(8) as usize];
+    match rng.below(14) {
+        // FLD m32/m64, FST(P) m32/m64.
+        0 | 1 => vec![[0xD9, 0xDD][rng.below(2) as usize], 0x46, disp(rng)],
+        2 | 3 => {
+            let r = 2 + rng.below(2) as u8;
+            vec![[0xD9, 0xDD][rng.below(2) as usize], 0x46 | (r << 3), disp(rng)]
+        }
+        // Arithmetic (and compares) with m32/m64.
+        4 | 5 => vec![[0xD8, 0xDC][rng.below(2) as usize], 0x46 | (arith(rng) << 3), disp(rng)],
+        // Arithmetic on the registers: D8, DC, DE (whose /3 is only FCOMPP).
+        6 | 7 => {
+            let (op, r, i) = ([0xD8, 0xDC, 0xDE][rng.below(3) as usize], arith(rng), i(rng));
+            let i = if op == 0xDE && r == 3 { 1 } else { i };
+            vec![op, 0xC0 | (r << 3) | i]
+        }
+        // FLD ST(i), FXCH ST(i), FST/FSTP ST(i).
+        8 => vec![0xD9, 0xC0 | i(rng)],
+        9 => vec![0xD9, 0xC8 | i(rng)],
+        10 => vec![0xDD, 0xD0 | (rng.below(2) as u8) << 3 | i(rng)],
+        // FLDZ, FLD1.
+        11 => vec![0xD9, [0xEE, 0xE8][rng.below(2) as usize]],
+        // FNSTSW AX, then something that uses it.
+        12 => vec![0xDF, 0xE0, 0x01, 0xC3],
+        _ => {
+            if rng.below(4) == 0 {
+                vec![0xDB, 0xE3] // FNINIT
+            } else {
+                vec![0x31, 0xC0 | (3 << 3) | 3] // xor ebx, ebx
+            }
+        }
+    }
+}
+
+/// Floats for the x87 programs' data: normal values of all sizes, zeros,
+/// and a few infinities, NaNs and denormals.
+fn random_float(rng: &mut Rng) -> f32 {
+    match rng.below(16) {
+        0 => 0.0,
+        1 => -0.0,
+        2 => [f32::INFINITY, f32::NAN, 1.0e-40, f32::MAX][rng.below(4) as usize],
+        3 => f32::from_bits(rng.next() as u32),
+        _ => {
+            let m = (rng.below(2_000_000) as f32 - 1_000_000.0) / 1000.0;
+            m * [1.0, 1.0e-20, 1.0e20, 0.5][rng.below(4) as usize]
+        }
+    }
+}
+
+#[test]
+fn x87_programs_match_the_interpreter() {
+    for seed in 1..=80u64 {
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut code = vec![0xDB, 0xE3]; // FNINIT
+        // mov dword [DATA + 0x200], 25
+        code.extend([0xC7, 0x05]);
+        code.extend((DATA + 0x200).to_le_bytes());
+        code.extend(25u32.to_le_bytes());
+        let top = code.len();
+        for _ in 0..40 {
+            code.extend(random_x87(&mut rng));
+        }
+        code.extend([0xFF, 0x0D]);
+        code.extend((DATA + 0x200).to_le_bytes());
+        let back = top as i64 - (code.len() as i64 + 6);
+        code.extend([0x0F, 0x85]);
+        code.extend((back as i32).to_le_bytes());
+        code.push(0xF4);
+        let setup = move |cpu: &mut Cpu, bus: &mut JitBus| {
+            let mut rng = Rng(seed | 1);
+            cpu.set_reg(reg::ESI, ESI);
+            for word in bus.ram[DATA as usize..DATA as usize + 0x2000].chunks_exact_mut(4) {
+                word.copy_from_slice(&random_float(&mut rng).to_bits().to_le_bytes());
+            }
+        };
+        let mut pair = Pair::new(&[&code], setup);
+        pair.run(1200, 5 + seed % 11);
     }
 }
 

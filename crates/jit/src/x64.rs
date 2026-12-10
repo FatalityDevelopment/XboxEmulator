@@ -312,6 +312,36 @@ impl Assembler {
         }
     }
 
+    /// `movq xmm, source` (`xmm` 0 to 7).
+    pub(crate) fn movq_to_xmm(&mut self, xmm: u8, source: Reg) {
+        let rm = source as u8;
+        self.code.extend([0x66, 0x48 | (rm >> 3), 0x0f, 0x6e, 0xc0 | ((xmm & 7) << 3) | (rm & 7)]);
+    }
+
+    /// `movq destination, xmm` (`xmm` 0 to 7).
+    pub(crate) fn movq_from_xmm(&mut self, destination: Reg, xmm: u8) {
+        let rm = destination as u8;
+        self.code.extend([0x66, 0x48 | (rm >> 3), 0x0f, 0x7e, 0xc0 | ((xmm & 7) << 3) | (rm & 7)]);
+    }
+
+    /// `movd destination32, xmm` (`xmm` 0 to 7): the low 32 bits,
+    /// zero-extended.
+    pub(crate) fn movd_from_xmm(&mut self, destination: Reg, xmm: u8) {
+        let rm = destination as u8;
+        self.code.push(0x66);
+        if rm >= 8 {
+            self.code.push(0x41);
+        }
+        self.code.extend([0x0f, 0x7e, 0xc0 | ((xmm & 7) << 3) | (rm & 7)]);
+    }
+
+    /// A scalar double operation `xmm destination = destination op
+    /// source` (`F2 0F opcode`: 58 add, 59 mul, 5C sub, 5E div; 5A
+    /// converts the source to single precision).
+    pub(crate) fn scalar_double(&mut self, opcode: u8, destination: u8, source: u8) {
+        self.code.extend([0xf2, 0x0f, opcode, 0xc0 | ((destination & 7) << 3) | (source & 7)]);
+    }
+
     /// Resolves the jumps and returns the code.
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, AsmError> {
         if self.duplicate {
@@ -405,6 +435,30 @@ mod tests {
         let mut assembler = Assembler::default();
         build(&mut assembler);
         assembler.finish().unwrap()
+    }
+
+    #[test]
+    fn scalar_double_encodings_match_llvm() {
+        // From clang and llvm-objdump (x86-64, Intel syntax).
+        assert_eq!(assemble(|a| a.movq_to_xmm(0, Reg::Rax)), [0x66, 0x48, 0x0f, 0x6e, 0xc0]);
+        assert_eq!(assemble(|a| a.movq_to_xmm(1, Reg::R13)), [0x66, 0x49, 0x0f, 0x6e, 0xcd]);
+        assert_eq!(assemble(|a| a.movq_from_xmm(Reg::R15, 0)), [0x66, 0x49, 0x0f, 0x7e, 0xc7]);
+        assert_eq!(assemble(|a| a.movq_from_xmm(Reg::Rdx, 0)), [0x66, 0x48, 0x0f, 0x7e, 0xc2]);
+        assert_eq!(assemble(|a| a.movd_from_xmm(Reg::Rax, 0)), [0x66, 0x0f, 0x7e, 0xc0]);
+        assert_eq!(assemble(|a| a.movd_from_xmm(Reg::R12, 0)), [0x66, 0x41, 0x0f, 0x7e, 0xc4]);
+        for (opcode, name) in [(0x58, "addsd"), (0x59, "mulsd"), (0x5c, "subsd"), (0x5e, "divsd")] {
+            assert_eq!(
+                assemble(|a| a.scalar_double(opcode, 0, 1)),
+                [0xf2, 0x0f, opcode, 0xc1],
+                "{name}"
+            );
+        }
+        assert_eq!(assemble(|a| a.scalar_double(0x5a, 0, 0)), [0xf2, 0x0f, 0x5a, 0xc0]);
+        let at = Indexed { base: Reg::Rbx, index: Reg::Rcx, scale: 8, displacement: 0x100 };
+        assert_eq!(
+            assemble(|a| a.store_indexed(Size::Double, at, Reg::R9)),
+            [0x4c, 0x89, 0x8c, 0xcb, 0, 1, 0, 0]
+        );
     }
 
     #[test]

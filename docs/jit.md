@@ -53,7 +53,11 @@ three ways:
 
 - **Inline**: MOV, LEA, the ALU group, TEST, INC/DEC, NEG/NOT, SHL/SHR/SAR
   by a constant, IMUL, MOVZX/MOVSX, SETcc, CMOVcc, PUSH/POP, Jcc, JMP,
-  CALL, RET, and indirect CALL/JMP.
+  CALL, RET, and indirect CALL/JMP. And the common x87 instructions
+  (see "x87" below): FLD and FST/FSTP of m32, m64 and ST(i), FXCH,
+  FADD/FSUB/FSUBR/FMUL/FDIV/FDIVR of m32, m64 and the registers (with the
+  popping forms), each with `EXEC` behind it for the cases it does not
+  handle.
 - **Through the `EXEC` helper**, which runs the instruction on the CPU
   inside the block. This covers the other decoded-path instructions (MUL,
   DIV, rotates, shifts by CL, x87, accesses through FS or with 16-bit
@@ -76,6 +80,33 @@ checks before entering it:
 - EIP's page in the TLB and in RAM.
 
 The instructions blocks compile cannot change any of these.
+
+## x87
+
+While blocks run, the x87 registers, TOP, the empty bits, the status word
+and the last-instruction pointers live in slots (`slot::FPU_*`). The
+dispatch loop copies them in before each block it enters, and takes them
+back afterwards only if a block changed them (`FPU_DIRTY`); an `EXEC` of
+an instruction that may touch them (x87, FWAIT, MMX, FXSAVE/FXRSTOR, any
+`0F` instruction but the SSE ones on XMM registers only) syncs them
+around the call. The selectors of the pointers are kept as "this segment
+register's", resolved when they go back.
+
+An inline x87 instruction (`jit/lower/x87.rs`) has a fast path for the
+plain case: CR0.EM and TS clear, no exception pending, the registers it
+reads full (and ST(7) empty for a push), values normal or zero that
+convert exactly between the 80-bit format and doubles, results normal or
+zero, memory in RAM through the fast TLB. That is the case where the
+interpreter, which computes in doubles rounded to nearest, raises nothing
+and changes only the stack, C1 and the pointers, which is what the fast
+path writes after all its checks. The arithmetic runs on the host's SSE2
+(`Op::Float`, `Op::DoubleToSingle`), the stack through `Op::LoadIndexed`
+and `Op::StoreIndexed` (one of eight slots). Anything else jumps to
+`EXEC`, which runs the instruction from scratch; that path saves and
+restores the flag slots around the call, since x87 instructions leave
+EFLAGS alone and the block's flag mode must not change. The differential
+tests compare the whole saved CPU state, the x87 included, and a random
+x87 test drives every form through both paths.
 
 ## State and flags
 
@@ -290,9 +321,11 @@ Most of the remaining boot time is not in compiled code:
 - **Cheaper compilation.** Each block costs two `VirtualProtect` calls;
   allocating code in larger writable chunks would cut that.
 - **GPU/APU RAM writes** reported to the JIT (see the gap above).
-- **More inline instructions**, in the order the profile asks: x87 inline
-  rather than through EXEC, and the common SSE moves. x87 through the
-  decoded `EXEC` path (no fetch or decode per run) still costs about 1 s
-  of the 400 ms boot in the x87 code itself (memory reads, F80 to f64 and
-  back) and about 0.7 s in the helper call (registers and flags in and
-  out, the bus watch), for about 20M instructions.
+- **More inline instructions**, in the order the profile asks: the common
+  SSE moves, and the x87 forms still through `EXEC` (FILD/FIST, compares,
+  FNSTSW, FLDZ/FLD1, FCHS/FABS). With the inline x87 the 400 ms boot went
+  from about 9.5 s to about 8.3 s; the x87 left in the profile is small.
+- **Smaller x87 code.** An inline x87 instruction is long (checks,
+  conversions and the fallback call), which made compiling about twice
+  as slow and needed the 64 MiB arena; sharing the conversions out of
+  line would help.
