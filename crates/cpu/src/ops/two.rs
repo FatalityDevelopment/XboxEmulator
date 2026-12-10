@@ -50,25 +50,6 @@ impl Cpu {
             0x32 => self.rdmsr()?,
             0x33 => return unimplemented("RDPMC"),
             0x34 | 0x35 => return unimplemented("SYSENTER/SYSEXIT"),
-            0x40..=0x4F => {
-                let m = self.modrm(bus)?;
-                // The source is read whether or not the move happens.
-                let v = self.read_op(bus, os, m.op)?;
-                if self.flags.cond(op & 0xF) {
-                    self.set(os, m.reg, v);
-                }
-            }
-            0x80..=0x8F => {
-                let disp = self.fetch_imm(bus, os)?;
-                if self.flags.cond(op & 0xF) {
-                    self.jump_relative(os.sext(disp))?;
-                }
-            }
-            0x90..=0x9F => {
-                let m = self.modrm(bus)?;
-                let v = u32::from(self.flags.cond(op & 0xF));
-                self.write_op(bus, Size::Byte, m.op, v)?;
-            }
             0xA0 | 0xA8 => {
                 let seg = if op == 0xA0 { Seg::Fs } else { Seg::Gs };
                 self.push(bus, os, u32::from(self.segs[seg as usize].selector))?;
@@ -106,12 +87,6 @@ impl Cpu {
                 }
             }
             0xAA => return ud(),
-            0xAF => {
-                let m = self.modrm(bus)?;
-                let b = self.read_op(bus, os, m.op)?;
-                let r = self.imul(os, self.get(os, m.reg), b);
-                self.set(os, m.reg, r);
-            }
             0xB0 | 0xB1 => {
                 let size = if op == 0xB0 { Size::Byte } else { os };
                 let m = self.modrm(bus)?;
@@ -130,13 +105,6 @@ impl Cpu {
             0xB2 => self.load_far_pointer(bus, Seg::Ss)?,
             0xB4 => self.load_far_pointer(bus, Seg::Fs)?,
             0xB5 => self.load_far_pointer(bus, Seg::Gs)?,
-            0xB6 | 0xB7 | 0xBE | 0xBF => {
-                let size = if op & 1 == 0 { Size::Byte } else { Size::Word };
-                let m = self.modrm(bus)?;
-                let v = self.read_op(bus, size, m.op)?;
-                let v = if op >= 0xBE { size.sext(v) } else { v };
-                self.set(os, m.reg, v);
-            }
             0xBC | 0xBD => {
                 let m = self.modrm(bus)?;
                 let v = self.read_op(bus, os, m.op)?;

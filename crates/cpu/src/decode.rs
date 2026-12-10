@@ -105,6 +105,31 @@ pub(crate) enum Operand {
     Mem(Seg, u32),
 }
 
+/// No register (in [`Mem`]).
+pub(crate) const NO_REG: u8 = 8;
+
+/// A memory operand's addressing form, before the registers are read: the
+/// segment, base + index × 2^scale + displacement, at the address size.
+/// 16-bit forms use the same fields (BX+SI is base BX, index SI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Mem {
+    pub(crate) seg: Seg,
+    pub(crate) base: u8,
+    pub(crate) index: u8,
+    pub(crate) scale: u8,
+    pub(crate) disp: u32,
+    pub(crate) addr32: bool,
+}
+
+/// A ModRM `r/m` operand before its address is computed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Form {
+    /// A register.
+    Reg(u8),
+    /// Memory.
+    Mem(Mem),
+}
+
 /// A decoded ModRM byte (with its SIB byte and displacement).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ModRm {
@@ -196,68 +221,104 @@ impl Cpu {
 
     /// Fetches a ModRM byte and whatever addressing bytes follow it.
     pub(crate) fn modrm<B: Bus>(&mut self, bus: &mut B) -> Result<ModRm> {
+        let (reg, form) = self.modrm_form(bus)?;
+        Ok(ModRm { reg, op: self.operand(form) })
+    }
+
+    /// Fetches a ModRM byte and its addressing bytes: the `reg` field and
+    /// the `r/m` operand's form (the segment override applied).
+    pub(crate) fn modrm_form<B: Bus>(&mut self, bus: &mut B) -> Result<(u8, Form)> {
         let byte = self.fetch8(bus)?;
         self.last_modrm = byte;
         let md = byte >> 6;
         let reg = (byte >> 3) & 7;
         let rm = byte & 7;
         if md == 3 {
-            return Ok(ModRm { reg, op: Operand::Reg(rm) });
+            return Ok((reg, Form::Reg(rm)));
         }
-        let (offset, default) =
-            if self.p.addr32 { self.address32(bus, md, rm)? } else { self.address16(bus, md, rm)? };
-        let seg = self.p.seg.unwrap_or(default);
-        Ok(ModRm { reg, op: Operand::Mem(seg, offset) })
+        let mut mem =
+            if self.p.addr32 { self.form32(bus, md, rm)? } else { self.form16(bus, md, rm)? };
+        if let Some(seg) = self.p.seg {
+            mem.seg = seg;
+        }
+        Ok((reg, Form::Mem(mem)))
     }
 
-    fn address32<B: Bus>(&mut self, bus: &mut B, md: u8, rm: u8) -> Result<(u32, Seg)> {
-        let (base, seg) = if rm == 4 {
-            let sib = self.fetch8(bus)?;
-            let scale = sib >> 6;
-            let index = usize::from((sib >> 3) & 7);
-            let base = usize::from(sib & 7);
-            let (offset, seg) = if base == reg::EBP && md == 0 {
-                (self.fetch32(bus)?, Seg::Ds)
-            } else if base == reg::ESP || base == reg::EBP {
-                (self.regs[base], Seg::Ss)
-            } else {
-                (self.regs[base], Seg::Ds)
-            };
-            let scaled = if index == reg::ESP { 0 } else { self.regs[index] << scale };
-            (offset.wrapping_add(scaled), seg)
-        } else if rm == 5 && md == 0 {
-            return Ok((self.fetch32(bus)?, Seg::Ds));
+    /// An operand from its form: a memory operand's offset is computed from
+    /// the registers now.
+    #[inline]
+    pub(crate) fn operand(&self, form: Form) -> Operand {
+        match form {
+            Form::Reg(r) => Operand::Reg(r),
+            Form::Mem(m) => Operand::Mem(m.seg, self.effective(&m)),
+        }
+    }
+
+    /// A memory operand's offset.
+    #[inline]
+    pub(crate) fn effective(&self, m: &Mem) -> u32 {
+        let reg = |r: u8| if r == NO_REG { 0 } else { self.regs[usize::from(r)] };
+        if m.addr32 {
+            reg(m.base).wrapping_add(reg(m.index) << m.scale).wrapping_add(m.disp)
         } else {
-            let seg = if usize::from(rm) == reg::EBP { Seg::Ss } else { Seg::Ds };
-            (self.regs[usize::from(rm)], seg)
-        };
-        let disp = match md {
+            (reg(m.base) & 0xFFFF).wrapping_add(reg(m.index) & 0xFFFF).wrapping_add(m.disp) & 0xFFFF
+        }
+    }
+
+    fn form32<B: Bus>(&mut self, bus: &mut B, md: u8, rm: u8) -> Result<Mem> {
+        let mut m =
+            Mem { seg: Seg::Ds, base: NO_REG, index: NO_REG, scale: 0, disp: 0, addr32: true };
+        if rm == 4 {
+            let sib = self.fetch8(bus)?;
+            let (scale, index, base) = (sib >> 6, (sib >> 3) & 7, sib & 7);
+            if index != reg::ESP as u8 {
+                (m.index, m.scale) = (index, scale);
+            }
+            if base == reg::EBP as u8 && md == 0 {
+                m.disp = self.fetch32(bus)?;
+            } else {
+                m.base = base;
+                if base == reg::ESP as u8 || base == reg::EBP as u8 {
+                    m.seg = Seg::Ss;
+                }
+            }
+        } else if rm == 5 && md == 0 {
+            m.disp = self.fetch32(bus)?;
+            return Ok(m);
+        } else {
+            m.base = rm;
+            if rm == reg::EBP as u8 {
+                m.seg = Seg::Ss;
+            }
+        }
+        m.disp = m.disp.wrapping_add(match md {
             1 => self.fetch_simm8(bus)?,
             2 => self.fetch32(bus)?,
             _ => 0,
-        };
-        Ok((base.wrapping_add(disp), seg))
+        });
+        Ok(m)
     }
 
-    fn address16<B: Bus>(&mut self, bus: &mut B, md: u8, rm: u8) -> Result<(u32, Seg)> {
-        let r = |cpu: &Self, n: usize| cpu.regs[n] & 0xFFFF;
-        let (base, seg) = match rm {
-            0 => (r(self, reg::EBX) + r(self, reg::ESI), Seg::Ds),
-            1 => (r(self, reg::EBX) + r(self, reg::EDI), Seg::Ds),
-            2 => (r(self, reg::EBP) + r(self, reg::ESI), Seg::Ss),
-            3 => (r(self, reg::EBP) + r(self, reg::EDI), Seg::Ss),
-            4 => (r(self, reg::ESI), Seg::Ds),
-            5 => (r(self, reg::EDI), Seg::Ds),
-            6 if md == 0 => return Ok((u32::from(self.fetch16(bus)?), Seg::Ds)),
-            6 => (r(self, reg::EBP), Seg::Ss),
-            _ => (r(self, reg::EBX), Seg::Ds),
+    fn form16<B: Bus>(&mut self, bus: &mut B, md: u8, rm: u8) -> Result<Mem> {
+        let (bx, bp, si, di) = (reg::EBX as u8, reg::EBP as u8, reg::ESI as u8, reg::EDI as u8);
+        let (base, index, seg) = match rm {
+            0 => (bx, si, Seg::Ds),
+            1 => (bx, di, Seg::Ds),
+            2 => (bp, si, Seg::Ss),
+            3 => (bp, di, Seg::Ss),
+            4 => (si, NO_REG, Seg::Ds),
+            5 => (di, NO_REG, Seg::Ds),
+            6 if md == 0 => (NO_REG, NO_REG, Seg::Ds),
+            6 => (bp, NO_REG, Seg::Ss),
+            _ => (bx, NO_REG, Seg::Ds),
         };
         let disp = match md {
+            0 if rm == 6 => u32::from(self.fetch16(bus)?),
             1 => self.fetch_simm8(bus)?,
             2 => u32::from(self.fetch16(bus)?),
             _ => 0,
         };
-        Ok((base.wrapping_add(disp) & 0xFFFF, seg))
+        Ok(Mem { seg, base, index, scale: 0, disp, addr32: false })
     }
 
     /// A register of `size`: for bytes, 0–3 are AL..BL and 4–7 AH..BH.

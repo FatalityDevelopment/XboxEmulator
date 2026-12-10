@@ -416,6 +416,12 @@ impl Machine {
 
 impl Bus for Machine {
     #[inline]
+    fn code(&mut self, addr: u32) -> Option<&[u8]> {
+        let start = addr as usize;
+        self.ram.get(start..(start | 0xFFF) + 1)
+    }
+
+    #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
         match self.ram.get(addr as usize) {
             Some(&b) => b,

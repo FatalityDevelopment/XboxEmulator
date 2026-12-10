@@ -129,6 +129,8 @@ pub struct Cpu {
     /// Where instruction bytes come from without a limit check or a TLB
     /// lookup (see [`FetchWindow`]).
     pub(crate) fetch: FetchWindow,
+    /// Decoded instructions (see [`crate::icache`]).
+    pub(crate) icache: crate::icache::ICache,
 }
 
 /// A run of EIPs that are inside the code segment's limit and map, through
@@ -199,6 +201,7 @@ impl Cpu {
             start_esp: 0,
             start_flags: Flags::new(),
             fetch: FetchWindow::default(),
+            icache: crate::icache::ICache::new(),
         };
         cpu.reset();
         cpu
@@ -427,7 +430,10 @@ impl Cpu {
             self.fetch.len = 0;
         }
         let trap = self.flags.other & eflags::TF != 0;
-        let result = self.execute(bus);
+        let result = match self.cached(bus) {
+            Some(d) => self.run_cached(bus, &d),
+            None => self.execute(bus),
+        };
         self.cycles += 1;
         match result {
             Ok(()) if trap => {

@@ -15,7 +15,8 @@ description: How to add, fix or review x86 instructions in crates/cpu (Pentium I
 | `crates/cpu/src/flags.rs` | lazy EFLAGS: `add`/`adc`/`sub`/`sbb` keep operands, `result` stores CF/OF/AF, `set_arith` stores all six; `cond(cc)` |
 | `crates/cpu/src/alu.rs` | the ALU ops, INC/DEC/NEG, shifts and rotates, SHLD/SHRD, MUL/IMUL/DIV/IDIV, BSF/BSR, BCD adjusts |
 | `crates/cpu/src/mmu.rs` | segment checks (`linear`), `read`/`write` through a segment, linear access (page-crossing split), the page walk with A/D bits, the TLB, push/pop |
-| `crates/cpu/src/ops/mod.rs` | prefix loop (`execute`), LOCK validation, the one-byte opcode map, groups 3 and 5, far pointers, ENTER |
+| `crates/cpu/src/icache.rs` | the decoded-instruction cache: `decode_op` turns the common integer instructions into a `Decoded` (operation, size, reg, the r/m addressing `Form`, immediate, prefixes) and `run_decoded` is their **only** implementation; entries keyed by physical address keep the bytes and are used only while RAM still holds them (`Bus::code`) |
+| `crates/cpu/src/ops/mod.rs` | prefix loop (`execute`: tries `decode_op` before the maps), LOCK validation, the one-byte opcode map, group 5's far forms, far pointers, ENTER |
 | `crates/cpu/src/ops/two.rs` | the `0F xx` map, BT family |
 | `crates/cpu/src/string.rs` | MOVS/CMPS/STOS/LODS/SCAS/INS/OUTS and REP |
 | `crates/cpu/src/system.rs` | descriptor loads, segment loads, far JMP/CALL/RET, IRET, EFLAGS masks, MOV CR/DR, groups 6 and 7, CPUID, RDTSC, RDMSR/WRMSR, IN/OUT |
@@ -99,9 +100,13 @@ An instruction the Pentium III lacks raises #UD, as on hardware.
 
 ## Known hard parts (plan for them)
 
-- Speed: fetch decodes byte by byte through the TLB. A decoded-instruction
-  cache per physical page (invalidated on writes to it) is the next step,
-  then a JIT.
+- Speed: instruction bytes come through the fetch window (`FetchWindow`
+  in `cpu.rs`: one page's mapping, re-checked once per step), and the
+  common integer instructions through the decoded-instruction cache.
+  Moving an instruction into the cache means: decode it in `decode_op`,
+  run it in `run_decoded`, delete its arm from the opcode map (one
+  implementation), and cover it with a test that runs it repeatedly.
+  Next: the rest of the integer set, then a JIT.
 - Self-modifying code: the kernel decompresses and patches code; any decode
   cache must see writes.
 - x87 precision: values are stored exactly as `F80`; arithmetic and

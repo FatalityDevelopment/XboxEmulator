@@ -116,6 +116,11 @@ impl TestBus {
 }
 
 impl Bus for TestBus {
+    fn code(&mut self, addr: u32) -> Option<&[u8]> {
+        let start = addr as usize;
+        self.ram.get(start..(start | 0xFFF) + 1)
+    }
+
     fn read8(&mut self, addr: u32) -> u8 {
         self.get(addr, 1) as u8
     }

@@ -324,7 +324,8 @@ fn privileged_instructions_fault_outside_ring_0() {
 #[test]
 fn code_that_patches_its_next_instruction_runs_the_patch() {
     let (mut cpu, mut bus) = pm(&[
-        &[0xc6, 0x05, 0x07, 0x10, 0x00, 0x00, 0x40], // mov byte ptr [0x1007], 0x40 (inc eax)
+        // The next instruction becomes 0x40, inc eax.
+        &[0xc6, 0x05, 0x07, 0x10, 0x00, 0x00, 0x40], // mov byte ptr [0x1007], 0x40
         &[0x41],                                     // inc ecx, until patched
     ]);
     run(&mut cpu, &mut bus, 2);
@@ -356,8 +357,10 @@ fn a_far_jump_to_another_code_base_fetches_from_it() {
     // CS base 0 → 0x800, landing at offset 0x1005: inside the old base's
     // run of offsets 0x1000–0x1FFF, but linear 0x1805.
     let (mut cpu, mut bus) = real(&[
-        &[0xea, 0x05, 0x10, 0x80, 0x00], // jmp 0x80:0x1005
-        &[0x41, 0x41],                   // inc cx; inc cx — offset 0x1005 of the old base
+        // jmp 0x80:0x1005 (16-bit)
+        &[0xea, 0x05, 0x10, 0x80, 0x00],
+        // inc cx; inc cx, at offset 0x1005 of the old base
+        &[0x41, 0x41],
     ]);
     bus.load(0x1805, &[0x40, 0x40]); // inc ax; inc ax
     run(&mut cpu, &mut bus, 3);

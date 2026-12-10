@@ -27,6 +27,11 @@ impl Ram {
 }
 
 impl Bus for Ram {
+    fn code(&mut self, addr: u32) -> Option<&[u8]> {
+        let start = (addr & Self::MASK) as usize;
+        self.0.get(start..(start | 0xFFF) + 1)
+    }
+
     #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
         self.0[(addr & Self::MASK) as usize]
