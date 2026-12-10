@@ -43,6 +43,7 @@ pub use display::{Mode, Picture};
 pub use kelvin::KELVIN;
 pub use pfifo::{DmaObject, Method, dma_object};
 pub use pgraph::{DrawStats, PixelWrite};
+pub use vsh::disassemble as disassemble_vertex_program;
 
 use kelvin::Kelvin;
 use pfifo::Pfifo;

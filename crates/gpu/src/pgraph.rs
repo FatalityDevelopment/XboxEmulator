@@ -133,12 +133,28 @@ impl Surface {
         }
     }
 
+    /// A colour pixel's address and size, if it is inside the surface's
+    /// limit.
+    fn color_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
+        let bpp = color_bpp(self.format) as u32;
+        let off = self.offset + self.pixel_offset(x as u32, y as u32, self.pitch, bpp);
+        if off.saturating_add(bpp - 1) > self.limit {
+            return None;
+        }
+        Some((self.base.wrapping_add(off) as usize, bpp as usize))
+    }
+
+    /// Bytes per zeta pixel (`None` without a zeta surface).
+    fn zeta_bpp(&self) -> Option<usize> {
+        match self.z_format {
+            1 => Some(2),
+            2 => Some(4),
+            _ => None,
+        }
+    }
+
     fn zeta_at(&self, x: i32, y: i32) -> Option<(usize, usize)> {
-        let bpp = match self.z_format {
-            1 => 2,
-            2 => 4,
-            _ => return None,
-        };
+        let bpp = self.zeta_bpp()? as u32;
         let off = self.z_offset + self.pixel_offset(x as u32, y as u32, self.z_pitch, bpp);
         if off.saturating_add(bpp - 1) > self.z_limit {
             return None;
@@ -149,13 +165,7 @@ impl Surface {
     /// The depth and stencil at a pixel.
     pub(crate) fn read_zeta(&self, ram: &[u8], x: i32, y: i32) -> Option<(u32, u32)> {
         let (at, n) = self.zeta_at(x, y)?;
-        let b = ram.get(at..at + n)?;
-        Some(if n == 2 {
-            (u32::from(u16::from_le_bytes([b[0], b[1]])), 0)
-        } else {
-            let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-            (v >> 8, v & 0xFF)
-        })
+        ram.get(at..at + n).map(decode_zeta)
     }
 
     /// Writes depth and/or stencil at a pixel.
@@ -168,17 +178,9 @@ impl Surface {
         stencil: Option<u32>,
     ) {
         let Some((at, n)) = self.zeta_at(x, y) else { return };
-        let Some(b) = ram.get_mut(at..at + n) else { return };
-        if n == 2 {
-            if let Some(d) = depth {
-                b.copy_from_slice(&(d as u16).to_le_bytes());
-            }
-            return;
+        if let Some(b) = ram.get_mut(at..at + n) {
+            encode_zeta(b, depth, stencil);
         }
-        let old = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        let d = depth.map_or(old >> 8, |d| d & 0xFF_FFFF);
-        let s = stencil.map_or(old & 0xFF, |s| s & 0xFF);
-        b.copy_from_slice(&(d << 8 | s).to_le_bytes());
     }
 }
 
@@ -256,7 +258,16 @@ pub struct PixelWrite {
     /// The drawing state that made it, in words: the texture stages and
     /// the combiners.
     pub state: String,
+    /// The vertex program that transformed it (empty in fixed function),
+    /// from its start slot to its final instruction, and the constants.
+    pub program: Vec<[u32; 4]>,
+    /// The vertex program constants (empty in fixed function).
+    pub constants: Vec<[f32; 4]>,
 }
+
+/// Draw calls whose triangles' bounding boxes add up to at least this many
+/// pixels are drawn on all cores.
+const PARALLEL_PIXELS: usize = 16 * 1024;
 
 /// The most writes a pixel history keeps.
 const HISTORY: usize = 512;
@@ -283,6 +294,8 @@ pub(crate) struct Geometry {
     counters: Counters,
     /// The watched pixel's address and its writes.
     watch: Option<u32>,
+    /// The draw size from which drawing uses all cores.
+    parallel_pixels: usize,
     history: std::cell::RefCell<Vec<PixelWrite>>,
     attrs: [[f32; 4]; attr::COUNT],
     array_format: [u32; attr::COUNT],
@@ -326,6 +339,7 @@ impl Default for Geometry {
             stats: DrawStats::default(),
             counters: Counters::default(),
             watch: None,
+            parallel_pixels: PARALLEL_PIXELS,
             history: std::cell::RefCell::default(),
             attrs,
             array_format: [0; attr::COUNT],
@@ -530,13 +544,63 @@ impl Geometry {
 
     /// Texture stage `u`'s shader mode.
     fn stage_mode(&self, u: usize) -> u32 {
-        (self.shader_stages >> (5 * u)) & 0x1F
+        self.shader().stage_mode(u)
     }
 
-    /// Whether texture stage `u` samples its (enabled) texture.
-    fn samples(&self, u: usize) -> bool {
-        matches!(self.stage_mode(u), stage::PROJECT2D | stage::PROJECT3D | stage::CUBEMAP)
-            && self.units[u].enabled()
+    /// The read-only shading state, which threads can share.
+    fn shader(&self) -> Shader<'_> {
+        Shader {
+            units: &self.units,
+            stages: self.shader_stages,
+            dma: self.dma_texture,
+            shadow_func: self.shadow_func,
+            combiners: &self.combiners,
+            fragment: &self.fragment,
+            fog: self.fog_enabled.then_some((self.fog_mode, self.fog_params)),
+            clip: (self.clip_min, self.clip_max),
+        }
+    }
+
+    /// Commits a shaded fragment to RAM: the tests, blending, the write
+    /// masks, the counters and the pixel history.
+    fn commit(&self, x: i32, y: i32, shaded: &Shaded, ram: &mut [u8], s: &Surface) {
+        let result = commit_to(&self.fragment, shaded, &mut RamPixels { ram, s }, x, y, s.format);
+        bump(&self.counters.fragments);
+        let Commit::Written { before, src, after } = result else {
+            bump(&self.counters.rejected);
+            return;
+        };
+        bump(&self.counters.written);
+        if let Some(at) = self.watch
+            && pixel_address(s, x, y) == at
+            && let Some(lit) = &shaded.lit
+        {
+            let mut history = self.history.borrow_mut();
+            if history.len() < HISTORY {
+                let (_, program, constants) = self.program.snapshot();
+                history.push(PixelWrite {
+                    primitive: self.stats.primitives,
+                    before,
+                    primary: lit.frag.color,
+                    secondary: lit.frag.specular,
+                    coords: lit.frag.tex,
+                    textures: lit.textures,
+                    source: src,
+                    after,
+                    state: self.describe(),
+                    program: if self.program_mode { program } else { Vec::new() },
+                    constants: if self.program_mode { constants } else { Vec::new() },
+                });
+            }
+        }
+    }
+
+    /// Shades and commits one fragment with no level of detail (points
+    /// and lines).
+    fn shade(&self, x: i32, y: i32, f: &Frag, ram: &mut [u8], s: &Surface) {
+        let zeta = s.read_zeta(ram, x, y);
+        let shaded = self.shader().shade(f.z, || *f, |_| [0.0; UNITS], ram, zeta, s);
+        self.commit(x, y, &shaded, ram, s);
     }
 
     /// The vertex program and constants, for diagnostics.
@@ -544,7 +608,6 @@ impl Geometry {
         self.program.snapshot()
     }
 
-    /// The statistics so far.
     /// Watches the pixel at physical address `at` (or nothing), clearing
     /// its history.
     pub(crate) fn watch(&mut self, at: Option<u32>) {
@@ -558,7 +621,20 @@ impl Geometry {
             .map(|u| format!("{}:{}", self.stage_mode(u), self.units[u].describe()))
             .collect();
         format!(
-            "stages {}; shadow func {}; vertex program {}; {}",
+            "arrays {}; stages {}; shadow func {}; vertex program {}; {}",
+            (0..attr::COUNT)
+                .filter(|&a| (self.array_format[a] >> 4) & 0xF != 0)
+                .map(|a| {
+                    let o = self.array_offset[a];
+                    let dma = self.dma_vertex[usize::from(o & 0x8000_0000 != 0)];
+                    format!(
+                        "{a}:{:x}@{:08x}",
+                        self.array_format[a],
+                        dma.base.wrapping_add(o & 0x7FFF_FFFF)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
             stages.join(" "),
             self.shadow_func,
             self.program_mode,
@@ -571,6 +647,7 @@ impl Geometry {
         self.history.borrow().clone()
     }
 
+    /// The statistics so far.
     pub(crate) fn stats(&self) -> DrawStats {
         let c = &self.counters;
         DrawStats {
@@ -746,9 +823,7 @@ impl Geometry {
                         .collect(),
                     _ => Vec::new(),
                 };
-                for [a, b, c] in tris {
-                    self.triangle(&vs[a], &vs[b], &vs[c], ram, surface);
-                }
+                self.triangles(&vs, &tris, ram, surface);
             }
         }
         self.primitive = 0;
@@ -767,6 +842,136 @@ struct Frag {
     z: f32,
 }
 
+/// A fragment after shading, waiting for its tests and write.
+struct Shaded {
+    z: u32,
+    zeta: Option<(u32, u32)>,
+    /// `None` when the stencil or depth test already rejected it.
+    lit: Option<Lit>,
+}
+
+/// A shaded fragment's colour and what made it.
+struct Lit {
+    color: [f32; 4],
+    textures: [[f32; 4]; UNITS],
+    frag: Frag,
+}
+
+/// The state shading reads (textures, combiners, fog, the depth and stencil
+/// setup): shared by the threads that shade one triangle's rows.
+#[derive(Clone, Copy)]
+struct Shader<'a> {
+    units: &'a [Unit; UNITS],
+    stages: u32,
+    dma: [DmaObject; 2],
+    shadow_func: u32,
+    combiners: &'a Combiners,
+    fragment: &'a Fragment,
+    /// Fog's mode and parameters, when fog is on.
+    fog: Option<(u32, [f32; 3])>,
+    /// The depth clip range (min, max or the zeta format's).
+    clip: (f32, Option<f32>),
+}
+
+impl Shader<'_> {
+    /// Texture stage `u`'s shader mode.
+    fn stage_mode(&self, u: usize) -> u32 {
+        (self.stages >> (5 * u)) & 0x1F
+    }
+
+    /// Whether texture stage `u` samples its (enabled) texture.
+    fn samples(&self, u: usize) -> bool {
+        matches!(self.stage_mode(u), stage::PROJECT2D | stage::PROJECT3D | stage::CUBEMAP)
+            && self.units[u].enabled()
+    }
+
+    /// Shades a fragment at `depth` over the depth and stencil `zeta`:
+    /// unless the stencil or depth test rejects it already, its values
+    /// (`frag` interpolates them), textures (at the level of detail `lod`
+    /// gives) and colour. Reads RAM only.
+    #[allow(clippy::too_many_arguments)]
+    fn shade(
+        &self,
+        depth: f32,
+        frag: impl FnOnce() -> Frag,
+        lod: impl FnOnce(&Frag) -> [f32; UNITS],
+        ram: &[u8],
+        zeta: Option<(u32, u32)>,
+        s: &Surface,
+    ) -> Shaded {
+        let z_max = self.clip.1.unwrap_or(s.depth_max() as f32);
+        let z = depth.clamp(self.clip.0, z_max).round() as u32;
+        // Most hidden fragments fail the depth test: skip their shading.
+        if self.fragment.fails_early(z, zeta) == Some(true) {
+            return Shaded { z, zeta, lit: None };
+        }
+        let mut f = frag();
+        f.lod = lod(&f);
+        let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
+            if self.stage_mode(u) == stage::PASSTHRU {
+                f.tex[u].map(|c| c.clamp(0.0, 1.0))
+            } else if self.samples(u) {
+                self.sample(u, &f, ram)
+            } else {
+                [0.0, 0.0, 0.0, 1.0]
+            }
+        });
+        let fog = self.fog.map_or(1.0, |(mode, params)| fog_factor(mode, params, f.fog));
+        let mut color = f.color;
+        if self.combiners.programmed {
+            color = self.combiners.run(&Inputs {
+                primary: color,
+                secondary: f.specular,
+                textures,
+                fog,
+            });
+        } else {
+            if self.samples(0) {
+                for (c, t) in color.iter_mut().zip(textures[0]) {
+                    *c *= t;
+                }
+            }
+            let fog_color = self.combiners.fog_color();
+            for i in 0..3 {
+                color[i] = fog_color[i] + (color[i] - fog_color[i]) * fog;
+            }
+        }
+        Shaded { z, zeta, lit: Some(Lit { color, textures, frag: f }) }
+    }
+
+    /// Texture stage `u`'s lookup for a fragment: projective (s/q, t/q),
+    /// a cube map in direction (s, t, r), or a shadow map compared with r/q.
+    fn sample(&self, u: usize, f: &Frag, ram: &[u8]) -> [f32; 4] {
+        let unit = &self.units[u];
+        let [s, t, r, q] = f.tex[u];
+        let mode = self.stage_mode(u);
+        if mode == stage::CUBEMAP || unit.cube() {
+            // The level of detail of a direction is not tracked: level 0.
+            return unit.sample_cube(ram, self.dma, [s, t, r], 0.0);
+        }
+        let q = if q == 0.0 { 1.0 } else { q };
+        if mode == stage::PROJECT3D && unit.depth() {
+            let lit = unit.shadow(ram, self.dma, s / q, t / q, r / q, self.shadow_func);
+            return [lit; 4];
+        }
+        unit.sample(ram, self.dma, s / q, t / q, f.lod[u])
+    }
+}
+
+/// The fog factor (1 = no fog) of a fog coordinate. Linear is p0 + c × p1;
+/// the exponential modes are exp2 of that (squared for EXP2); the _ABS
+/// modes use |c|. Check the exponential forms against xemu.
+fn fog_factor(mode: u32, params: [f32; 3], c: f32) -> f32 {
+    let c = if matches!(mode, 0x802..=0x804) { c.abs() } else { c };
+    let x = params[0] + c * params[1];
+    let f = match mode {
+        0x800 | 0x802 => x.exp2(),
+        0x801 | 0x803 => (-(x * x)).exp2(),
+        _ => x,
+    };
+    f.clamp(0.0, 1.0)
+}
+
 /// The values at weights (w0, w1, w2) of three vertices.
 fn blend3(v: [&Vertex; 3], w: [f32; 3]) -> Frag {
     let mix = |f: &dyn Fn(&Vertex) -> f32| f(v[0]) * w[0] + f(v[1]) * w[1] + f(v[2]) * w[2];
@@ -781,13 +986,14 @@ fn blend3(v: [&Vertex; 3], w: [f32; 3]) -> Frag {
 }
 
 impl Geometry {
-    /// Rasterizes one triangle through the fragment pipeline.
-    fn triangle(&self, a: &Vertex, b: &Vertex, c: &Vertex, ram: &mut [u8], s: &Surface) {
+    /// Sets a triangle up for rasterizing — `None` when it is degenerate,
+    /// culled or off the surface (counted).
+    fn setup(&self, a: &Vertex, b: &Vertex, c: &Vertex, s: &Surface) -> Option<Tri> {
         bump(&self.counters.triangles);
         let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
         if area == 0.0 || !area.is_finite() {
             bump(&self.counters.degenerate);
-            return;
+            return None;
         }
         if self.cull {
             // A positive area is clockwise on a y-down screen.
@@ -800,7 +1006,7 @@ impl Geometry {
             };
             if culled {
                 bump(&self.counters.culled);
-                return;
+                return None;
             }
         }
         // Orient so edge functions are >= 0 inside.
@@ -811,55 +1017,81 @@ impl Geometry {
         let max_y = a.y.max(b.y).max(c.y).ceil().min(s.y1 as f32) as i32;
         if min_x > max_x || min_y > max_y {
             bump(&self.counters.off_surface);
-            return;
+            return None;
         }
-        let edge = |p: &Vertex, q: &Vertex, x: f32, y: f32| {
-            (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)
-        };
-        // Top-left rule: a pixel exactly on an edge belongs to the triangle
-        // only for top and left edges.
-        let top_left = |p: &Vertex, q: &Vertex| (p.y == q.y && q.x < p.x) || q.y < p.y;
-        let inside = |w: f32, p: &Vertex, q: &Vertex| w > 0.0 || (w == 0.0 && top_left(p, q));
-        // Screen-space and perspective-correct weights at a point.
-        let weights = |px: f32, py: f32| {
-            let l =
-                [edge(b, c, px, py) / area, edge(c, a, px, py) / area, edge(a, b, px, py) / area];
-            let q = l[0] * a.w_inv + l[1] * b.w_inv + l[2] * c.w_inv;
-            let p = if q != 0.0 {
-                [l[0] * a.w_inv / q, l[1] * b.w_inv / q, l[2] * c.w_inv / q]
-            } else {
-                l
-            };
-            (l, p)
-        };
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-                if !(inside(edge(b, c, px, py), b, c)
-                    && inside(edge(c, a, px, py), c, a)
-                    && inside(edge(a, b, px, py), a, b))
-                {
-                    continue;
-                }
-                let (l, p) = weights(px, py);
-                let mut f = blend3([a, b, c], p);
-                f.z = a.z * l[0] + b.z * l[1] + c.z * l[2];
-                // The level of detail from the coordinates one pixel across
-                // and one down.
-                let (_, px1) = weights(px + 1.0, py);
-                let (_, py1) = weights(px, py + 1.0);
-                let (fx, fy) = (blend3([a, b, c], px1), blend3([a, b, c], py1));
-                for u in 0..UNITS {
-                    if self.samples(u) {
-                        let (w, h) = self.units[u].scale();
-                        let d = |g: &Frag| {
-                            ((g.tex[u][0] - f.tex[u][0]) * w).hypot((g.tex[u][1] - f.tex[u][1]) * h)
-                        };
-                        f.lod[u] = d(&fx).max(d(&fy)).max(1e-12).log2();
+        Some(Tri { v: [*a, *b, *c], area, min_x, max_x, min_y, max_y })
+    }
+
+    /// Draws a draw call's triangles. Big ones go to all cores: the
+    /// surface is cut into bands of rows, each band renders every triangle
+    /// that touches it, in order, into its own copy of those pixels, and
+    /// the copies go back to RAM — the same result as drawing them one by
+    /// one, since each pixel belongs to one band.
+    fn triangles(&self, vs: &[Vertex], tris: &[[usize; 3]], ram: &mut [u8], s: &Surface) {
+        let set: Vec<Tri> =
+            tris.iter().filter_map(|&[a, b, c]| self.setup(&vs[a], &vs[b], &vs[c], s)).collect();
+        let pixels: usize = set.iter().map(Tri::pixels).sum();
+        let shader = self.shader();
+        if pixels < self.parallel_pixels || self.watch.is_some() {
+            for tri in &set {
+                for y in tri.min_y..=tri.max_y {
+                    let Some((x0, x1)) = tri.span(y) else { continue };
+                    for x in x0..=x1 {
+                        let Some((depth, p)) = tri.cover(x, y) else { continue };
+                        let zeta = s.read_zeta(ram, x, y);
+                        let frag = || tri.frag(depth, p);
+                        let lod = |f: &Frag| tri.lod(&shader, x, y, f);
+                        let shaded = shader.shade(depth, frag, lod, ram, zeta, s);
+                        self.commit(x, y, &shaded, ram, s);
                     }
                 }
-                self.shade(x, y, &f, ram, s);
             }
+            return;
+        }
+        use rayon::prelude::*;
+        let min_y = set.iter().map(|t| t.min_y).min().unwrap_or(0);
+        let max_y = set.iter().map(|t| t.max_y).max().unwrap_or(-1);
+        let min_x = set.iter().map(|t| t.min_x).min().unwrap_or(0);
+        let max_x = set.iter().map(|t| t.max_x).max().unwrap_or(-1);
+        // About four bands per core, so the busy ones can be shared out.
+        let rows = (max_y - min_y + 1) as usize;
+        let per_band = rows.div_ceil(4 * rayon::current_num_threads()).max(1) as i32;
+        let bands: Vec<(i32, i32)> = (min_y..=max_y)
+            .step_by(per_band as usize)
+            .map(|y0| (y0, (y0 + per_band - 1).min(max_y)))
+            .filter(|&(y0, y1)| set.iter().any(|t| t.min_y <= y1 && t.max_y >= y0))
+            .collect();
+        let fragment = &self.fragment;
+        let shared: &[u8] = ram;
+        let done: Vec<Band> = bands
+            .par_iter()
+            .map(|&(y0, y1)| {
+                let mut band = Band::new(s, min_x, max_x, y0, y1);
+                for tri in set.iter().filter(|t| t.min_y <= y1 && t.max_y >= y0) {
+                    for y in tri.min_y.max(y0)..=tri.max_y.min(y1) {
+                        let Some((x0, x1)) = tri.span(y) else { continue };
+                        for x in x0..=x1 {
+                            let Some((depth, p)) = tri.cover(x, y) else { continue };
+                            let mut px = BandPixels { band: &mut band, ram: shared, s };
+                            let zeta = px.zeta(x, y).map(|b| decode_zeta(b));
+                            let frag = || tri.frag(depth, p);
+                            let lod = |f: &Frag| tri.lod(&shader, x, y, f);
+                            let shaded = shader.shade(depth, frag, lod, shared, zeta, s);
+                            let result = commit_to(fragment, &shaded, &mut px, x, y, s.format);
+                            band.count(&result);
+                        }
+                    }
+                }
+                band
+            })
+            .collect();
+        for band in done {
+            let [fragments, rejected, written] = band.counts;
+            let add = |c: &Cell<u64>, n: u64| c.set(c.get() + n);
+            add(&self.counters.fragments, fragments);
+            add(&self.counters.rejected, rejected);
+            add(&self.counters.written, written);
+            band.write_back(ram, s);
         }
     }
 
@@ -896,155 +1128,349 @@ impl Geometry {
             self.shade(x, y, &f, ram, s);
         }
     }
-
-    /// The fog factor (1 = no fog) of a fog coordinate. Linear is
-    /// p0 + c × p1; the exponential modes are exp2 of that (squared for
-    /// EXP2); the _ABS modes use |c|. Check the exponential forms against
-    /// xemu.
-    fn fog_factor(&self, c: f32) -> f32 {
-        let c = if matches!(self.fog_mode, 0x802..=0x804) { c.abs() } else { c };
-        let x = self.fog_params[0] + c * self.fog_params[1];
-        let f = match self.fog_mode {
-            0x800 | 0x802 => x.exp2(),
-            0x801 | 0x803 => (-(x * x)).exp2(),
-            _ => x,
-        };
-        f.clamp(0.0, 1.0)
-    }
-
-    /// Texture stage `u`'s lookup for a fragment: projective (s/q, t/q),
-    /// a cube map in direction (s, t, r), or a shadow map compared with r/q.
-    fn sample(&self, u: usize, f: &Frag, ram: &[u8]) -> [f32; 4] {
-        let unit = &self.units[u];
-        let [s, t, r, q] = f.tex[u];
-        let mode = self.stage_mode(u);
-        if mode == stage::CUBEMAP || unit.cube() {
-            // The level of detail of a direction is not tracked: level 0.
-            return unit.sample_cube(ram, self.dma_texture, [s, t, r], 0.0);
-        }
-        let q = if q == 0.0 { 1.0 } else { q };
-        if mode == stage::PROJECT3D && unit.depth() {
-            let lit = unit.shadow(ram, self.dma_texture, s / q, t / q, r / q, self.shadow_func);
-            return [lit; 4];
-        }
-        unit.sample(ram, self.dma_texture, s / q, t / q, f.lod[u])
-    }
-
-    /// Shades one fragment: textures, fog, the combiners, then the tests,
-    /// blending and the write.
-    fn shade(&self, x: i32, y: i32, f: &Frag, ram: &mut [u8], s: &Surface) {
-        bump(&self.counters.fragments);
-        let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
-            if self.stage_mode(u) == stage::PASSTHRU {
-                f.tex[u].map(|c| c.clamp(0.0, 1.0))
-            } else if self.samples(u) {
-                self.sample(u, f, ram)
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
-            }
-        });
-        let fog = if self.fog_enabled { self.fog_factor(f.fog) } else { 1.0 };
-        let mut color = f.color;
-        if self.combiners.programmed {
-            color = self.combiners.run(&Inputs {
-                primary: color,
-                secondary: f.specular,
-                textures,
-                fog,
-            });
-        } else {
-            if self.samples(0) {
-                for (c, t) in color.iter_mut().zip(textures[0]) {
-                    *c *= t;
-                }
-            }
-            let fog_color = self.combiners.fog_color();
-            for i in 0..3 {
-                color[i] = fog_color[i] + (color[i] - fog_color[i]) * fog;
-            }
-        }
-        let z_max = self.clip_max.unwrap_or(s.depth_max() as f32);
-        let z = f.z.clamp(self.clip_min, z_max).round() as u32;
-        let zeta = s.read_zeta(ram, x, y);
-        let out = self.fragment.test(color, z, zeta);
-        if out.depth.is_some() || out.stencil.is_some() {
-            s.write_zeta(ram, x, y, out.depth, out.stencil);
-        }
-        let Some(src) = out.color else {
-            bump(&self.counters.rejected);
-            return;
-        };
-        bump(&self.counters.written);
-        let dst = read_pixel(ram, s, x, y);
-        let blended = self.fragment.blend(src, dst);
-        let writes = self.fragment.writes();
-        let color = std::array::from_fn(|i| if writes[i] { blended[i] } else { dst[i] });
-        write_pixel(ram, s, x, y, color);
-        if let Some(at) = self.watch
-            && pixel_address(s, x, y) == at
-        {
-            let mut history = self.history.borrow_mut();
-            if history.len() < HISTORY {
-                history.push(PixelWrite {
-                    primitive: self.stats.primitives,
-                    before: dst,
-                    primary: f.color,
-                    secondary: f.specular,
-                    coords: f.tex,
-                    textures,
-                    source: src,
-                    after: read_pixel(ram, s, x, y),
-                    state: self.describe(),
-                });
-            }
-        }
-    }
 }
 
-/// Reads a pixel as RGBA 0–1.
 /// The physical address of a colour surface pixel.
 fn pixel_address(s: &Surface, x: i32, y: i32) -> u32 {
-    let bpp: u32 = if matches!(s.format & 0xF, 1..=3) { 2 } else { 4 };
+    let bpp = color_bpp(s.format) as u32;
     s.base.wrapping_add(s.offset + s.pixel_offset(x as u32, y as u32, s.pitch, bpp))
 }
 
-fn read_pixel(ram: &[u8], s: &Surface, x: i32, y: i32) -> [f32; 4] {
-    let bpp: u32 = if matches!(s.format & 0xF, 1..=3) { 2 } else { 4 };
-    let at = pixel_address(s, x, y) as usize;
-    let Some(px) = ram.get(at..at + bpp as usize) else { return [0.0; 4] };
-    if bpp == 4 {
+/// Bytes per pixel of a colour surface format.
+fn color_bpp(format: u32) -> usize {
+    if matches!(format & 0xF, 1..=3) { 2 } else { 4 }
+}
+
+/// A colour surface pixel's bytes to RGBA.
+fn decode_color(px: &[u8], format: u32) -> [f32; 4] {
+    if px.len() == 4 {
         let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
         let ch = |shift: u32| ((v >> shift) & 0xFF) as f32 / 255.0;
         return [ch(16), ch(8), ch(0), ch(24)];
     }
     let v = u32::from(u16::from_le_bytes([px[0], px[1]]));
-    if s.format & 0xF == 3 {
+    if format & 0xF == 3 {
         [((v >> 11) & 31) as f32 / 31.0, ((v >> 5) & 63) as f32 / 63.0, (v & 31) as f32 / 31.0, 1.0]
     } else {
         [((v >> 10) & 31) as f32 / 31.0, ((v >> 5) & 31) as f32 / 31.0, (v & 31) as f32 / 31.0, 1.0]
     }
 }
 
-/// Writes a pixel in the surface's format.
-fn write_pixel(ram: &mut [u8], s: &Surface, x: i32, y: i32, color: [f32; 4]) {
-    let bpp: u32 = if matches!(s.format & 0xF, 1..=3) { 2 } else { 4 };
-    let off = s.offset + s.pixel_offset(x as u32, y as u32, s.pitch, bpp);
-    if off.saturating_add(bpp - 1) > s.limit {
-        return;
-    }
-    let at = s.base.wrapping_add(off) as usize;
-    let Some(px) = ram.get_mut(at..at + bpp as usize) else { return };
+/// RGBA to a colour surface pixel's bytes.
+fn encode_color(px: &mut [u8], format: u32, color: [f32; 4]) {
     let q = |v: f32, max: f32| (v.clamp(0.0, 1.0) * max).round() as u32;
     let [r, g, b, a] = color;
-    if bpp == 4 {
+    if px.len() == 4 {
         let v = q(a, 255.0) << 24 | q(r, 255.0) << 16 | q(g, 255.0) << 8 | q(b, 255.0);
         px.copy_from_slice(&v.to_le_bytes());
-    } else if s.format & 0xF == 3 {
+    } else if format & 0xF == 3 {
         let v = q(r, 31.0) << 11 | q(g, 63.0) << 5 | q(b, 31.0);
         px.copy_from_slice(&(v as u16).to_le_bytes());
     } else {
         let v = q(r, 31.0) << 10 | q(g, 31.0) << 5 | q(b, 31.0);
         px.copy_from_slice(&(v as u16).to_le_bytes());
+    }
+}
+
+/// A zeta pixel's bytes (Z16, or Z24S8 with the stencil in the low byte)
+/// to depth and stencil.
+fn decode_zeta(b: &[u8]) -> (u32, u32) {
+    if b.len() == 2 {
+        (u32::from(u16::from_le_bytes([b[0], b[1]])), 0)
+    } else {
+        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        (v >> 8, v & 0xFF)
+    }
+}
+
+/// Writes depth and/or stencil into a zeta pixel's bytes.
+fn encode_zeta(b: &mut [u8], depth: Option<u32>, stencil: Option<u32>) {
+    if b.len() == 2 {
+        if let Some(d) = depth {
+            b.copy_from_slice(&(d as u16).to_le_bytes());
+        }
+        return;
+    }
+    let old = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let d = depth.map_or(old >> 8, |d| d & 0xFF_FFFF);
+    let s = stencil.map_or(old & 0xFF, |s| s & 0xFF);
+    b.copy_from_slice(&(d << 8 | s).to_le_bytes());
+}
+
+/// Where fragments land: a pixel's colour and zeta bytes, if it has them.
+trait Pixels {
+    fn color(&mut self, x: i32, y: i32) -> Option<&mut [u8]>;
+    fn zeta(&mut self, x: i32, y: i32) -> Option<&mut [u8]>;
+}
+
+/// The surfaces in RAM.
+struct RamPixels<'a> {
+    ram: &'a mut [u8],
+    s: &'a Surface,
+}
+
+impl Pixels for RamPixels<'_> {
+    fn color(&mut self, x: i32, y: i32) -> Option<&mut [u8]> {
+        let (at, n) = self.s.color_at(x, y)?;
+        self.ram.get_mut(at..at + n)
+    }
+
+    fn zeta(&mut self, x: i32, y: i32) -> Option<&mut [u8]> {
+        let (at, n) = self.s.zeta_at(x, y)?;
+        self.ram.get_mut(at..at + n)
+    }
+}
+
+/// A band of rows' private copy of the surfaces, loaded pixel by pixel as
+/// fragments reach them, then written back.
+struct Band {
+    x0: i32,
+    y0: i32,
+    width: usize,
+    cbpp: usize,
+    zbpp: usize,
+    color: Vec<u8>,
+    zeta: Vec<u8>,
+    /// Per pixel: bit 0 colour loaded, bit 1 colour missing (off RAM or
+    /// past the limit), bits 2 and 3 the same for zeta.
+    state: Vec<u8>,
+    /// Fragments, rejected, written.
+    counts: [u64; 3],
+}
+
+impl Band {
+    fn new(s: &Surface, x0: i32, x1: i32, y0: i32, y1: i32) -> Self {
+        let width = (x1 - x0 + 1) as usize;
+        let n = width * (y1 - y0 + 1) as usize;
+        let (cbpp, zbpp) = (color_bpp(s.format), s.zeta_bpp().unwrap_or(0));
+        Self {
+            x0,
+            y0,
+            width,
+            cbpp,
+            zbpp,
+            color: vec![0; n * cbpp],
+            zeta: vec![0; n * zbpp],
+            state: vec![0; n],
+            counts: [0; 3],
+        }
+    }
+
+    fn count(&mut self, result: &Commit) {
+        self.counts[0] += 1;
+        self.counts[if matches!(result, Commit::Written { .. }) { 2 } else { 1 }] += 1;
+    }
+
+    /// Writes the loaded pixels back.
+    fn write_back(&self, ram: &mut [u8], s: &Surface) {
+        for (i, &st) in self.state.iter().enumerate() {
+            if st & 0b0101 == 0 {
+                continue;
+            }
+            let (x, y) = (self.x0 + (i % self.width) as i32, self.y0 + (i / self.width) as i32);
+            let mut px = RamPixels { ram, s };
+            if st & 1 != 0
+                && let Some(dst) = px.color(x, y)
+            {
+                dst.copy_from_slice(&self.color[i * self.cbpp..(i + 1) * self.cbpp]);
+            }
+            if st & 4 != 0
+                && let Some(dst) = px.zeta(x, y)
+            {
+                dst.copy_from_slice(&self.zeta[i * self.zbpp..(i + 1) * self.zbpp]);
+            }
+        }
+    }
+}
+
+/// A band with RAM to load its pixels from.
+struct BandPixels<'a> {
+    band: &'a mut Band,
+    ram: &'a [u8],
+    s: &'a Surface,
+}
+
+impl Pixels for BandPixels<'_> {
+    fn color(&mut self, x: i32, y: i32) -> Option<&mut [u8]> {
+        let b = &mut *self.band;
+        let i = (y - b.y0) as usize * b.width + (x - b.x0) as usize;
+        if b.state[i] & 3 == 0 {
+            let loaded = self.s.color_at(x, y).and_then(|(at, n)| self.ram.get(at..at + n));
+            b.state[i] |= match loaded {
+                Some(src) => {
+                    b.color[i * b.cbpp..(i + 1) * b.cbpp].copy_from_slice(src);
+                    1
+                }
+                None => 2,
+            };
+        }
+        (b.state[i] & 1 != 0).then(|| &mut b.color[i * b.cbpp..(i + 1) * b.cbpp])
+    }
+
+    fn zeta(&mut self, x: i32, y: i32) -> Option<&mut [u8]> {
+        let b = &mut *self.band;
+        if b.zbpp == 0 {
+            return None;
+        }
+        let i = (y - b.y0) as usize * b.width + (x - b.x0) as usize;
+        if b.state[i] & 12 == 0 {
+            let loaded = self.s.zeta_at(x, y).and_then(|(at, n)| self.ram.get(at..at + n));
+            b.state[i] |= match loaded {
+                Some(src) => {
+                    b.zeta[i * b.zbpp..(i + 1) * b.zbpp].copy_from_slice(src);
+                    4
+                }
+                None => 8,
+            };
+        }
+        (b.state[i] & 4 != 0).then(|| &mut b.zeta[i * b.zbpp..(i + 1) * b.zbpp])
+    }
+}
+
+/// What committing a fragment did.
+enum Commit {
+    /// A test rejected it (its stencil may have changed).
+    Rejected,
+    /// It was written: the colour before, the combiners' output, the
+    /// colour after.
+    Written { before: [f32; 4], src: [f32; 4], after: [f32; 4] },
+}
+
+/// Runs a shaded fragment through the stencil and depth tests, blending and
+/// the write masks into `px`.
+fn commit_to<P: Pixels>(
+    fragment: &Fragment,
+    shaded: &Shaded,
+    px: &mut P,
+    x: i32,
+    y: i32,
+    format: u32,
+) -> Commit {
+    let (z, zeta) = (shaded.z, shaded.zeta);
+    // Hidden fragments test with any colour: only the stencil may change.
+    let color = shaded.lit.as_ref().map_or([0.0, 0.0, 0.0, 1.0], |l| l.color);
+    let out = fragment.test(color, z, zeta);
+    if (out.depth.is_some() || out.stencil.is_some())
+        && let Some(b) = px.zeta(x, y)
+    {
+        encode_zeta(b, out.depth, out.stencil);
+    }
+    let (Some(src), Some(_)) = (out.color, &shaded.lit) else { return Commit::Rejected };
+    let Some(b) = px.color(x, y) else {
+        return Commit::Written { before: [0.0; 4], src, after: [0.0; 4] };
+    };
+    let dst = decode_color(b, format);
+    let blended = fragment.blend(src, dst);
+    let writes = fragment.writes();
+    let color = std::array::from_fn(|i| if writes[i] { blended[i] } else { dst[i] });
+    encode_color(b, format, color);
+    Commit::Written { before: dst, src, after: decode_color(b, format) }
+}
+
+/// A triangle set up for rasterizing: its vertices (oriented so the edge
+/// functions are positive inside), twice its area and its clipped
+/// bounding box.
+struct Tri {
+    v: [Vertex; 3],
+    area: f32,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+}
+
+impl Tri {
+    fn pixels(&self) -> usize {
+        (self.max_x - self.min_x + 1) as usize * (self.max_y - self.min_y + 1) as usize
+    }
+
+    fn edge(p: &Vertex, q: &Vertex, x: f32, y: f32) -> f32 {
+        (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x)
+    }
+
+    /// Screen-space and perspective-correct weights at a point.
+    fn weights(&self, px: f32, py: f32) -> ([f32; 3], [f32; 3]) {
+        let [a, b, c] = &self.v;
+        let l = [
+            Self::edge(b, c, px, py) / self.area,
+            Self::edge(c, a, px, py) / self.area,
+            Self::edge(a, b, px, py) / self.area,
+        ];
+        let q = l[0] * a.w_inv + l[1] * b.w_inv + l[2] * c.w_inv;
+        let p =
+            if q != 0.0 { [l[0] * a.w_inv / q, l[1] * b.w_inv / q, l[2] * c.w_inv / q] } else { l };
+        (l, p)
+    }
+
+    /// The columns of row `y` that may be inside: the bounding box narrowed
+    /// to where all three edge functions can be non-negative at the pixel
+    /// centres, a pixel wider each side for rounding ([`Self::cover`]
+    /// still decides each pixel).
+    fn span(&self, y: i32) -> Option<(i32, i32)> {
+        let [a, b, c] = &self.v;
+        let py = y as f32 + 0.5;
+        let (mut lo, mut hi) = (self.min_x as f32 + 0.5, self.max_x as f32 + 0.5);
+        for (p, q) in [(b, c), (c, a), (a, b)] {
+            // The edge function along the row: slope × px + offset.
+            let slope = -(q.y - p.y);
+            let offset = (q.x - p.x) * (py - p.y) + (q.y - p.y) * p.x;
+            if slope > 0.0 {
+                lo = lo.max(-offset / slope);
+            } else if slope < 0.0 {
+                hi = hi.min(-offset / slope);
+            } else if offset < 0.0 {
+                return None;
+            }
+        }
+        if lo.is_nan() || hi.is_nan() || lo > hi + 2.0 {
+            return None;
+        }
+        let x0 = ((lo - 0.5).floor() as i32 - 1).max(self.min_x);
+        let x1 = ((hi - 0.5).ceil() as i32 + 1).min(self.max_x);
+        (x0 <= x1).then_some((x0, x1))
+    }
+
+    /// Whether pixel (x, y)'s centre is inside, and then its depth and its
+    /// perspective-correct weights (for [`Self::frag`]). A pixel exactly on
+    /// an edge belongs to the triangle only for top and left edges.
+    fn cover(&self, x: i32, y: i32) -> Option<(f32, [f32; 3])> {
+        let [a, b, c] = &self.v;
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let top_left = |p: &Vertex, q: &Vertex| (p.y == q.y && q.x < p.x) || q.y < p.y;
+        let inside = |p: &Vertex, q: &Vertex| {
+            let w = Self::edge(p, q, px, py);
+            w > 0.0 || (w == 0.0 && top_left(p, q))
+        };
+        if !(inside(b, c) && inside(c, a) && inside(a, b)) {
+            return None;
+        }
+        let (l, p) = self.weights(px, py);
+        Some((a.z * l[0] + b.z * l[1] + c.z * l[2], p))
+    }
+
+    /// The fragment's values at perspective-correct weights `p`.
+    fn frag(&self, depth: f32, p: [f32; 3]) -> Frag {
+        let [a, b, c] = &self.v;
+        Frag { z: depth, ..blend3([a, b, c], p) }
+    }
+
+    /// The level of detail per texture unit at pixel (x, y), from the
+    /// coordinates one pixel across and one down.
+    fn lod(&self, shader: &Shader<'_>, x: i32, y: i32, f: &Frag) -> [f32; UNITS] {
+        let [a, b, c] = &self.v;
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let (_, px1) = self.weights(px + 1.0, py);
+        let (_, py1) = self.weights(px, py + 1.0);
+        let (fx, fy) = (blend3([a, b, c], px1), blend3([a, b, c], py1));
+        std::array::from_fn(|u| {
+            if !shader.samples(u) {
+                return 0.0;
+            }
+            let (w, h) = shader.units[u].scale();
+            let d =
+                |g: &Frag| ((g.tex[u][0] - f.tex[u][0]) * w).hypot((g.tex[u][1] - f.tex[u][1]) * h);
+            d(&fx).max(d(&fy)).max(1e-12).log2()
+        })
     }
 }
 
@@ -1108,5 +1534,79 @@ mod tests {
         let v = 1023 | ((-1023i32 as u32) & 0x7FF) << 11;
         assert_eq!(super::cmp_normal(v), [1.0, -1.0, 0.0, 1.0]);
         assert_eq!(super::cmp_normal(511 << 22)[2], 1.0, "z has 10 bits");
+    }
+
+    /// Draws overlapping, depth-tested, blended triangles into a 64x48
+    /// Z24S8 target, on all cores or one; returns the memory.
+    fn draw_overlapping(parallel_pixels: usize) -> (Vec<u8>, [u64; 3]) {
+        let mut ram = vec![0u8; 0x4_0000];
+        ram[0x2_0000..0x2_0000 + 64 * 48 * 4].fill(0xFF); // depth: far
+        let s = Surface {
+            base: 0,
+            limit: u32::MAX,
+            offset: 0x1000,
+            pitch: 256,
+            format: 8,
+            x0: 0,
+            y0: 0,
+            x1: 63,
+            y1: 47,
+            z_base: 0,
+            z_limit: u32::MAX,
+            z_offset: 0x2_0000,
+            z_pitch: 256,
+            z_format: 2,
+            swizzle: None,
+        };
+        let mut g = Geometry { parallel_pixels, ..Geometry::default() };
+        let mut m = |method: u32, v: u32, ram: &mut Vec<u8>| g.method(method, v, ram, &s);
+        // oPos = v0; oD0 = v0 × c0 (the colour follows the position).
+        let program = [
+            Ins { mac: 1, a: V, o_mask: 0xF, o_addr: 0, ..NOP },
+            Ins { mac: 2, a: V, b: C, o_mask: 0xF, o_addr: 3, last: true, ..NOP },
+        ];
+        m(0x1E9C, 0, &mut ram);
+        for ins in &program {
+            for w in encode(ins) {
+                m(0x0B00, w, &mut ram);
+            }
+        }
+        m(0x1EA4, 0, &mut ram);
+        for c in [1.0f32 / 64.0, 1.0 / 48.0, 1.0 / 1000.0, 0.6] {
+            m(0x0B80, c.to_bits(), &mut ram);
+        }
+        m(0x1E94, 2, &mut ram);
+        m(0x030C, 1, &mut ram); // depth test, LESS, writing
+        m(0x0354, 0x201, &mut ram);
+        m(0x035C, 1, &mut ram);
+        m(0x0304, 1, &mut ram); // blend: source alpha, one minus source alpha
+        m(0x0344, 0x302, &mut ram);
+        m(0x0348, 0x303, &mut ram);
+        m(0x0358, 0x0101_0101, &mut ram);
+        m(0x17FC, 5, &mut ram);
+        let tris = [
+            [(0.0, 0.0, 500.0), (64.0, 0.0, 500.0), (0.0, 48.0, 500.0)],
+            [(64.0, 48.0, 100.0), (2.0, 5.0, 900.0), (60.0, 1.0, 300.0)],
+            [(10.0, 40.0, 50.0), (50.0, 2.0, 700.0), (63.0, 47.0, 400.0)],
+            [(0.0, 20.0, 200.0), (64.0, 30.0, 200.0), (30.0, 0.0, 800.0)],
+        ];
+        for (x, y, z) in tris.iter().flatten() {
+            m(0x1500, (*x as f32).to_bits(), &mut ram);
+            m(0x1504, (*y as f32).to_bits(), &mut ram);
+            m(0x1508, (*z as f32).to_bits(), &mut ram);
+        }
+        m(0x17FC, 0, &mut ram);
+        let st = g.stats();
+        (ram, [st.fragments, st.rejected, st.written])
+    }
+
+    #[test]
+    fn drawing_on_all_cores_matches_drawing_on_one() {
+        let (serial, serial_counts) = draw_overlapping(usize::MAX);
+        let (parallel, parallel_counts) = draw_overlapping(0);
+        assert!(serial_counts[2] > 2000, "the triangles overlap a lot: {serial_counts:?}");
+        assert!(serial_counts[1] > 100, "and hide each other: {serial_counts:?}");
+        assert_eq!(serial_counts, parallel_counts);
+        assert!(serial == parallel, "same colour and depth bytes");
     }
 }

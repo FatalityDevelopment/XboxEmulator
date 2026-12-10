@@ -234,6 +234,10 @@ pub(crate) struct Unit {
     rect: u32,
     palette: u32,
     border: u32,
+    /// Derived when a register changes: each level's size and byte offset
+    /// (level 16 is the whole chain), and a cube face's stride.
+    levels: [(u32, u32, usize); 17],
+    face_stride: usize,
 }
 
 impl Unit {
@@ -249,8 +253,34 @@ impl Unit {
             0x1C => self.rect = v,
             0x20 => self.palette = v,
             0x24 => self.border = v,
-            _ => {}
+            _ => return,
         }
+        self.derive();
+    }
+
+    /// Recomputes the level table and the face stride.
+    fn derive(&mut self) {
+        let (w, h) = self.size();
+        let layout = layout(self.color());
+        let compressed_block = if self.color() == 0x0C { 8 } else { 16 };
+        let bytes = |w: u32, h: u32| -> usize {
+            match layout {
+                Some((Layout::Compressed, _)) => {
+                    (w.div_ceil(4) * h.div_ceil(4)) as usize * compressed_block
+                }
+                Some((_, bpp)) => (w * h * bpp) as usize,
+                None => 0,
+            }
+        };
+        let (mut lw, mut lh, mut offset) = (w, h, 0);
+        for level in &mut self.levels {
+            *level = (lw, lh, offset);
+            offset += bytes(lw, lh);
+            lw = (lw / 2).max(1);
+            lh = (lh / 2).max(1);
+        }
+        let chain = self.levels[self.levels() as usize].2;
+        self.face_stride = chain.next_multiple_of(128);
     }
 
     /// Whether the unit is enabled with a format it can sample.
@@ -313,31 +343,12 @@ impl Unit {
     /// The bytes from one cube face to the next: its mip chain, rounded up
     /// to 128 bytes.
     fn face_stride(&self) -> usize {
-        let levels = self.levels();
-        let (_, _, chain) = self.level(levels);
-        chain.next_multiple_of(128)
+        self.face_stride
     }
 
     /// The size of a level, and its byte offset from level 0.
     fn level(&self, level: u32) -> (u32, u32, usize) {
-        let (w, h) = self.size();
-        let Some((kind, bpp)) = layout(self.color()) else { return (w, h, 0) };
-        let bytes = |w: u32, h: u32| -> usize {
-            if kind == Layout::Compressed {
-                let block = if self.color() == 0x0C { 8 } else { 16 };
-                (w.div_ceil(4) * h.div_ceil(4)) as usize * block
-            } else {
-                (w * h * bpp) as usize
-            }
-        };
-        let mut offset = 0;
-        let (mut lw, mut lh) = (w, h);
-        for _ in 0..level {
-            offset += bytes(lw, lh);
-            lw = (lw / 2).max(1);
-            lh = (lh / 2).max(1);
-        }
-        (lw, lh, offset)
+        self.levels[(level as usize).min(16)]
     }
 
     /// Level 0's size, the scale from coordinates to texels (1 for linear

@@ -176,6 +176,12 @@ impl SmBus {
         self.smc.regs[usize::from(reg)]
     }
 
+    /// A Conexant video encoder register, for debuggers.
+    #[must_use]
+    pub fn encoder_register(&self, reg: u8) -> u8 {
+        self.encoder[usize::from(reg)]
+    }
+
     /// Takes the SMC's pending power request, if any.
     pub fn take_smc_request(&mut self) -> Option<SmcRequest> {
         self.smc.request.take()
