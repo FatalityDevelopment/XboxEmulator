@@ -35,6 +35,8 @@ pub(crate) struct Options {
     pub(crate) load_state: Option<String>,
     /// Where to save the console's state when the run ends.
     pub(crate) save_state: Option<String>,
+    /// Run the CPU's compiled blocks.
+    pub(crate) jit: bool,
 }
 
 /// Runs `xbox run`.
@@ -72,6 +74,7 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     };
     machine = machine.with_dvd(disc);
     let mut x = Xbox::new(machine);
+    x.cpu.set_jit(o.jit);
     if let Some(path) = &o.load_state {
         let state = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
         x.load_state(&state).map_err(|e| format!("{path}: {e}"))?;
@@ -81,6 +84,9 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     }
     let result = x.run(o.ms * (CPU_HZ / 1000));
     report(&mut x);
+    if let Some(s) = x.cpu.jit_stats() {
+        println!("jit {s:?}");
+    }
     if let Some(path) = &o.screenshot {
         match x.machine.gpu.picture(x.machine.ram()) {
             Some(p) => {

@@ -131,6 +131,8 @@ pub struct Cpu {
     pub(crate) fetch: FetchWindow,
     /// Decoded instructions (see [`crate::icache`]).
     pub(crate) icache: crate::icache::ICache,
+    /// The JIT (see [`crate::jit`]).
+    pub(crate) jit: crate::jit::JitCell,
 }
 
 /// A run of EIPs that are inside the code segment's limit and map, through
@@ -202,6 +204,7 @@ impl Cpu {
             start_flags: Flags::new(),
             fetch: FetchWindow::default(),
             icache: crate::icache::ICache::new(),
+            jit: crate::jit::JitCell::default(),
         };
         cpu.reset();
         cpu
@@ -412,6 +415,14 @@ impl Cpu {
     /// the interpreter does not do yet (the CPU is left before it), or
     /// [`CpuError::TripleFault`].
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Result<(), CpuError> {
+        if self.jit.jit.is_some() {
+            return self.step_watched(bus);
+        }
+        self.step_inner(bus)
+    }
+
+    /// [`Cpu::step`] itself.
+    pub(crate) fn step_inner<B: Bus>(&mut self, bus: &mut B) -> Result<(), CpuError> {
         if self.flags.other & eflags::IF != 0 && !self.shadow && bus.intr() {
             self.halted = false;
             let vector = bus.acknowledge_interrupt();
@@ -453,19 +464,27 @@ impl Cpu {
     }
 
     /// Runs up to `instructions` steps; stops early when the CPU halts with
-    /// no interrupt to wake it.
+    /// no interrupt to wake it. With the JIT on, compiled blocks run where
+    /// they can (see [`Cpu::run_jit`]).
     ///
     /// # Errors
     ///
     /// As [`Cpu::step`].
     pub fn run<B: Bus>(&mut self, bus: &mut B, instructions: u64) -> Result<u64, CpuError> {
-        for done in 0..instructions {
+        let mut done = 0;
+        while done < instructions {
             if self.halted && !(self.flags.other & eflags::IF != 0 && bus.intr()) {
                 return Ok(done);
             }
-            self.step(bus)?;
+            let ran = self.run_jit(bus, instructions - done)?;
+            if ran == 0 {
+                self.step(bus)?;
+                done += 1;
+            } else {
+                done += ran;
+            }
         }
-        Ok(instructions)
+        Ok(done)
     }
 
     /// What fetching depends on now (see [`FetchWindow`]).
@@ -561,6 +580,8 @@ impl xbox_state::State for Cpu {
         run.load(r)?;
         (self.halted, self.shadow, self.cycles) = run;
         self.tlb.flush(false);
+        // Compiled code is a cache of the old memory: start afresh.
+        self.jit.jit = None;
         Ok(())
     }
 }

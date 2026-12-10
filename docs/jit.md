@@ -1,0 +1,214 @@
+# The CPU JIT
+
+The Pentium III is emulated by an interpreter (`crates/cpu`), which is
+the reference. The JIT compiles blocks of x86 code to host code for speed.
+It is off by default (`Cpu::set_jit`, `xbox run --jit`, `xbox bench
+--jit`), and it must give the same results as the interpreter: the same
+registers, flags, memory, device accesses and their times, faults and
+interrupts, at the same instructions. The tests in
+`crates/cpu/tests/jit.rs` check this by running each program on both.
+
+The design follows QEMU's TCG, as used by xemu: translation blocks in a
+cache, chained to each other, an inline software TLB with a helper slow
+path, helper calls for complex instructions, lazy condition codes known at
+translation time, and translations dropped when their code is written.
+xemu and QEMU are GPL and were read to learn the design. None of their
+code is used here.
+
+## Layers
+
+- **`crates/jit` (`xbox-jit`)** is the backend, ported from the
+  Ps2Emulator backend. It holds a small register-machine IR (`Op`: 64-bit
+  temporaries, state slots, two memories, labels, helper calls and link
+  exits) and an x86-64 emitter. It is the only crate allowed `unsafe`
+  (approved by the owner), and only in `memory.rs`. That file maps
+  executable memory (W^X: writable only while a block is copied in), holds
+  the entry trampoline and the helper callback, and enters blocks through
+  a safe API: `Arena::run(id, &mut impl Context)`. Blocks are sound by
+  construction:
+  - every slot is checked against the layout,
+  - every memory access is masked or bounds-checked against its memory's
+    size,
+  - jumps stay inside the block or go through the arena's link table to
+    blocks of the same layout.
+
+  A helper call stores its arguments in a frame and calls back into Rust
+  with the frame. The callback hands the `Context` to the helper, then
+  derives the state and memory pointers again (lengths checked), so the
+  generated code never holds a pointer across the helper's `&mut` access.
+  Panics in helpers abort rather than unwind through generated code.
+- **The front end, `crates/cpu/src/jit/`**:
+  - `lower.rs` turns decoded instructions into `Op`s.
+  - `mod.rs` is the runtime: the block cache, code-page tracking, helpers
+    and the dispatch loop (`Cpu::run_jit`).
+
+## Blocks
+
+A block starts at an EIP and runs to the first control transfer, an
+instruction it cannot compile, the end of the page, or 64 instructions.
+It is keyed by physical address and EIP, and compiled for the code
+segment's limit. Instructions come from the interpreter's own decoder
+(`decode_op`, the decoded-instruction path). Each one is compiled in one of
+three ways:
+
+- **Inline**: MOV, LEA, the ALU group, TEST, INC/DEC, NEG/NOT, SHL/SHR/SAR
+  by a constant, IMUL, MOVZX/MOVSX, SETcc, CMOVcc, PUSH/POP, Jcc, JMP,
+  CALL, RET, and indirect CALL/JMP.
+- **Through the `EXEC` helper**, which runs the instruction on the CPU
+  inside the block. This covers the other decoded-path instructions (MUL,
+  DIV, rotates, shifts by CL, accesses through FS or with 16-bit
+  addressing), and a whitelist the whole interpreter runs from the bytes:
+  - x87, MMX and SSE,
+  - BT, BSF/BSR, SHLD/SHRD, CMPXCHG, XADD, BSWAP, XCHG,
+  - CDQ, CWDE, LAHF/SAHF, CLD/STD/CLC/STC/CMC, LEAVE.
+- **Not at all**: the block ends before the instruction and the
+  interpreter runs it. This covers I/O, string instructions, segment and
+  control-register loads, CLI/STI/POPF/IRET/INT/HLT, far transfers and
+  LOCK.
+
+A block runs only where its assumptions hold, which the dispatch loop
+checks before entering it:
+- protected mode, ring 0, no V86 or single-step;
+- no interrupt shadow, and no pending interrupt with IF set;
+- CS based at 0 and 32-bit (any limit);
+- DS, ES and SS flat (base 0, 4 GiB, writable, not expand-down), SS
+  32-bit;
+- EIP's page in the TLB and in RAM.
+
+The instructions blocks compile cannot change any of these.
+
+## State and flags
+
+Blocks work on state slots: the eight registers and the lazy flags in the
+interpreter's own form (`flags.rs`: operands, result and mode). The
+lowering knows the mode at each point at compile time, as QEMU knows
+`cc_op`. So `cmp; jz` becomes "result == 0", and `cmp; jb` becomes
+"a < b". The mode is written to its slots only where the block leaves or
+calls `EXEC`. A block that reads the flags before setting any is given
+their explicit form by the runtime, and is not a chain target.
+
+## Memory: the softmmu
+
+Segments are flat inside blocks, so an operand's offset is its linear
+address. The TLB (`mmu.rs`) has **fast entries**, a read table and a write
+table of `phys_page << 32 | linear_page | 1` per index, which blocks read
+as their second memory. A fast entry is a subset of the CPU TLB entry at
+its index: it covers supervisor rights only, pages of RAM only, and for
+writes only pages without blocks. Whatever drops or replaces a TLB entry
+also drops its fast entries.
+
+The inline lookup compares the tag of the access's **last** byte, so an
+access that crosses a page misses. A hit indexes RAM, the block's memory,
+directly. A miss calls the `LOAD` or `STORE` helper. The helper translates
+the address as the interpreter does (`read_linear`/`write_linear`, which
+walk the page tables and set A/D bits), reaches devices through the bus,
+and fills the fast entry when the page is RAM. If the access faults, the
+helper notes the fault and the block leaves.
+
+## Precise faults
+
+As in the interpreter, an instruction does every access that can fault
+before it commits anything, and does at most one memory write, as its
+last access. When an access faults, the block leaves through the fault
+exit for that instruction: EIP is the instruction, the flag mode is the one
+before it, and the instructions that did not run are given back to the
+budget. The runtime then delivers the fault with `deliver_event`, exactly
+as `Cpu::step` does. A jump past the CS limit leaves before the jump (exit
+kind `REDO`), and the interpreter raises the #GP.
+
+## Time, devices and interrupts
+
+The console's run loop (`Xbox::run`) gives `run_jit` a **budget**: the
+cycles until the next device deadline (timer, vblank, audio frame). Each
+block subtracts its length on entry, refuses to start if that would go
+negative, and gives back what it did not run when it leaves early. So no
+block passes a deadline, and events fire at the same instruction as with
+the interpreter. This is QEMU's icount idea, used for exactness.
+
+Helpers tell the bus the time of their instruction (`Bus::set_now`). After
+a device access the block goes on, unless the access raised an interrupt
+the CPU would take, or a device asked for the run loop's attention
+(`Bus::needs_service`: a reprogrammed timer, an SMC request). In those
+cases the block stops after the instruction, and the run loop does what it
+does after every interpreted instruction. Interrupts are taken between
+blocks, so they land on the same boundaries.
+
+## Chaining and lookup
+
+An exit to a constant target on the block's own page is a link exit. The
+first time it is taken it returns to the dispatch loop, which compiles the
+target if needed and links the exit to it, so later passes jump straight
+there. Linking stays within a page, as in QEMU, because the page's mapping
+was checked when the chain was entered. Other exits (returns, indirect
+jumps, other pages) go back to the dispatch loop. The loop looks the next
+block up in a direct-mapped cache in front of a hash map. Blocks that need
+their entry flags made explicit are not link targets.
+
+## Self-modifying code and DMA
+
+Pages that hold blocks are tracked in a per-page bitmap, as QEMU's
+`PageDesc` and the not-dirty TLB bit do:
+- **Stores from blocks**: the fast write table never maps a code page, so
+  these stores go through the `STORE` helper. The helper notes the page,
+  and the block stops after the instruction (a block that writes its own
+  code stops there).
+- **Interpreter writes**: while the JIT has blocks, `Cpu::step` runs on a
+  `Watch` bus that notes writes to code pages. Helpers use the same bus.
+- **DMA**: the IDE's bus-master transfers record the ranges they write,
+  and the bus hands them over (`Bus::device_writes`). Loaders and save
+  states mark all of RAM.
+
+Noted pages lose their blocks before anything runs again, and every link
+into those blocks is undone.
+
+**Gap:** the NV2A and the APU write RAM (surfaces, notifiers, voice
+structures) without telling the JIT. They do not write code. Hooking them
+needs a change to `crates/gpu` and `crates/apu`.
+
+## The debugger
+
+The JIT runs only from `Xbox::run`, `Cpu::run` and `Cpu::run_jit`.
+Anything that stops at instructions (`Xbox::run_until`, breakpoints,
+stepping) runs the interpreter, so the debugger keeps instruction
+precision. With `--jit` and the debug server, free-running slices use
+blocks and everything else is interpreted.
+
+## Measurements (stage 1)
+
+Measured on the owner's machine, release build, interleaved runs:
+- **`xbox bench`**: about 35 MIPS interpreted, 280 to 460 MIPS with
+  `--jit`.
+- **First 95 ms of the real boot** (Complex 4627 BIOS, retail MCPX,
+  EEPROM, HDD): 2.7 to 2.8 s interpreted, 1.5 s with `--jit`. Text output
+  and screenshot are identical.
+- **First 400 ms**: 54.8 s interpreted, 24.3 s with `--jit`, identical.
+
+Most of the remaining boot time is not in compiled code:
+- In the first 95 ms the kernel polls the VGA input status register
+  (`0xFD6013DA`) about 14 million times while it waits for vblank. That is
+  about 56 of the 70 million instructions.
+- Later, the kernel's idle loop (`sti; nop; nop; cli`) and REP string
+  copies run in the interpreter. The NV2A's drawing takes about 40% of the
+  main thread, plus its worker threads.
+
+## Stage 2
+
+- **Idle loops.** Spinning on a device register or in the idle loop could
+  skip ahead to the next event. That gives up bit-identical instruction
+  counts against the interpreter, so it needs the owner's decision. It is
+  the largest win left for the boot.
+- **REP string instructions** in blocks (EXEC with a resumable count, or
+  inline MOVS/STOS).
+- **STI/CLI and PUSHF/POPF** inline, with STI's interrupt shadow ending
+  the block after the next instruction.
+- **Cross-page dispatch from generated code**, through a lookup table like
+  QEMU's `lookup_and_goto_ptr`, so returns and calls to other pages stop
+  coming back to Rust.
+- **Register allocation across instructions**, plus constant folding and
+  dead flag elimination. Today each instruction loads and stores its
+  registers.
+- **Cheaper compilation.** Each block costs two `VirtualProtect` calls;
+  allocating code in larger writable chunks would cut that.
+- **GPU/APU RAM writes** reported to the JIT (see the gap above).
+- **More inline instructions**, in the order the profile asks: x87 inline
+  rather than through EXEC, and the common SSE moves.

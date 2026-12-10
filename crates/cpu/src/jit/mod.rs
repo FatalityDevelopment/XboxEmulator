@@ -1,0 +1,1121 @@
+//! The JIT: x86 blocks compiled to host code, on the design of QEMU's TCG
+//! (as xemu uses it), with the interpreter as the reference.
+//!
+//! - **Translation blocks.** A block is a run of instructions from one
+//!   EIP to the first control transfer, unsupported instruction or page
+//!   end, keyed by its physical address and EIP. Blocks are compiled by
+//!   [`lower`] to the operations of `xbox-jit`, which turns them into host
+//!   code. A block runs only where its assumptions hold, checked by
+//!   [`Cpu::run_jit`] before entering: protected mode, ring 0, flat 32-bit
+//!   CS, DS, ES and SS, no single-step, no interrupt shadow or pending
+//!   interrupt.
+//! - **Chaining.** A block's exits to constant targets on its own page are
+//!   linked to the target block once it exists, so control goes from block
+//!   to block without coming back here; other exits come back to the
+//!   dispatch loop, which looks the next block up.
+//! - **Softmmu.** Memory accesses look up the TLB's fast entries inline;
+//!   a miss calls a helper (see [`helper`]) that walks the page tables,
+//!   reaches devices or notes a fault, and fills the fast entry for RAM.
+//! - **Precise faults.** An access that faults leaves the state as before
+//!   its instruction (writes come after the last access that can fault, as
+//!   in the interpreter); the block returns, and the fault is delivered
+//!   here as the interpreter would.
+//! - **Time and interrupts.** Blocks count down a budget, the instructions
+//!   until the run loop's next device deadline, and do not start past it;
+//!   a device access that raises an interrupt or asks for the run loop
+//!   stops the run after its instruction. So the run loop fires events and
+//!   takes interrupts at the same instruction boundaries as with the
+//!   interpreter alone.
+//! - **Self-modifying code.** Pages holding blocks are tracked. The fast
+//!   TLB never maps them for writes, so stores to them go through the
+//!   helper, which notes the page; so do the interpreter's writes (through
+//!   [`Watch`]) and the devices' DMA ([`Bus::device_writes`]). Noted pages
+//!   lose their blocks (and the links into them) before anything runs
+//!   again; a block that wrote its own page stops after that instruction.
+
+mod lower;
+
+use std::collections::HashMap;
+
+use xbox_jit::{Arena, BlockId, Context, Layout, LinkId};
+
+use crate::decode::{Prefixes, Rep, Size};
+use crate::error::Fault;
+use crate::flags::{eflags, lazy};
+use crate::icache::{Decoded, Kind};
+use crate::mmu::FAST_BYTES;
+use crate::segment::Seg;
+use crate::{Bus, Cpu, CpuError, cr0};
+use lower::{Compiled, How, Insn, exit};
+
+/// The state slots blocks work on.
+pub(crate) mod slot {
+    /// The eight general-purpose registers, zero-extended.
+    pub(crate) const REGS: usize = 0;
+    /// The lazy flags' fields (see [`crate::flags`]).
+    pub(crate) const FLAG_A: usize = 8;
+    pub(crate) const FLAG_B: usize = 9;
+    pub(crate) const FLAG_RES: usize = 10;
+    pub(crate) const FLAG_AUX: usize = 11;
+    /// The lazy mode ([`crate::flags::lazy`]), or [`super::UNCHANGED`].
+    pub(crate) const FLAG_OP: usize = 12;
+    /// The operand size of the lazy mode, in bytes.
+    pub(crate) const FLAG_SIZE: usize = 13;
+    /// Instructions blocks may still run.
+    pub(crate) const BUDGET: usize = 14;
+    /// Set by a helper whose instruction must end the run (see
+    /// [`Watch::must_stop`]): stop after the instruction.
+    pub(crate) const END: usize = 15;
+    /// How many there are.
+    pub(crate) const COUNT: usize = 16;
+}
+
+/// The helpers blocks call. Each takes three arguments, the last the
+/// *meta* word: the access size in bytes (or the `EXEC` entry) in bits
+/// 0–7, the instruction's index in its block in bits 8–15 and the block's
+/// length in bits 16–23. Each returns its value in bits 0–31, bit 32 to
+/// stop after the instruction and bit 33 for a fault (noted for the
+/// runtime).
+pub(crate) mod helper {
+    /// Reads at linear address `a0`.
+    pub(crate) const LOAD: u32 = 0;
+    /// Writes `a1` at linear address `a0`.
+    pub(crate) const STORE: u32 = 1;
+    /// Runs entry `a0` of the `EXEC` table (an instruction of the
+    /// interpreter's decoded path) on the CPU.
+    pub(crate) const EXEC: u32 = 2;
+}
+
+/// [`slot::FLAG_OP`] when no block has changed the flags.
+const UNCHANGED: u64 = 0xFF;
+/// The longest block.
+const MAX_INSNS: usize = 64;
+/// Bytes of host code before the arena is emptied and filled again.
+const ARENA_BYTES: usize = 32 << 20;
+/// Entries of the lookup cache.
+const LOOKUP: usize = 1 << 12;
+/// `EXEC` entries per arena.
+const MAX_EXECS: usize = 1 << 24;
+
+/// An instruction blocks run through the `EXEC` helper: a decoded one
+/// ([`Cpu::run_decoded`]), or (`raw`) one the whole interpreter runs from
+/// its bytes ([`Cpu::execute`]).
+#[derive(Debug, Clone, Copy)]
+struct Exec {
+    insn: Insn,
+    raw: bool,
+}
+
+/// A stand-in [`Decoded`] for an instruction of `len` bytes that only the
+/// whole interpreter runs.
+fn raw_decoded(len: u8) -> Decoded {
+    Decoded {
+        kind: Kind::Nop,
+        size: Size::Dword,
+        reg: 0,
+        rm: crate::decode::Form::Reg(0),
+        imm: 0,
+        p: Prefixes::default(),
+        len,
+    }
+}
+
+/// The length of the instruction at `eip` (in `page`, at EIP `page_eip`)
+/// if blocks may run it through the whole interpreter: one that only
+/// changes registers, flags, the FPU and SIMD state and memory, and goes on
+/// to the next instruction (x87, MMX and SSE, bit operations, exchanges,
+/// CLD/STD and the like). Not string instructions (REP runs in slices),
+/// nor anything touching segments, control registers, IF or the TSC.
+fn interpretable(page: &[u8], page_eip: u32, eip: u32) -> Option<u8> {
+    let at = (eip - page_eip) as usize;
+    let bytes = &page[at..];
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3 => i += 1,
+            _ => break,
+        }
+    }
+    let op = *bytes.get(i)?;
+    let ok = match op {
+        0xD8..=0xDF | 0x9B => true,
+        0x98 | 0x99 | 0x9E | 0x9F | 0xF5 | 0xF8 | 0xF9 | 0xFC | 0xFD => true,
+        0x86 | 0x87 | 0x91..=0x97 | 0xC9 => true,
+        0x0F => matches!(
+            *bytes.get(i + 1)?,
+            0x10..=0x18
+                | 0x1F
+                | 0x28..=0x2F
+                | 0x50..=0x7F
+                | 0xA3..=0xA5
+                | 0xAB..=0xAE
+                | 0xB0
+                | 0xB1
+                | 0xB3
+                | 0xBA..=0xBD
+                | 0xC0..=0xC6
+                | 0xC8..=0xCF
+                | 0xD0..=0xFF
+        ),
+        _ => false,
+    };
+    if !ok {
+        return None;
+    }
+    let d = crate::disassemble(bytes, eip, true);
+    let len = u8::try_from(d.len).ok()?;
+    (d.text != "(bad)" && at + d.len <= page.len()).then_some(len)
+}
+
+/// A compiled block (or a marker that nothing compiles at its address).
+#[derive(Debug)]
+struct Block {
+    /// None for the marker.
+    id: Option<BlockId>,
+    phys: u32,
+    eip: u32,
+    /// The code segment's limit it was compiled for.
+    limit: u32,
+    count: usize,
+    entry_flags: bool,
+    /// Link exits of other blocks that jump here.
+    incoming: Vec<LinkId>,
+    live: bool,
+}
+
+/// What the JIT has done, for tuning: counts since it was turned on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct JitStats {
+    /// Blocks compiled (markers of uncompilable addresses included).
+    pub compiled: u64,
+    /// Blocks dropped because their page was written.
+    pub dropped: u64,
+    /// Times the arena filled up and was emptied.
+    pub flushes: u64,
+    /// Blocks entered from the dispatch loop (chained ones not counted).
+    pub entries: u64,
+    /// Instructions run in blocks.
+    pub instructions: u64,
+    /// Instructions the interpreter ran while the JIT was on.
+    pub interpreted: u64,
+    /// Why the dispatch loop gave the CPU back to the interpreter: a
+    /// device access, a fault, too little budget, no block at EIP (an
+    /// instruction blocks do not compile), EIP not in RAM or not in the
+    /// TLB, and a state blocks do not run in (interrupt, segments, mode).
+    pub stops: u64,
+    /// See [`JitStats::stops`].
+    pub faults: u64,
+    /// See [`JitStats::stops`].
+    pub refused: u64,
+    /// See [`JitStats::stops`].
+    pub uncompiled: u64,
+    /// See [`JitStats::stops`].
+    pub no_code: u64,
+    /// See [`JitStats::stops`].
+    pub not_now: u64,
+}
+
+/// The JIT's caches and code, kept by the CPU while it is on.
+pub(crate) struct Jit {
+    stats: JitStats,
+    arena: Arena,
+    state: Vec<u64>,
+    blocks: Vec<Block>,
+    map: HashMap<(u32, u32), usize>,
+    /// Direct-mapped cache in front of `map`: block index + 1.
+    lookup: Box<[u32]>,
+    /// The blocks on each physical page.
+    pages: HashMap<u32, Vec<usize>>,
+    /// Whether each page of RAM holds blocks.
+    code: Vec<bool>,
+    /// Instructions blocks run through `EXEC`, by their entry number.
+    execs: Vec<Exec>,
+    /// Pages written while holding blocks, to drop them.
+    stale: Vec<u32>,
+    /// A CPU used only to decode.
+    decoder: Box<Cpu>,
+    /// The RAM size the blocks are compiled for.
+    ram_len: usize,
+}
+
+impl std::fmt::Debug for Jit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Jit")
+            .field("arena", &self.arena)
+            .field("blocks", &self.blocks.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The CPU's JIT switch and, while on, its state. Cloning a CPU keeps the
+/// switch and drops the caches.
+#[derive(Debug, Default)]
+pub(crate) struct JitCell {
+    pub(crate) enabled: bool,
+    pub(crate) jit: Option<Box<Jit>>,
+}
+
+impl Clone for JitCell {
+    fn clone(&self) -> Self {
+        Self { enabled: self.enabled, jit: None }
+    }
+}
+
+impl Jit {
+    fn new() -> Result<Self, xbox_jit::Error> {
+        Ok(Self {
+            stats: JitStats::default(),
+            arena: Arena::new(ARENA_BYTES)?,
+            state: vec![0; slot::COUNT],
+            blocks: Vec::new(),
+            map: HashMap::new(),
+            lookup: vec![0; LOOKUP].into_boxed_slice(),
+            pages: HashMap::new(),
+            code: Vec::new(),
+            execs: Vec::new(),
+            stale: Vec::new(),
+            decoder: Box::new(Cpu::new()),
+            ram_len: 0,
+        })
+    }
+
+    /// Drops every block.
+    fn clear(&mut self) {
+        self.stats.flushes += 1;
+        self.arena.clear();
+        self.blocks.clear();
+        self.map.clear();
+        self.lookup.fill(0);
+        self.pages.clear();
+        self.code.fill(false);
+        self.execs.clear();
+        self.stale.clear();
+    }
+
+    fn slot(phys: u32, eip: u32) -> usize {
+        ((phys ^ (phys >> 12) ^ eip.rotate_left(7)) as usize) & (LOOKUP - 1)
+    }
+
+    /// The block for `phys` and `eip`, if compiled.
+    fn find(&mut self, phys: u32, eip: u32, limit: u32) -> Option<usize> {
+        let s = Self::slot(phys, eip);
+        if let Some(i) = self.lookup[s].checked_sub(1) {
+            let b = &self.blocks[i as usize];
+            if b.phys == phys && b.eip == eip && b.live && b.limit == limit {
+                return Some(i as usize);
+            }
+        }
+        let i = *self.map.get(&(phys, eip))?;
+        if self.blocks[i].limit != limit {
+            return None;
+        }
+        self.lookup[s] = i as u32 + 1;
+        Some(i)
+    }
+
+    /// Notes a write of `len` bytes at physical `addr` by a device.
+    fn note_range(&mut self, addr: u32, len: u32) {
+        if len == 0 {
+            return;
+        }
+        let last = u64::from(addr) + u64::from(len) - 1;
+        for page in u64::from(addr) >> 12..=last >> 12 {
+            if self.code.get(page as usize).copied().unwrap_or(false) {
+                self.stale.push(page as u32);
+            }
+        }
+    }
+
+    /// Drops the blocks of the pages noted as written.
+    fn apply_stale(&mut self) {
+        while let Some(page) = self.stale.pop() {
+            let Some(list) = self.pages.remove(&page) else { continue };
+            for i in list {
+                let b = &mut self.blocks[i];
+                if !b.live {
+                    continue;
+                }
+                b.live = false;
+                self.stats.dropped += 1;
+                for link in std::mem::take(&mut b.incoming) {
+                    self.arena.unlink(link);
+                }
+                self.map.remove(&(b.phys, b.eip));
+            }
+            if let Some(c) = self.code.get_mut(page as usize) {
+                *c = false;
+            }
+        }
+    }
+
+    /// Decodes the instruction at `eip`, `page` being the bytes of its
+    /// page at EIP `page_eip`: `None` if it is not one the decoded path
+    /// handles or does not end inside the page.
+    fn decode(&mut self, page: &[u8], page_eip: u32, eip: u32) -> Option<Decoded> {
+        let mut bus = CodeBus { bytes: page, base: 0, outside: false };
+        let cpu = &mut *self.decoder;
+        cpu.cr0 = cr0::PE | cr0::ET;
+        cpu.segs[Seg::Cs as usize] = crate::Segment::flat_code(8);
+        cpu.fetch = crate::cpu::FetchWindow {
+            start: page_eip,
+            len: 0x1000,
+            delta: 0u32.wrapping_sub(page_eip),
+            key: cpu.code_key(),
+        };
+        cpu.eip = eip;
+        cpu.ilen = 0;
+        cpu.p = Prefixes { opsize32: true, addr32: true, ..Prefixes::default() };
+        let d = loop {
+            let byte = cpu.fetch8(&mut bus).ok()?;
+            match byte {
+                0x26 => cpu.p.seg = Some(Seg::Es),
+                0x2E => cpu.p.seg = Some(Seg::Cs),
+                0x36 => cpu.p.seg = Some(Seg::Ss),
+                0x3E => cpu.p.seg = Some(Seg::Ds),
+                0x64 => cpu.p.seg = Some(Seg::Fs),
+                0x65 => cpu.p.seg = Some(Seg::Gs),
+                0x66 => {
+                    cpu.p.opsize32 = false;
+                    cpu.p.has66 = true;
+                }
+                0x67 => cpu.p.addr32 = false,
+                0xF0 => cpu.p.lock = true,
+                0xF2 => cpu.p.rep = Rep::Repne,
+                0xF3 => cpu.p.rep = Rep::Repe,
+                0x0F => {
+                    let op = cpu.fetch8(&mut bus).ok()?;
+                    break cpu.decode_op(&mut bus, true, op).ok()??;
+                }
+                _ => break cpu.decode_op(&mut bus, false, byte).ok()??,
+            }
+        };
+        let end = u64::from(eip) + u64::from(d.len);
+        (!bus.outside && end <= u64::from(page_eip) + 0x1000).then_some(d)
+    }
+
+    /// Compiles the block at `phys` and `eip` (in RAM `ram`), for a code
+    /// segment of limit `limit`, and returns its index.
+    fn compile(&mut self, cpu: &mut Cpu, ram: &[u8], phys: u32, eip: u32) -> usize {
+        let limit = cpu.segs[Seg::Cs as usize].limit;
+        let page_phys = phys & !0xFFF;
+        let page_eip = eip & !0xFFF;
+        let page = &ram[page_phys as usize..page_phys as usize + 0x1000];
+        let mut list = Vec::new();
+        let mut at = eip;
+        while list.len() < MAX_INSNS {
+            let (d, raw) = match self.decode(page, page_eip, at) {
+                Some(d) => (d, false),
+                None => match interpretable(page, page_eip, at) {
+                    Some(len) => (raw_decoded(len), true),
+                    None => break,
+                },
+            };
+            let insn = Insn { d, eip: at };
+            // Bytes past the limit, or a jump there, fault: the
+            // interpreter's business.
+            if insn.next().wrapping_sub(1) > limit || insn.next() < at {
+                break;
+            }
+            let target = match d.kind {
+                Kind::Jcc(_) | Kind::Jmp | Kind::Call => insn.next().wrapping_add(d.imm),
+                _ => 0,
+            };
+            if target > limit {
+                break;
+            }
+            let how = if raw { How::Exec } else { lower::how(&d) };
+            let exec = match how {
+                How::Not => break,
+                How::Inline => None,
+                How::Exec => {
+                    if self.execs.len() >= MAX_EXECS {
+                        break;
+                    }
+                    self.execs.push(Exec { insn, raw });
+                    Some(self.execs.len() as u32 - 1)
+                }
+            };
+            list.push(Compiled { insn, exec });
+            at = insn.next();
+            if lower::ends_block(&d) || at & 0xFFF == 0 {
+                break;
+            }
+        }
+        let (id, entry_flags) = if list.is_empty() {
+            (None, false)
+        } else {
+            let lowered = lower::lower(&list, limit);
+            let layout = Layout { slots: slot::COUNT, memory: self.ram_len, second: FAST_BYTES };
+            match self.arena.add(&lowered.ops, layout) {
+                Ok(id) => (Some(id), lowered.entry_flags),
+                Err(xbox_jit::Error::Full) => {
+                    // Start again with an empty arena (the EXEC entries
+                    // went with it: compile anew).
+                    self.clear();
+                    return self.compile(cpu, ram, phys, eip);
+                }
+                Err(e) => panic!("the x86 front end produced a block the backend refuses: {e}"),
+            }
+        };
+        let index = self.blocks.len();
+        self.stats.compiled += 1;
+        self.blocks.push(Block {
+            id,
+            phys,
+            eip,
+            limit,
+            count: list.len(),
+            entry_flags,
+            incoming: Vec::new(),
+            live: true,
+        });
+        self.map.insert((phys, eip), index);
+        self.lookup[Self::slot(phys, eip)] = index as u32 + 1;
+        let page_number = page_phys >> 12;
+        self.pages.entry(page_number).or_default().push(index);
+        let code = &mut self.code[page_number as usize];
+        if !*code {
+            *code = true;
+            // Writes to the page must reach the helper from now on.
+            cpu.tlb.drop_fast_writes(page_phys);
+        }
+        index
+    }
+}
+
+/// The bytes of one page of code, for the decoder.
+struct CodeBus<'a> {
+    bytes: &'a [u8],
+    base: u32,
+    /// A read fell outside the page.
+    outside: bool,
+}
+
+impl Bus for CodeBus<'_> {
+    fn read8(&mut self, addr: u32) -> u8 {
+        match self.bytes.get(addr.wrapping_sub(self.base) as usize) {
+            Some(&b) => b,
+            None => {
+                self.outside = true;
+                0
+            }
+        }
+    }
+    fn read16(&mut self, addr: u32) -> u16 {
+        u16::from(self.read8(addr)) | (u16::from(self.read8(addr.wrapping_add(1))) << 8)
+    }
+    fn read32(&mut self, addr: u32) -> u32 {
+        u32::from(self.read16(addr)) | (u32::from(self.read16(addr.wrapping_add(2))) << 16)
+    }
+    fn write8(&mut self, _addr: u32, _value: u8) {
+        self.outside = true;
+    }
+    fn write16(&mut self, _addr: u32, _value: u16) {
+        self.outside = true;
+    }
+    fn write32(&mut self, _addr: u32, _value: u32) {
+        self.outside = true;
+    }
+    fn io_read8(&mut self, _port: u16) -> u8 {
+        0
+    }
+    fn io_read16(&mut self, _port: u16) -> u16 {
+        0
+    }
+    fn io_read32(&mut self, _port: u16) -> u32 {
+        0
+    }
+    fn io_write8(&mut self, _port: u16, _value: u8) {}
+    fn io_write16(&mut self, _port: u16, _value: u16) {}
+    fn io_write32(&mut self, _port: u16, _value: u32) {}
+}
+
+/// A bus that notes what the CPU does through it while blocks exist:
+/// writes to pages holding blocks, and any access outside RAM (a device).
+pub(crate) struct Watch<'a, B: Bus> {
+    bus: &'a mut B,
+    code: &'a [bool],
+    ram_len: u32,
+    stale: &'a mut Vec<u32>,
+    /// A device was accessed.
+    device: bool,
+    /// A page holding blocks was written.
+    wrote_code: bool,
+}
+
+impl<'a, B: Bus> Watch<'a, B> {
+    /// Whether the instruction that went through this bus must end the
+    /// run of blocks: it wrote code, or a device it touched raised an
+    /// interrupt the CPU would take (with IF, `if_set`) or wants the run
+    /// loop's attention. Otherwise blocks go on, as the interpreter would
+    /// have stepped on with nothing to do in between.
+    fn must_stop(&mut self, if_set: bool) -> bool {
+        self.wrote_code
+            || (self.device && (self.bus.needs_service() || (if_set && self.bus.intr())))
+    }
+
+    fn new(bus: &'a mut B, code: &'a [bool], ram_len: usize, stale: &'a mut Vec<u32>) -> Self {
+        let ram_len = u32::try_from(ram_len).unwrap_or(u32::MAX);
+        Self { bus, code, ram_len, stale, device: false, wrote_code: false }
+    }
+
+    #[inline]
+    fn read(&mut self, addr: u32) {
+        if addr >= self.ram_len {
+            self.device = true;
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, addr: u32) {
+        if addr >= self.ram_len {
+            self.device = true;
+        } else if self.code.get((addr >> 12) as usize).copied().unwrap_or(false) {
+            self.wrote_code = true;
+            self.stale.push(addr >> 12);
+        }
+    }
+}
+
+impl<B: Bus> Bus for Watch<'_, B> {
+    #[inline]
+    fn read8(&mut self, addr: u32) -> u8 {
+        self.read(addr);
+        self.bus.read8(addr)
+    }
+    #[inline]
+    fn read16(&mut self, addr: u32) -> u16 {
+        self.read(addr);
+        self.bus.read16(addr)
+    }
+    #[inline]
+    fn read32(&mut self, addr: u32) -> u32 {
+        self.read(addr);
+        self.bus.read32(addr)
+    }
+    #[inline]
+    fn write8(&mut self, addr: u32, value: u8) {
+        self.write(addr);
+        self.bus.write8(addr, value);
+    }
+    #[inline]
+    fn write16(&mut self, addr: u32, value: u16) {
+        self.write(addr);
+        self.bus.write16(addr, value);
+    }
+    #[inline]
+    fn write32(&mut self, addr: u32, value: u32) {
+        self.write(addr);
+        self.bus.write32(addr, value);
+    }
+    #[inline]
+    fn code(&mut self, addr: u32) -> Option<&[u8]> {
+        self.bus.code(addr)
+    }
+    fn ram(&mut self) -> Option<&mut [u8]> {
+        self.bus.ram()
+    }
+    fn set_now(&mut self, cycles: u64) {
+        self.bus.set_now(cycles);
+    }
+    fn device_writes(&mut self, f: &mut dyn FnMut(u32, u32)) {
+        self.bus.device_writes(f);
+    }
+    fn needs_service(&mut self) -> bool {
+        self.bus.needs_service()
+    }
+    fn io_read8(&mut self, port: u16) -> u8 {
+        self.device = true;
+        self.bus.io_read8(port)
+    }
+    fn io_read16(&mut self, port: u16) -> u16 {
+        self.device = true;
+        self.bus.io_read16(port)
+    }
+    fn io_read32(&mut self, port: u16) -> u32 {
+        self.device = true;
+        self.bus.io_read32(port)
+    }
+    fn io_write8(&mut self, port: u16, value: u8) {
+        self.device = true;
+        self.bus.io_write8(port, value);
+    }
+    fn io_write16(&mut self, port: u16, value: u16) {
+        self.device = true;
+        self.bus.io_write16(port, value);
+    }
+    fn io_write32(&mut self, port: u16, value: u32) {
+        self.device = true;
+        self.bus.io_write32(port, value);
+    }
+    #[inline]
+    fn intr(&mut self) -> bool {
+        self.bus.intr()
+    }
+    fn acknowledge_interrupt(&mut self) -> u8 {
+        self.bus.acknowledge_interrupt()
+    }
+}
+
+/// What a running block's helpers work on.
+struct Ctx<'a, B: Bus> {
+    cpu: &'a mut Cpu,
+    bus: &'a mut B,
+    state: &'a mut [u64],
+    execs: &'a [Exec],
+    code: &'a [bool],
+    stale: &'a mut Vec<u32>,
+    ram_len: usize,
+    /// The fault a helper met.
+    fault: Option<Fault>,
+    /// The cycle count and budget when the run started.
+    start_cycles: u64,
+    budget: u64,
+}
+
+/// A helper's result bits.
+const STOP: u64 = 1 << 32;
+const FAULTED: u64 = 1 << 33;
+
+impl<B: Bus> Context for Ctx<'_, B> {
+    fn state(&mut self) -> &mut [u64] {
+        self.state
+    }
+    fn memory(&mut self) -> &mut [u8] {
+        self.bus.ram().expect("blocks run only on a bus with RAM")
+    }
+    fn second(&mut self) -> &mut [u8] {
+        &mut self.cpu.tlb.fast
+    }
+    fn call(&mut self, helper: u64, args: [u64; 3]) -> u64 {
+        let meta = args[2];
+        // The time of the instruction: the run's start, plus what ran
+        // before its block, plus its index.
+        let (index, count) = ((meta >> 8) & 0xFF, (meta >> 16) & 0xFF);
+        let ran = self.budget - self.state[slot::BUDGET];
+        self.bus.set_now(self.start_cycles + ran - count + index);
+        match helper as u32 {
+            helper::LOAD => self.load(args[0] as u32, size_of(meta)),
+            helper::STORE => self.store(args[0] as u32, size_of(meta), args[1] as u32),
+            _ => self.exec(args[0] as usize),
+        }
+    }
+}
+
+/// The access size in a meta word.
+fn size_of(meta: u64) -> Size {
+    match meta & 0xFF {
+        1 => Size::Byte,
+        2 => Size::Word,
+        _ => Size::Dword,
+    }
+}
+
+impl<B: Bus> Ctx<'_, B> {
+    fn load(&mut self, linear: u32, size: Size) -> u64 {
+        let (cpu, code, ram_len) = (&mut *self.cpu, self.code, self.ram_len);
+        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale);
+        match cpu.read_linear(&mut w, linear, size, false) {
+            Ok(v) => {
+                let stop = w.must_stop(cpu.flags.other & eflags::IF != 0);
+                fill_fast(cpu, code, ram_len, linear, size, false);
+                u64::from(v) | if stop { STOP } else { 0 }
+            }
+            Err(f) => {
+                self.fault = Some(f);
+                FAULTED
+            }
+        }
+    }
+
+    fn store(&mut self, linear: u32, size: Size, value: u32) -> u64 {
+        let (cpu, code, ram_len) = (&mut *self.cpu, self.code, self.ram_len);
+        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale);
+        match cpu.write_linear(&mut w, linear, size, value, false) {
+            Ok(()) => {
+                let stop = w.must_stop(cpu.flags.other & eflags::IF != 0);
+                fill_fast(cpu, code, ram_len, linear, size, true);
+                if stop { STOP } else { 0 }
+            }
+            Err(f) => {
+                self.fault = Some(f);
+                FAULTED
+            }
+        }
+    }
+
+    /// Runs `EXEC` entry `id` on the CPU, from and back to the slots.
+    fn exec(&mut self, id: usize) -> u64 {
+        let Exec { insn, raw } = self.execs[id];
+        let cpu = &mut *self.cpu;
+        for (r, v) in cpu.regs.iter_mut().zip(&self.state[slot::REGS..slot::REGS + 8]) {
+            *r = *v as u32;
+        }
+        load_flags(cpu, self.state);
+        cpu.start_eip = insn.eip;
+        let (code, ram_len) = (self.code, self.ram_len);
+        let mut w = Watch::new(&mut *self.bus, code, ram_len, &mut *self.stale);
+        let result = if raw {
+            // The whole interpreter, from the instruction's bytes, as a
+            // step would (the fetch window is checked as there).
+            cpu.eip = insn.eip;
+            if cpu.fetch.key != cpu.code_key() {
+                cpu.fetch.len = 0;
+            }
+            let result = cpu.execute(&mut w);
+            assert!(
+                result.is_err() || cpu.eip == insn.next(),
+                "an interpreted instruction at {:#x} went to {:#x}, not on",
+                insn.eip,
+                cpu.eip
+            );
+            result
+        } else {
+            cpu.p = insn.d.p;
+            cpu.ilen = insn.d.len;
+            cpu.eip = insn.next();
+            cpu.run_decoded(&mut w, &insn.d)
+        };
+        match result {
+            Ok(()) => {
+                let stop = w.must_stop(cpu.flags.other & eflags::IF != 0);
+                for (s, r) in self.state[slot::REGS..slot::REGS + 8].iter_mut().zip(&cpu.regs) {
+                    *s = u64::from(*r);
+                }
+                self.state[slot::FLAG_AUX] = u64::from(cpu.flags.arith());
+                self.state[slot::FLAG_OP] = u64::from(lazy::EXPLICIT);
+                if stop { STOP } else { 0 }
+            }
+            Err(f) => {
+                self.fault = Some(f);
+                FAULTED
+            }
+        }
+    }
+}
+
+/// Sets the CPU's arithmetic flags from the slots, if a block changed them.
+fn load_flags(cpu: &mut Cpu, state: &[u64]) {
+    let code = state[slot::FLAG_OP];
+    if code == UNCHANGED {
+        return;
+    }
+    let size = match state[slot::FLAG_SIZE] {
+        1 => Size::Byte,
+        2 => Size::Word,
+        _ => Size::Dword,
+    };
+    let field = |s: usize| state[s] as u32;
+    cpu.flags.set_lazy(
+        code as u8,
+        size,
+        field(slot::FLAG_RES),
+        field(slot::FLAG_A),
+        field(slot::FLAG_B),
+        field(slot::FLAG_AUX),
+    );
+}
+
+/// Fills the fast TLB entry for a `size` access at `linear` that just
+/// went through, if it is wholly in one page of RAM (and, for a write, a
+/// page without blocks).
+fn fill_fast(cpu: &mut Cpu, code: &[bool], ram_len: usize, linear: u32, size: Size, write: bool) {
+    if (linear & 0xFFF) + size.bytes() > 0x1000 {
+        return;
+    }
+    let page = if cpu.cr0 & cr0::PG == 0 {
+        linear & !0xFFF
+    } else {
+        match cpu.tlb.lookup(linear, write) {
+            Some(page) => page,
+            None => return,
+        }
+    };
+    if page as usize + 0x1000 > ram_len {
+        return;
+    }
+    if write && code.get((page >> 12) as usize).copied().unwrap_or(true) {
+        return;
+    }
+    cpu.tlb.set_fast(linear, page, write);
+}
+
+impl Cpu {
+    /// Turns the JIT on or off. It is off by default; with it on,
+    /// [`Cpu::run`] and [`Cpu::run_jit`] run compiled blocks where they
+    /// can, with the same results as the interpreter.
+    pub fn set_jit(&mut self, on: bool) {
+        self.jit.enabled = on;
+        if !on {
+            self.jit.jit = None;
+        }
+    }
+
+    /// Whether the JIT is on.
+    #[must_use]
+    pub fn jit_enabled(&self) -> bool {
+        self.jit.enabled
+    }
+
+    /// How many blocks the JIT has compiled since it last emptied its
+    /// cache.
+    #[must_use]
+    pub fn jit_blocks(&self) -> usize {
+        self.jit.jit.as_ref().map_or(0, |j| j.blocks.len())
+    }
+
+    /// What the JIT has done, if it has run.
+    #[must_use]
+    pub fn jit_stats(&self) -> Option<JitStats> {
+        self.jit.jit.as_ref().map(|j| j.stats)
+    }
+
+    /// Runs compiled blocks for at most `budget` instructions, stopping
+    /// early where only the interpreter can go on (an instruction blocks
+    /// do not compile, a device access, a fault delivered, an interrupt
+    /// to take). Returns how many instructions ran (counting a faulting
+    /// one); 0 means the caller should [`Cpu::step`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Cpu::step`], for a fault in a block.
+    #[inline(never)]
+    pub fn run_jit<B: Bus>(&mut self, bus: &mut B, budget: u64) -> Result<u64, CpuError> {
+        if !self.jit.enabled || budget == 0 {
+            return Ok(0);
+        }
+        // The budget slot is signed.
+        let budget = budget.min(1 << 40);
+        let mut jit = match self.jit.jit.take() {
+            Some(jit) => jit,
+            None => match Jit::new() {
+                Ok(jit) => Box::new(jit),
+                Err(_) => {
+                    // No backend here: the interpreter it is.
+                    self.jit.enabled = false;
+                    return Ok(0);
+                }
+            },
+        };
+        let result = self.jit_loop(&mut jit, bus, budget);
+        self.jit.jit = Some(jit);
+        result
+    }
+
+    /// Whether a block may start now.
+    fn jit_can_enter<B: Bus>(&self, bus: &mut B) -> bool {
+        let f = self.flags.other;
+        if self.halted
+            || self.shadow
+            || f & (eflags::TF | eflags::VM) != 0
+            || !self.protected()
+            || self.cpl != 0
+        {
+            return false;
+        }
+        let flat = |s: &crate::Segment| s.base == 0 && s.limit == u32::MAX;
+        // CS may have a limit (the kernel's ends at 3 GiB): blocks are
+        // compiled for it.
+        let cs = &self.segs[Seg::Cs as usize];
+        if cs.base != 0 || !cs.big {
+            return false;
+        }
+        for seg in [Seg::Ss, Seg::Ds, Seg::Es] {
+            let s = &self.segs[seg as usize];
+            if !flat(s) || !s.usable || !s.writable() || !s.readable() || s.expand_down() {
+                return false;
+            }
+        }
+        if !self.segs[Seg::Ss as usize].big {
+            return false;
+        }
+        !(f & eflags::IF != 0 && bus.intr())
+    }
+
+    /// The physical address of EIP, if the TLB has it (or paging is off).
+    fn code_phys(&self) -> Option<u32> {
+        if self.cr0 & cr0::PG == 0 {
+            return Some(self.eip);
+        }
+        Some(self.tlb.lookup(self.eip, false)? | (self.eip & 0xFFF))
+    }
+
+    fn jit_loop<B: Bus>(
+        &mut self,
+        jit: &mut Jit,
+        bus: &mut B,
+        budget: u64,
+    ) -> Result<u64, CpuError> {
+        let ram_len = match bus.ram() {
+            Some(ram)
+                if ram.len().is_power_of_two() && (1 << 16..=1 << 30).contains(&ram.len()) =>
+            {
+                ram.len()
+            }
+            _ => return Ok(0),
+        };
+        if jit.ram_len != ram_len {
+            jit.clear();
+            jit.ram_len = ram_len;
+            jit.code = vec![false; ram_len >> 12];
+        }
+        bus.device_writes(&mut |addr, len| jit.note_range(addr, len));
+        jit.apply_stale();
+        let mut done = 0;
+        while done < budget {
+            if !self.jit_can_enter(bus) {
+                jit.stats.not_now += 1;
+                break;
+            }
+            let Some(phys) = self.code_phys().filter(|&p| (p as usize) < ram_len) else {
+                jit.stats.no_code += 1;
+                break;
+            };
+            let eip = self.eip;
+            let limit = self.segs[Seg::Cs as usize].limit;
+            let index = match jit.find(phys, eip, limit) {
+                Some(i) => i,
+                None => {
+                    let ram = bus.ram().expect("checked above");
+                    jit.compile(self, ram, phys, eip)
+                }
+            };
+            let block = &jit.blocks[index];
+            let left = budget - done;
+            let Some(id) = block.id else {
+                jit.stats.uncompiled += 1;
+                break;
+            };
+            if block.count as u64 > left {
+                jit.stats.refused += 1;
+                break;
+            }
+            jit.stats.entries += 1;
+            let entry_flags = block.entry_flags;
+
+            let Jit { arena, state, execs, code, stale, .. } = jit;
+            for (s, r) in state[slot::REGS..slot::REGS + 8].iter_mut().zip(&self.regs) {
+                *s = u64::from(*r);
+            }
+            state[slot::FLAG_OP] = UNCHANGED;
+            state[slot::END] = 0;
+            state[slot::BUDGET] = left;
+            if entry_flags {
+                state[slot::FLAG_AUX] = u64::from(self.flags.arith());
+            }
+            let start_cycles = self.cycles;
+            let mut ctx = Ctx {
+                cpu: self,
+                bus,
+                state,
+                execs,
+                code,
+                stale,
+                ram_len,
+                fault: None,
+                start_cycles,
+                budget: left,
+            };
+            let result = arena.run(id, &mut ctx);
+            let fault = ctx.fault.take();
+
+            let ran = left - state[slot::BUDGET];
+            for (r, s) in self.regs.iter_mut().zip(&state[slot::REGS..slot::REGS + 8]) {
+                *r = *s as u32;
+            }
+            load_flags(self, state);
+            self.eip = result as u32;
+            self.cycles = start_cycles + ran;
+            done += ran;
+            jit.stats.instructions += ran;
+            match result & exit::KIND {
+                exit::NEXT => {
+                    if let Some(link) = jit.arena.returned_link(result) {
+                        self.link(jit, bus, link, phys, result as u32);
+                    }
+                }
+                exit::FAULT => {
+                    jit.stats.faults += 1;
+                    jit.apply_stale();
+                    self.cycles += 1;
+                    done += 1;
+                    let fault = fault.expect("a faulting helper notes its fault");
+                    self.jit_fault(jit, bus, fault)?;
+                    break;
+                }
+                // Stopped after a device access, or refused for budget.
+                kind => {
+                    if kind == exit::STOP {
+                        jit.stats.stops += 1;
+                    } else {
+                        jit.stats.refused += 1;
+                    }
+                    jit.apply_stale();
+                    break;
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Links exit `link` of a block on the page of `phys` to the block at
+    /// `eip`, on the same page, compiling it if need be.
+    fn link<B: Bus>(&mut self, jit: &mut Jit, bus: &mut B, link: LinkId, phys: u32, eip: u32) {
+        let target_phys = (phys & !0xFFF) | (eip & 0xFFF);
+        let limit = self.segs[Seg::Cs as usize].limit;
+        let index = match jit.find(target_phys, eip, limit) {
+            Some(i) => i,
+            None => {
+                let epoch = jit.blocks.len();
+                let ram = bus.ram().expect("blocks run only on a bus with RAM");
+                let i = jit.compile(self, ram, target_phys, eip);
+                // Compiling may have emptied the arena, making `link` stale.
+                if jit.blocks.len() != epoch + 1 {
+                    return;
+                }
+                i
+            }
+        };
+        let target = &mut jit.blocks[index];
+        if let Some(id) = target.id.filter(|_| !target.entry_flags) {
+            jit.arena.link(link, id);
+            target.incoming.push(link);
+        }
+    }
+
+    /// Delivers a fault met by a block's instruction at EIP, as
+    /// [`Cpu::step`] does.
+    fn jit_fault<B: Bus>(
+        &mut self,
+        jit: &mut Jit,
+        bus: &mut B,
+        fault: Fault,
+    ) -> Result<(), CpuError> {
+        self.start_eip = self.eip;
+        let result = match fault {
+            Fault::Exception(vector, code) => {
+                let Jit { code: pages, stale, ram_len, .. } = jit;
+                let mut w = Watch::new(bus, pages, *ram_len, stale);
+                self.deliver_event(&mut w, vector, code, crate::cpu::Event::Fault)
+            }
+            Fault::Unimplemented(what) => Err(CpuError::Unimplemented { eip: self.eip, what }),
+        };
+        jit.apply_stale();
+        result
+    }
+
+    /// [`Cpu::step`] with the JIT's caches present: the bus is watched for
+    /// writes to code.
+    pub(crate) fn step_watched<B: Bus>(&mut self, bus: &mut B) -> Result<(), CpuError> {
+        let Some(mut jit) = self.jit.jit.take() else { return self.step_inner(bus) };
+        jit.stats.interpreted += 1;
+        let result = {
+            let Jit { code, stale, ram_len, .. } = &mut *jit;
+            let mut w = Watch::new(bus, code, *ram_len, stale);
+            self.step_inner(&mut w)
+        };
+        jit.apply_stale();
+        self.jit.jit = Some(jit);
+        result
+    }
+}

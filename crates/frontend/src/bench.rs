@@ -27,6 +27,10 @@ impl Ram {
 }
 
 impl Bus for Ram {
+    fn ram(&mut self) -> Option<&mut [u8]> {
+        Some(&mut self.0)
+    }
+
     fn code(&mut self, addr: u32) -> Option<&[u8]> {
         let start = (addr & Self::MASK) as usize;
         self.0.get(start..(start | 0xFFF) + 1)
@@ -98,7 +102,7 @@ const LOOP: &[&[u8]] = &[
 ];
 
 /// Runs about `millions` million instructions and prints the speed.
-pub(crate) fn bench(millions: u64) -> Result<(), String> {
+pub(crate) fn bench(millions: u64, jit: bool) -> Result<(), String> {
     let mut ram = Ram(vec![0; 1 << 20]);
     let program = LOOP.concat();
     ram.0[CODE as usize..CODE as usize + program.len()].copy_from_slice(&program);
@@ -111,6 +115,7 @@ pub(crate) fn bench(millions: u64) -> Result<(), String> {
         cpu.set_segment(seg, Segment::flat_data(0x10));
     }
     cpu.set_eip(CODE);
+    cpu.set_jit(jit);
     cpu.set_reg(reg::ESP, 0x8000);
     let iterations = (millions * 1_000_000 / 10).max(1);
     cpu.set_reg(reg::ECX, u32::try_from(iterations).map_err(|_| "too many instructions")?);

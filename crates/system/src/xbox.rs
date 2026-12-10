@@ -153,7 +153,11 @@ impl Xbox {
     ///
     /// A [`CpuError`]: something the CPU cannot do yet, or a triple fault.
     pub fn run(&mut self, cycles: u64) -> Result<(), CpuError> {
-        self.run_until(cycles, |_| false).map(|_| ())
+        if self.cpu.jit_enabled() {
+            self.run_loop::<true>(cycles, |_| false).map(|_| ())
+        } else {
+            self.run_loop::<false>(cycles, |_| false).map(|_| ())
+        }
     }
 
     /// Like [`Xbox::run`], asking `stop` before each instruction (not while
@@ -163,6 +167,17 @@ impl Xbox {
     ///
     /// As [`Xbox::run`].
     pub fn run_until(
+        &mut self,
+        cycles: u64,
+        stop: impl FnMut(&Cpu) -> bool,
+    ) -> Result<bool, CpuError> {
+        self.run_loop::<false>(cycles, stop)
+    }
+
+    /// The run loop; with `JIT`, compiled blocks run up to the next device
+    /// deadline (`stop` is then asked only between them, so callers that
+    /// stop at instructions use the interpreter).
+    fn run_loop<const JIT: bool>(
         &mut self,
         cycles: u64,
         mut stop: impl FnMut(&Cpu) -> bool,
@@ -183,7 +198,14 @@ impl Xbox {
                 return Ok(true);
             }
             self.machine.now = self.cpu.cycles();
-            self.cpu.step(&mut self.machine)?;
+            if JIT {
+                let budget = deadline.min(end).saturating_sub(self.cpu.cycles());
+                if self.cpu.run_jit(&mut self.machine, budget)? == 0 {
+                    self.cpu.step(&mut self.machine)?;
+                }
+            } else {
+                self.cpu.step(&mut self.machine)?;
+            }
             if self.machine.attention {
                 self.machine.attention = false;
                 self.attend();

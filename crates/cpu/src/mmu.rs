@@ -38,7 +38,7 @@ mod right {
     pub(super) const GLOBAL: u8 = 1 << 4;
 }
 
-const TLB_SIZE: usize = 1024;
+pub(crate) const TLB_SIZE: usize = 1024;
 const VALID: u32 = 1;
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -51,17 +51,38 @@ struct TlbEntry {
 }
 
 /// The software TLB.
+///
+/// It also holds the JIT's view of it, [`Tlb::fast`]: per index, a read
+/// and a write entry for supervisor accesses to pages of RAM, which
+/// compiled blocks look up inline. A fast entry is a subset of the entry
+/// at its index (the JIT fills it from there), so whatever drops or
+/// replaces an entry drops the fast ones with it.
 #[derive(Debug, Clone)]
 pub(crate) struct Tlb {
     entries: Box<[TlbEntry]>,
     /// Counts flushes and invalidations: translations cached elsewhere
     /// (the fetch window) are good while it stays the same.
     pub(crate) generation: u32,
+    /// The fast entries, little-endian `u64`s: [`TLB_SIZE`] for reads,
+    /// then as many for writes. Each is `phys_page << 32 | linear_page |
+    /// 1`, or 0.
+    pub(crate) fast: Box<[u8]>,
+    /// Whether any fast entry may be set (so flushes of a CPU without the
+    /// JIT skip clearing them).
+    pub(crate) fast_used: bool,
 }
+
+/// Bytes of [`Tlb::fast`].
+pub(crate) const FAST_BYTES: usize = 2 * TLB_SIZE * 8;
 
 impl Tlb {
     pub(crate) fn new() -> Self {
-        Self { entries: vec![TlbEntry::default(); TLB_SIZE].into_boxed_slice(), generation: 0 }
+        Self {
+            entries: vec![TlbEntry::default(); TLB_SIZE].into_boxed_slice(),
+            generation: 0,
+            fast: vec![0; FAST_BYTES].into_boxed_slice(),
+            fast_used: false,
+        }
     }
 
     /// Drops every entry, or every non-global one.
@@ -72,15 +93,60 @@ impl Tlb {
                 e.tag = 0;
             }
         }
+        if self.fast_used {
+            self.fast.fill(0);
+            self.fast_used = false;
+        }
     }
 
     /// Drops the entry for one linear address (INVLPG).
     pub(crate) fn invalidate(&mut self, linear: u32) {
         self.generation = self.generation.wrapping_add(1);
-        let e = &mut self.entries[index(linear)];
+        let i = index(linear);
+        let e = &mut self.entries[i];
         if e.tag == (linear & !0xFFF) | VALID {
             e.tag = 0;
         }
+        self.drop_fast(i);
+    }
+
+    /// Drops the fast entries at index `i`.
+    #[inline]
+    fn drop_fast(&mut self, i: usize) {
+        if self.fast_used {
+            self.fast[i * 8..i * 8 + 8].fill(0);
+            let w = (TLB_SIZE + i) * 8;
+            self.fast[w..w + 8].fill(0);
+        }
+    }
+
+    /// Drops the fast write entries that map physical page `page`.
+    pub(crate) fn drop_fast_writes(&mut self, page: u32) {
+        if !self.fast_used {
+            return;
+        }
+        for e in self.fast[TLB_SIZE * 8..].chunks_exact_mut(8) {
+            let entry = u64::from_le_bytes(e.try_into().expect("8 bytes"));
+            if entry & 1 != 0 && (entry >> 32) as u32 == page {
+                e.fill(0);
+            }
+        }
+    }
+
+    /// The physical page a supervisor access to `linear` of this kind may
+    /// use without a walk, if the TLB holds it.
+    pub(crate) fn lookup(&self, linear: u32, write: bool) -> Option<u32> {
+        let e = self.entries[index(linear)];
+        (e.tag == (linear & !0xFFF) | VALID && allows(e.rights, write, false)).then_some(e.phys)
+    }
+
+    /// Sets the fast entry for supervisor `write`s (or reads) of the page
+    /// of `linear`, at physical page `phys`.
+    pub(crate) fn set_fast(&mut self, linear: u32, phys: u32, write: bool) {
+        let i = index(linear) + if write { TLB_SIZE } else { 0 };
+        let entry = (u64::from(phys & !0xFFF) << 32) | u64::from((linear & !0xFFF) | VALID);
+        self.fast[i * 8..i * 8 + 8].copy_from_slice(&entry.to_le_bytes());
+        self.fast_used = true;
     }
 }
 
@@ -199,6 +265,7 @@ impl Cpu {
             rights |= right::GLOBAL;
         }
         self.tlb.entries[index(linear)] = TlbEntry { tag: (linear & !0xFFF) | VALID, phys, rights };
+        self.tlb.drop_fast(index(linear));
         Ok(phys | (linear & 0xFFF))
     }
 

@@ -12,7 +12,11 @@ An original Xbox emulator written in Rust. The crates (see
   the integer interpreter in real and protected mode, segmentation,
   paging with a software TLB, exceptions and interrupts, the system
   instructions, the x87 FPU, MMX and SSE, the disassembler, a fetch
-  window and a decoded-instruction cache.
+  window, a decoded-instruction cache and the JIT front end (`jit/`:
+  blocks lowered to `xbox-jit`, softmmu fast path, helpers, chaining,
+  code-page invalidation; see `docs/jit.md`), off by default.
+- `crates/jit` ✱ — `xbox-jit`: the JIT backend (IR, x86-64 emitter,
+  executable memory), ported from Ps2Emulator's.
 - `crates/system` ✱ — `xbox-system`: the console (`Xbox`): the physical
   memory map (RAM, the NV2A aperture, flash and the MCPX ROM overlay),
   PCI configuration, the 8259 PICs, the 8254 PIT, the ACPI timer, CMOS,
@@ -59,9 +63,11 @@ An original Xbox emulator written in Rust. The crates (see
 - `crates/mcp` — `xbox-mcp`: the MCP server, a client of the debug server.
 - `crates/frontend` ✱ — the `xbox` CLI (`info`, `run`, `disasm`, `bench`).
 
-No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide). A
-future exception (a JIT or a GPU backend) needs the owner's approval and is
-confined to one module behind a safe API, as in Ps2Emulator.
+No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide), with
+one exception the owner approved: `crates/jit`, and inside it only
+`src/memory.rs` (executable memory, the entry trampoline, the helper
+callback), behind a safe API, as in Ps2Emulator. Any other exception (a GPU
+backend) needs the owner's approval and is confined the same way.
 
 ## Project priorities
 
@@ -117,7 +123,8 @@ cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom
 cargo run --release -p xbox -- run --flash flash.bin ... --ms 900 --save-state boot.xst   # boot once, keep the moment
 cargo run --release -p xbox -- run --flash flash.bin ... --load-state boot.xst --ms 50 --screenshot s.png   # come back to it in a fraction of a second
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
-cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
+cargo run --release -p xbox -- bench [--millions N] [--jit] # CPU speed in MIPS (--jit: compiled blocks)
+cargo run --release -p xbox -- run --flash flash.bin ... --jit   # the same boot with the JIT (identical results)
 cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed
 python tools/testflash/build.py                            # rebuild tests/flash/demo.bin (our own demo flash: draws a moving pattern)
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched
