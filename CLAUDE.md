@@ -16,7 +16,12 @@ An original Xbox emulator written in Rust. The crates (see
   blocks lowered to `xbox-jit`, softmmu fast path, helpers, chaining,
   code-page invalidation; see `docs/jit.md`), off by default.
 - `crates/jit` ✱ — `xbox-jit`: the JIT backend (IR, x86-64 emitter,
-  executable memory), ported from Ps2Emulator's.
+  executable memory, links and a dispatch table), ported from
+  Ps2Emulator's.
+- `crates/render` ✱ — `xbox-render`: the NV2A's drawing on the host GPU,
+  Vulkan compute through `ash` (Ps2Emulator's `vk.rs`): big draws run the
+  WGSL port of the pixel pipeline (`crates/gpu/shaders/draw.wgsl`) on a
+  GPU copy of RAM (see `docs/gpu-host.md`).
 - `crates/system` ✱ — `xbox-system`: the console (`Xbox`): the physical
   memory map (RAM, the NV2A aperture, flash and the MCPX ROM overlay),
   PCI configuration, the 8259 PICs, the 8254 PIT, the ACPI timer, CMOS,
@@ -66,10 +71,11 @@ An original Xbox emulator written in Rust. The crates (see
   `run --window` shows the picture live (`minifb`, as in Ps2Emulator).
 
 No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide), with
-one exception the owner approved: `crates/jit`, and inside it only
-`src/memory.rs` (executable memory, the entry trampoline, the helper
-callback), behind a safe API, as in Ps2Emulator. Any other exception (a GPU
-backend) needs the owner's approval and is confined the same way.
+two exceptions the owner approved, each confined to one module behind a
+safe API, as in Ps2Emulator: `crates/jit` in `src/memory.rs` (executable
+memory, the entry trampoline, the helper callback) and `crates/render` in
+`src/vk.rs` (Vulkan). Any other exception needs the owner's approval and
+is confined the same way.
 
 ## Project priorities
 
@@ -129,6 +135,7 @@ cargo run --release -p xbox -- bench [--millions N] [--jit] # CPU speed in MIPS 
 cargo run --release -p xbox -- run --flash flash.bin ... --jit   # the same boot with the JIT (spin loops skip time)
 cargo run --release -p xbox -- run --flash flash.bin ... --jit --no-idle-skip   # JIT, instruction for instruction the interpreter's
 cargo run --release -p xbox -- run --flash flash.bin ... --jit --window   # the picture live in a window until closed (F1/F3 save/load state, Escape quits); also with --debug-server
+cargo run --release -p xbox -- run --flash flash.bin ... --renderer software   # draw in software only (default auto: big draws on the GPU through Vulkan when a device is usable; XBOX_GPU_DEVICE=part-of-name picks one)
 cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed
 python tools/testflash/build.py                            # rebuild tests/flash/demo.bin (our own demo flash: draws a moving pattern)
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched

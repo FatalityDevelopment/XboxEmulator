@@ -131,6 +131,11 @@ impl Kelvin {
         self.geometry.program()
     }
 
+    /// The renderer big draws go to (see [`crate::host`]).
+    pub(crate) fn raster(&mut self) -> &mut Option<Box<dyn crate::Raster>> {
+        &mut self.geometry.raster.0
+    }
+
     /// Watches a pixel's writes (see [`crate::PixelWrite`]).
     pub(crate) fn watch_pixel(&mut self, at: Option<u32>) {
         self.geometry.watch(at);

@@ -42,6 +42,38 @@ pub(crate) struct Options {
     pub(crate) idle_skip: bool,
     /// Show the picture in a window.
     pub(crate) window: bool,
+    /// Where the NV2A draws.
+    pub(crate) renderer: Renderer,
+}
+
+/// Where the NV2A's draws are done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Renderer {
+    /// The software renderer only.
+    Software,
+    /// Big draws on the GPU through Vulkan; fail without a device.
+    Vulkan,
+    /// Vulkan if a device is usable, else software.
+    Auto,
+}
+
+/// Sets the console's renderer as asked.
+fn set_renderer(x: &mut Xbox, renderer: Renderer) -> Result<(), String> {
+    if renderer == Renderer::Software {
+        return Ok(());
+    }
+    match xbox_render::VulkanRaster::new(None) {
+        Ok(r) => {
+            eprintln!("renderer: vulkan on {}", r.device());
+            x.machine.gpu.set_raster(Some(Box::new(r)));
+            Ok(())
+        }
+        Err(e) if renderer == Renderer::Auto => {
+            eprintln!("renderer: software (no Vulkan: {e})");
+            Ok(())
+        }
+        Err(e) => Err(format!("the Vulkan renderer: {e}")),
+    }
 }
 
 /// Runs `xbox run`.
@@ -81,6 +113,7 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     let mut x = Xbox::new(machine);
     x.cpu.set_jit(o.jit);
     x.cpu.set_idle_skip(o.idle_skip);
+    set_renderer(&mut x, o.renderer)?;
     if let Some(path) = &o.load_state {
         let state = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
         x.load_state(&state).map_err(|e| format!("{path}: {e}"))?;

@@ -325,6 +325,8 @@ pub(crate) struct Geometry {
     front_face: u32,
     clip_min: f32,
     clip_max: Option<f32>,
+    /// A renderer on another device for big draws (see [`crate::host`]).
+    pub(crate) raster: crate::host::HostRaster,
 }
 
 impl Default for Geometry {
@@ -366,6 +368,7 @@ impl Default for Geometry {
             front_face: 0x901,
             clip_min: 0.0,
             clip_max: None,
+            raster: crate::host::HostRaster::default(),
         }
     }
 }
@@ -823,7 +826,9 @@ impl Geometry {
                         .collect(),
                     _ => Vec::new(),
                 };
-                self.triangles(&vs, &tris, ram, surface);
+                let mut raster = self.raster.0.take();
+                self.triangles(&vs, &tris, ram, surface, raster.as_deref_mut());
+                self.raster.0 = raster;
             }
         }
         self.primitive = 0;
@@ -1027,10 +1032,25 @@ impl Geometry {
     /// that touches it, in order, into its own copy of those pixels, and
     /// the copies go back to RAM — the same result as drawing them one by
     /// one, since each pixel belongs to one band.
-    fn triangles(&self, vs: &[Vertex], tris: &[[usize; 3]], ram: &mut [u8], s: &Surface) {
+    fn triangles(
+        &self,
+        vs: &[Vertex],
+        tris: &[[usize; 3]],
+        ram: &mut [u8],
+        s: &Surface,
+        raster: Option<&mut (dyn crate::host::Raster + 'static)>,
+    ) {
         let set: Vec<Tri> =
             tris.iter().filter_map(|&[a, b, c]| self.setup(&vs[a], &vs[b], &vs[c], s)).collect();
         let pixels: usize = set.iter().map(Tri::pixels).sum();
+        if let Some(raster) = raster
+            && pixels >= self.parallel_pixels
+            && self.watch.is_none()
+            && !set.is_empty()
+            && raster.draw(&self.raster_job(&set, s, ram.len()), ram)
+        {
+            return;
+        }
         let shader = self.shader();
         if pixels < self.parallel_pixels || self.watch.is_some() {
             for tri in &set {
@@ -1093,6 +1113,107 @@ impl Geometry {
             add(&self.counters.written, written);
             band.write_back(ram, s);
         }
+    }
+
+    /// The job for a host renderer to draw `set` on `s` (see
+    /// [`crate::host`] for the layout).
+    fn raster_job(&self, set: &[Tri], s: &Surface, ram: usize) -> crate::host::RasterJob {
+        use crate::host::at;
+        let min_x = set.iter().map(|t| t.min_x).min().unwrap_or(0);
+        let max_x = set.iter().map(|t| t.max_x).max().unwrap_or(-1);
+        let min_y = set.iter().map(|t| t.min_y).min().unwrap_or(0);
+        let max_y = set.iter().map(|t| t.max_y).max().unwrap_or(-1);
+        let (width, height) = ((max_x - min_x + 1) as u32, (max_y - min_y + 1) as u32);
+        let mut w = vec![0u32; at::TRIS + set.len() * at::TRI_WORDS];
+        w[..5].copy_from_slice(&[set.len() as u32, min_x as u32, min_y as u32, width, height]);
+        let (sw, sh) = s.swizzle.unwrap_or((0, 0));
+        w[at::SURFACE..at::SURFACE + 16].copy_from_slice(&[
+            s.base,
+            s.limit,
+            s.offset,
+            s.pitch,
+            s.format,
+            s.x0 as u32,
+            s.y0 as u32,
+            s.x1 as u32,
+            s.y1 as u32,
+            s.z_base,
+            s.z_limit,
+            s.z_offset,
+            s.z_pitch,
+            s.z_format,
+            sw,
+            sh,
+        ]);
+        let f = f32::to_bits;
+        w[at::SHADER..at::SHADER + 12].copy_from_slice(&[
+            self.shader_stages,
+            self.shadow_func,
+            self.dma_texture[0].base,
+            self.dma_texture[1].base,
+            u32::from(self.fog_enabled),
+            self.fog_mode,
+            f(self.fog_params[0]),
+            f(self.fog_params[1]),
+            f(self.fog_params[2]),
+            f(self.clip_min),
+            f(self.clip_max.unwrap_or(0.0)),
+            u32::from(self.clip_max.is_some()),
+        ]);
+        self.fragment.encode(&mut w[at::FRAGMENT..]);
+        self.combiners.encode(&mut w[at::COMBINERS..]);
+        for (u, unit) in self.units.iter().enumerate() {
+            unit.encode(&mut w[at::UNITS + u * at::UNIT_WORDS..]);
+        }
+        for (i, t) in set.iter().enumerate() {
+            let b = at::TRIS + i * at::TRI_WORDS;
+            w[b..b + 5].copy_from_slice(&[
+                f(t.area),
+                t.min_x as u32,
+                t.max_x as u32,
+                t.min_y as u32,
+                t.max_y as u32,
+            ]);
+            for (k, v) in t.v.iter().enumerate() {
+                let o = b + 8 + 29 * k;
+                w[o..o + 4].copy_from_slice(&[f(v.x), f(v.y), f(v.z), f(v.w_inv)]);
+                for c in 0..4 {
+                    w[o + 4 + c] = f(v.color[c]);
+                    w[o + 8 + c] = f(v.specular[c]);
+                    for u in 0..UNITS {
+                        w[o + 12 + 4 * u + c] = f(v.tex[u][c]);
+                    }
+                }
+                w[o + 28] = f(v.fog);
+            }
+        }
+        // What it touches: the surfaces under the box, the textures.
+        let mut writes = Vec::new();
+        let rows = |base: u32, offset: u32, pitch: u32, bpp: u32| -> (u64, u64) {
+            match s.swizzle {
+                Some((sw, sh)) => (u64::from(base.wrapping_add(offset)), u64::from(sw * sh * bpp)),
+                None => {
+                    let first = u64::from(base.wrapping_add(offset))
+                        + u64::from(min_y as u32) * u64::from(pitch);
+                    let last = u64::from(max_y as u32) * u64::from(pitch)
+                        + u64::from((max_x + 1) as u32) * u64::from(bpp);
+                    (first, last - u64::from(min_y as u32) * u64::from(pitch))
+                }
+            }
+        };
+        let (a, n) = rows(s.base, s.offset, s.pitch, color_bpp(s.format) as u32);
+        writes.extend(crate::host::clip(a, n, ram));
+        if let Some(zbpp) = s.zeta_bpp() {
+            let (a, n) = rows(s.z_base, s.z_offset, s.z_pitch, zbpp as u32);
+            writes.extend(crate::host::clip(a, n, ram));
+        }
+        let shader = self.shader();
+        let reads = (0..UNITS)
+            .filter(|&u| shader.samples(u))
+            .flat_map(|u| self.units[u].extent(self.dma_texture))
+            .filter_map(|(a, n)| crate::host::clip(a, n, ram))
+            .collect();
+        crate::host::RasterJob { words: w, pixels: width * height, reads, writes }
     }
 
     /// Draws a point as a square of the point size around its vertex.

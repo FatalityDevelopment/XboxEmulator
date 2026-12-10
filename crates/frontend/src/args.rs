@@ -44,7 +44,7 @@ usage:
            [--hdd <disk.img|disk.qcow2> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
            [--load-state in.xst] [--save-state out.xst] [--jit | --no-jit]
-           [--no-idle-skip] [--window]
+           [--no-idle-skip] [--window] [--renderer software|vulkan|auto]
            [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
                     boot from the reset vector for N ms (default 100, with
                     --window until the window closes) and print the CPU
@@ -52,7 +52,9 @@ usage:
                     shows the picture live, at most at a real console's
                     speed (F1 saves to the --save-state file, default
                     xbox.xst, F3 loads it; Escape quits), also with
-                    --debug-server;
+                    --debug-server; --renderer draws big NV2A draws on the
+                    GPU through Vulkan (vulkan: or fail; auto, the default:
+                    Vulkan if a device is usable, else software);
                     with --debug-server, run until stopped under a Console
                     Debug Protocol server (port 0 picks one; --port-file
                     writes it as JSON; --paused waits at the reset vector);
@@ -111,6 +113,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 jit: false,
                 idle_skip: true,
                 window: false,
+                renderer: crate::run::Renderer::Auto,
             };
             let mut jit = None;
             while let Some(arg) = args.next() {
@@ -132,6 +135,18 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--no-jit" => jit = Some(false),
                     "--no-idle-skip" => o.idle_skip = false,
                     "--window" => o.window = true,
+                    "--renderer" => {
+                        o.renderer = match value()?.as_str() {
+                            "software" => crate::run::Renderer::Software,
+                            "vulkan" => crate::run::Renderer::Vulkan,
+                            "auto" => crate::run::Renderer::Auto,
+                            other => {
+                                return Err(format!(
+                                    "--renderer is software, vulkan or auto, not {other}"
+                                ));
+                            }
+                        };
+                    }
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,

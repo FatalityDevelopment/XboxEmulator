@@ -14,6 +14,7 @@ xbox-disc = { path = "../disc" }
 xbox-system = { path = "../system" }
 xbox-xbe = { path = "../xbe" }
 minifb = "0.29"
+xbox-render = { path = "../render" }
 
 [lints]
 workspace = true

@@ -101,6 +101,31 @@ impl Combiners {
         true
     }
 
+    /// The state as the host renderer's job holds it (`crate::host`): 53
+    /// words.
+    pub(crate) fn encode(&self, out: &mut [u32]) {
+        for (i, part) in [
+            &self.alpha_in,
+            &self.color_in,
+            &self.alpha_out,
+            &self.color_out,
+            &self.factor0,
+            &self.factor1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            out[8 * i..8 * i + 8].copy_from_slice(part);
+        }
+        out[48..53].copy_from_slice(&[
+            self.control,
+            self.final0,
+            self.final1,
+            self.fog,
+            u32::from(self.programmed),
+        ]);
+    }
+
     /// The fog colour (RGB; alpha unused).
     pub(crate) fn fog_color(&self) -> C4 {
         argb(self.fog)

@@ -283,6 +283,48 @@ impl Unit {
         self.face_stride = chain.next_multiple_of(128);
     }
 
+    /// The state as the host renderer's job holds it (`crate::host`): 61
+    /// words (the registers, the face stride and the level table).
+    pub(crate) fn encode(&self, out: &mut [u32]) {
+        out[..10].copy_from_slice(&[
+            self.offset,
+            self.format,
+            self.address,
+            self.control0,
+            self.control1,
+            self.filter,
+            self.rect,
+            self.palette,
+            self.border,
+            self.face_stride as u32,
+        ]);
+        for (i, &(w, h, offset)) in self.levels.iter().enumerate() {
+            out[10 + 3 * i..13 + 3 * i].copy_from_slice(&[w, h, offset as u32]);
+        }
+    }
+
+    /// The RAM a sampled unit reads: its texels (every level, every face),
+    /// and its palette; (address, length) pairs.
+    pub(crate) fn extent(&self, dma: [DmaObject; 2]) -> Vec<(u64, u64)> {
+        let d = dma[usize::from(self.format & 3 == 2)];
+        let base = u64::from(d.base.wrapping_add(self.offset));
+        let chain = self.levels[self.levels() as usize].2 as u64;
+        let bytes = match layout(self.color()) {
+            Some((Layout::Linear, bpp)) => {
+                let (w, h) = self.size();
+                u64::from((self.control1 >> 16) * (h - 1) + w * bpp)
+            }
+            _ if self.cube() => 6 * self.face_stride as u64,
+            _ => chain,
+        };
+        let mut out = vec![(base, bytes)];
+        if self.color() == 0x0B {
+            let pal = dma[(self.palette & 1) as usize].base.wrapping_add(self.palette & !0x3F);
+            out.push((u64::from(pal), 1024));
+        }
+        out
+    }
+
     /// Whether the unit is enabled with a format it can sample.
     pub(crate) fn enabled(&self) -> bool {
         self.control0 & (1 << 30) != 0 && layout(self.color()).is_some()

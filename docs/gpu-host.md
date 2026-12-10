@@ -41,6 +41,60 @@ As in Ps2Emulator:
 The window does not need Vulkan. It shows the same picture scan-out
 produces for Studio, so it can come first and work with either renderer.
 
+## What was built (2026-12-10)
+
+The first version took a shorter road than the stages below. Like
+Ps2Emulator's GPU renderer, it emulates the NV2A's pixel pipeline in a
+compute shader instead of translating it to graphics pipelines:
+
+- `crates/gpu/shaders/draw.wgsl` is a port of the software renderer's
+  pixel pipeline: coverage with the top-left rule, perspective-correct
+  interpolation, the level of detail, every texture format and address
+  mode, mipmaps, cube and shadow maps, the register combiners, fog, the
+  alpha, stencil and depth tests, blending, the write masks, and the
+  colour and zeta surface formats (swizzled targets included). One
+  invocation per pixel of the draw's box walks the draw's triangles in
+  order. 16-bit pixels are written with atomics, since two share a word.
+- It runs on a GPU copy of RAM at the console's own addresses, so
+  surfaces, textures and palettes need no conversion.
+  - Before a draw, the 4 KiB pages the draw touches that differ from a
+    host-side shadow of the copy are uploaded.
+  - After it, the rows of the surfaces it covered are read back into RAM.
+  - Each draw is waited for, so RAM is always current for the CPU, the
+    software renderer and the display.
+- Vertex fetch, transform (vertex programs included) and triangle setup
+  stay on the CPU; they are cheap here.
+- The boundary is `xbox_gpu::Raster`, with the job packed by `host.rs`.
+  `crates/render` (`xbox-render`) implements it with Ps2Emulator's
+  `vk.rs`, the crate's only `unsafe` module.
+- Draws whose triangles' boxes cover at least 16,384 pixels go to the GPU.
+  Smaller ones, and every draw while a pixel's history is watched, stay in
+  software.
+- `--renderer auto` (the default) uses the GPU when a Vulkan device is
+  usable, preferring a discrete one.
+
+**Results on the real boot:**
+- The picture at 400 ms matches the software renderer's to within 16
+  pixels off by one step out of 255, and the console's state is the same.
+- About 1,500 draws in the first 400 ms take about 6 s on a GTX 1050 Ti
+  (4.2 s on the GPU, 1.3 s preparing and reading back), where the software
+  renderer spent most of the run.
+
+**What is left, by payoff:**
+1. **Overlap with the CPU.** Each draw is waited for. Submitting
+   asynchronously, and waiting only when RAM under a draw is looked at,
+   needs the page tracking of G4 below.
+2. **A faster shader.** About 35M pixels/s is slow for a GPU: register
+   pressure from the per-pixel state and the loop over every triangle.
+   Binning triangles to tiles, and specializing the shader per state as
+   xemu does, would help.
+3. **Smaller draws on the GPU** once the per-draw cost is down.
+4. **Surfaces kept on the GPU between draws** (G4), instead of reading
+   back after each one.
+
+The stages below are the original plan. G0 to G3 are covered by the
+compute port; G4 and G5 still apply.
+
 ## Design
 
 ### Where it plugs in
