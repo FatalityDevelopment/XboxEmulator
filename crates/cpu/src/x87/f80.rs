@@ -325,6 +325,8 @@ fn round_shift(m: u64, shift: u32) -> u64 {
     if rem > half || (rem == half && int & 1 != 0) { int + 1 } else { int }
 }
 
+xbox_state::fields!(F80 { se, m });
+
 #[cfg(test)]
 mod tests {
     use super::{F80, Rounding};

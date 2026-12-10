@@ -117,7 +117,7 @@ pub(crate) enum Reply {
 /// The DVD drive.
 pub struct Atapi {
     medium: Option<Box<dyn Medium>>,
-    sense: (u8, u8, u8),
+    pub(crate) sense: (u8, u8, u8),
 }
 
 fn be16(b: &[u8]) -> usize {

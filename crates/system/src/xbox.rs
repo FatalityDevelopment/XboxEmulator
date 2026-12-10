@@ -46,15 +46,15 @@ pub struct Xbox {
     /// Everything else.
     pub machine: Machine,
     /// The PIT tick of the last IRQ 0 raised.
-    timer_seen: u64,
+    pub(crate) timer_seen: u64,
     /// The SMC switched the console off.
-    powered_off: bool,
+    pub(crate) powered_off: bool,
     /// The next vblank, in CPU cycles.
-    next_vblank: u64,
+    pub(crate) next_vblank: u64,
     /// The next APU audio frame, in CPU cycles.
-    next_apu_frame: u64,
+    pub(crate) next_apu_frame: u64,
     /// Vblanks so far: video frames.
-    frames: u64,
+    pub(crate) frames: u64,
 }
 
 /// The time between vblanks (60 Hz): one video frame.

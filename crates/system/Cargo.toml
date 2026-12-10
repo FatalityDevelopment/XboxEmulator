@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+xbox-state = { path = "../state" }
 xbox-cpu = { path = "../cpu" }
 xbox-disc = { path = "../disc" }
 xbox-apu = { path = "../apu" }

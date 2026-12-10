@@ -204,3 +204,18 @@ impl Pfifo {
         }
     }
 }
+
+xbox_state::fields!(DmaObject { class, base, limit });
+xbox_state::fields!(Pfifo {
+    ramht,
+    push0,
+    push1,
+    dma_push,
+    dma_instance,
+    put,
+    get,
+    reference,
+    subroutine,
+    bound,
+    run,
+});

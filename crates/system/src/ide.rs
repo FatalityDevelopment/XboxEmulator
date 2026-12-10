@@ -77,7 +77,7 @@ enum Transfer {
 }
 
 /// An ATA DMA command waiting for (or being run by) the bus master.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Dma {
     write: bool,
     lba: u64,
@@ -816,5 +816,74 @@ pub(crate) fn put_string(words: &mut [u16], s: &str) {
     for w in words {
         let (a, b) = (bytes.next().unwrap_or(b' '), bytes.next().unwrap_or(b' '));
         *w = u16::from(a) << 8 | u16::from(b);
+    }
+}
+
+xbox_state::unit_enum!(Transfer {
+    Transfer::None,
+    Transfer::AtaIn,
+    Transfer::AtaOut,
+    Transfer::Security,
+    Transfer::Packet,
+    Transfer::AtapiIn,
+    Transfer::AtapiOut,
+});
+xbox_state::fields!(Dma { write, lba, sectors });
+
+/// The channel's registers and transfer, the DVD drive's sense data and the
+/// hard disk's sectors kept apart from its file. The disk and the disc
+/// themselves stay with the host; the command log is for debuggers.
+impl xbox_state::State for Ide {
+    fn save(&self, w: &mut xbox_state::Writer) {
+        (self.features, self.count, self.lba, self.device).save(w);
+        (self.status, self.error, self.control).save(w);
+        self.buffer.save(w);
+        (self.pos, self.end, self.chunk_end).save(w);
+        (self.transfer, self.next_lba, self.remaining, self.locked).save(w);
+        (self.limit, self.atapi_dma, self.read).save(w);
+        (self.bm_command, self.bm_status, self.bm_prd).save(w);
+        (self.dma, self.irq).save(w);
+        self.dvd.as_ref().map(|d| d.sense).save(w);
+        self.disk.as_ref().map(|d| d.written()).unwrap_or_default().save(w);
+    }
+
+    fn load(&mut self, r: &mut xbox_state::Reader<'_>) -> Result<(), xbox_state::Error> {
+        let mut regs = (self.features, self.count, self.lba, self.device);
+        regs.load(r)?;
+        (self.features, self.count, self.lba, self.device) = regs;
+        let mut status = (self.status, self.error, self.control);
+        status.load(r)?;
+        (self.status, self.error, self.control) = status;
+        self.buffer.load(r)?;
+        let mut at = (self.pos, self.end, self.chunk_end);
+        at.load(r)?;
+        (self.pos, self.end, self.chunk_end) = at;
+        let mut transfer = (self.transfer, self.next_lba, self.remaining, self.locked);
+        transfer.load(r)?;
+        (self.transfer, self.next_lba, self.remaining, self.locked) = transfer;
+        let mut limits = (self.limit, self.atapi_dma, self.read);
+        limits.load(r)?;
+        (self.limit, self.atapi_dma, self.read) = limits;
+        let mut bm = (self.bm_command, self.bm_status, self.bm_prd);
+        bm.load(r)?;
+        (self.bm_command, self.bm_status, self.bm_prd) = bm;
+        let mut dma = (self.dma, self.irq);
+        dma.load(r)?;
+        (self.dma, self.irq) = dma;
+        let mut sense: Option<(u8, u8, u8)> = None;
+        sense.load(r)?;
+        match (&mut self.dvd, sense) {
+            (Some(dvd), Some(sense)) => dvd.sense = sense,
+            (None, None) => {}
+            _ => return Err(xbox_state::Error::invalid("saved with a different DVD drive")),
+        }
+        let mut written: Vec<(u64, Vec<u8>)> = Vec::new();
+        written.load(r)?;
+        match &mut self.disk {
+            Some(disk) => disk.set_written(written),
+            None if written.is_empty() => {}
+            None => return Err(xbox_state::Error::invalid("saved with a hard disk")),
+        }
+        Ok(())
     }
 }

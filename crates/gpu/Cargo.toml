@@ -11,4 +11,5 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+xbox-state = { path = "../state" }
 rayon = "1"

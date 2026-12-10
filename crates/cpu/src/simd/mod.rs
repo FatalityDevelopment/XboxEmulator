@@ -309,3 +309,5 @@ impl Cpu {
         Ok(())
     }
 }
+
+xbox_state::fields!(Sse { xmm, mxcsr });

@@ -19,7 +19,7 @@ use xbox_debug_server::{
         self as cdp, breakpoints_client::BreakpointsClient, code_client::CodeClient, event,
         execution_client::ExecutionClient, media_client::MediaClient, memory_client::MemoryClient,
         registers_client::RegistersClient, session_client::SessionClient,
-        target_client::TargetClient,
+        state_client::StateClient, target_client::TargetClient,
     },
 };
 use xbox_system::{Machine as Console, Xbox};
@@ -225,4 +225,97 @@ async fn a_client_debugs_the_console() {
 
     let watch = memory.watch(cdp::WatchMemoryRequest::default()).await.unwrap_err();
     assert_eq!(watch.code(), Code::Unimplemented);
+}
+
+#[tokio::test]
+async fn save_states_go_to_slots_files_and_replies() {
+    let running = Running::start();
+    let url = running.url();
+    let mut target = TargetClient::connect(url.clone()).await.unwrap();
+    let mut execution = ExecutionClient::connect(url.clone()).await.unwrap();
+    let mut registers = RegistersClient::connect(url.clone()).await.unwrap();
+    // A whole state is ~65 MiB: past the client's default message limit.
+    let mut states = StateClient::connect(url)
+        .await
+        .unwrap()
+        .max_decoding_message_size(xbox_debug_server::MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(xbox_debug_server::MAX_MESSAGE_BYTES);
+    use cdp::{load_state_request::Source, save_state_request::Target};
+
+    let caps = target.describe(cdp::DescribeRequest {}).await.unwrap().into_inner().capabilities;
+    assert!(caps.iter().any(|c| c == "state.save") && caps.iter().any(|c| c == "state.load"));
+
+    let pc = |pause: Option<cdp::PauseInfo>| pause.unwrap().pcs["x86"];
+    let step =
+        |n: u32| cdp::StepRequest { cpu: "x86".into(), kind: cdp::StepKind::Into.into(), count: n };
+    let at = pc(execution.step(step(3)).await.unwrap().into_inner().pause);
+
+    let saved = states
+        .save(cdp::SaveStateRequest { target: Some(Target::Slot(1)), with_screenshot: false })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(saved.state.unwrap().slot, Some(1));
+    let inline = states
+        .save(cdp::SaveStateRequest { target: Some(Target::Inline(true)), with_screenshot: false })
+        .await
+        .unwrap()
+        .into_inner()
+        .data;
+    assert!(inline.starts_with(xbox_system::STATE_MAGIC));
+
+    let later = pc(execution.step(step(5)).await.unwrap().into_inner().pause);
+    assert_ne!(later, at);
+    states.load(cdp::LoadStateRequest { source: Some(Source::Slot(1)) }).await.unwrap();
+    let regs = registers
+        .read(cdp::ReadRegistersRequest { cpu: "x86".into(), groups: vec!["gpr".into()] })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(regs.values.contains_key("eax"));
+    let again = pc(execution.step(step(5)).await.unwrap().into_inner().pause);
+    assert_eq!(again, later, "from the loaded moment, the same five steps land in the same place");
+
+    // A file, loaded back, then deleted; other files are left alone.
+    let dir = std::env::temp_dir().join(format!("xbox-states-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.xst");
+    let path = file.display().to_string();
+    states
+        .save(cdp::SaveStateRequest {
+            target: Some(Target::Path(path.clone())),
+            with_screenshot: false,
+        })
+        .await
+        .unwrap();
+    states.load(cdp::LoadStateRequest { source: Some(Source::Path(path.clone())) }).await.unwrap();
+    states.load(cdp::LoadStateRequest { source: Some(Source::Data(inline)) }).await.unwrap();
+    let other = dir.join("notes.txt");
+    std::fs::write(&other, "keep me").unwrap();
+    let refused = states
+        .delete(cdp::DeleteStateRequest {
+            target: Some(cdp::delete_state_request::Target::Path(other.display().to_string())),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+    states
+        .delete(cdp::DeleteStateRequest {
+            target: Some(cdp::delete_state_request::Target::Path(path)),
+        })
+        .await
+        .unwrap();
+    assert!(!file.exists() && other.exists());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let listed = states.list(cdp::ListStatesRequest {}).await.unwrap().into_inner().states;
+    assert_eq!(listed.iter().map(|s| s.slot).collect::<Vec<_>>(), [Some(1)]);
+    let empty =
+        states.load(cdp::LoadStateRequest { source: Some(Source::Slot(2)) }).await.unwrap_err();
+    assert_eq!(empty.code(), Code::NotFound);
+    let garbage = states
+        .load(cdp::LoadStateRequest { source: Some(Source::Data(b"nope".to_vec())) })
+        .await
+        .unwrap_err();
+    assert_eq!(garbage.code(), Code::FailedPrecondition);
 }

@@ -244,3 +244,22 @@ impl Kelvin {
         }
     }
 }
+
+xbox_state::fields!(Kelvin {
+    dma_color,
+    dma_zeta,
+    zeta_offset,
+    zeta_pitch,
+    zstencil_clear,
+    clip_h,
+    clip_v,
+    format,
+    pitch,
+    color_offset,
+    clear_value,
+    clear_h,
+    clear_v,
+    dma_semaphore,
+    semaphore_offset,
+    geometry,
+});

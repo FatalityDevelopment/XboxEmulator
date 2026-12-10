@@ -18,6 +18,20 @@ pub trait Disk: Send {
     /// Writes sector `lba` from `buf`; false on a host error, a sector past
     /// the end or a read-only image.
     fn write(&mut self, lba: u64, buf: &[u8]) -> bool;
+
+    /// The sectors the guest wrote that the image keeps apart from its file
+    /// (a qcow2 image's writes stay in memory): a save state carries them.
+    /// Images that write through to their file (a raw image opened
+    /// writable) have none, and a loaded state cannot take their writes
+    /// back.
+    fn written(&self) -> Vec<(u64, Vec<u8>)> {
+        Vec::new()
+    }
+
+    /// Replaces the sectors kept apart with these (loading a save state).
+    fn set_written(&mut self, sectors: Vec<(u64, Vec<u8>)>) {
+        let _ = sectors;
+    }
 }
 
 /// A disk held in memory (tests, small images).
@@ -238,6 +252,20 @@ impl Qcow2Disk {
 }
 
 impl Disk for Qcow2Disk {
+    fn written(&self) -> Vec<(u64, Vec<u8>)> {
+        let mut sectors: Vec<(u64, Vec<u8>)> =
+            self.written.iter().map(|(&lba, data)| (lba, data.to_vec())).collect();
+        sectors.sort_unstable_by_key(|&(lba, _)| lba);
+        sectors
+    }
+
+    fn set_written(&mut self, sectors: Vec<(u64, Vec<u8>)>) {
+        self.written = sectors
+            .into_iter()
+            .filter_map(|(lba, data)| Some((lba, Box::new(<[u8; SECTOR]>::try_from(data).ok()?))))
+            .collect();
+    }
+
     fn sectors(&self) -> u64 {
         self.sectors
     }

@@ -18,6 +18,7 @@ pub mod pci;
 mod pic;
 mod pit;
 pub mod smbus;
+mod state;
 mod xbox;
 
 pub use machine::{
@@ -26,6 +27,7 @@ pub use machine::{
 };
 pub use pic::Pic;
 pub use pit::{PIT_HZ, Pit};
+pub use state::{MAGIC as STATE_MAGIC, StateError, VERSION as STATE_VERSION};
 pub use xbox::{CPU_HZ, FRAME_CYCLES, Xbox, irq};
 pub use xbox_cpu as cpu;
 pub use xbox_gpu as gpu;

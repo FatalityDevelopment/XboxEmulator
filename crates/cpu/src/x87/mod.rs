@@ -1176,3 +1176,5 @@ fn propagate_nan(a: F80, b: F80) -> F80 {
         _ => quiet(b),
     }
 }
+
+xbox_state::fields!(Fpu { regs, empty, top, sw, cw, fip, fcs, fop, fdp, fds });

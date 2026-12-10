@@ -150,6 +150,9 @@ impl Apu {
     }
 }
 
+// The write log is for debuggers: a load keeps it.
+xbox_state::fields!(Apu { regs, idle });
+
 #[cfg(test)]
 mod tests {
     use super::{Apu, VP_PIO_FIFO_ENTRIES, VP_PIO_FREE};
