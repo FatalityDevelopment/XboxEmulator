@@ -124,7 +124,7 @@ pub(super) fn how(d: &Decoded) -> How {
     }
     match d.kind {
         Kind::Shift if !matches!(d.reg, 4..=7) => How::Exec,
-        Kind::ShiftCl => How::Exec,
+        Kind::ShiftCl | Kind::X87(_) => How::Exec,
         Kind::Group3 if d.reg > 3 => How::Exec,
         Kind::Push | Kind::PushImm | Kind::Pop if d.size == Size::Byte => How::Not,
         _ => How::Inline,
@@ -1237,7 +1237,7 @@ impl Lower {
                 self.set_flags(lazy::STORED, size, false, Some(B));
             }
             Kind::Nop => {}
-            Kind::Ud | Kind::ShiftCl => unreachable!("not compiled inline"),
+            Kind::Ud | Kind::ShiftCl | Kind::X87(_) => unreachable!("not compiled inline"),
         }
     }
 

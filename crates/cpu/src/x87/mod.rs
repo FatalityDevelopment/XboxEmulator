@@ -289,7 +289,20 @@ impl Cpu {
     /// D8–DF. CR0.EM/TS have been checked.
     pub(crate) fn x87<B: Bus>(&mut self, bus: &mut B, op: u8) -> Result<()> {
         let m = self.modrm(bus)?;
-        let modrm_byte = self.last_modrm;
+        self.x87_decoded(bus, op, m.reg, m.op, self.last_modrm)
+    }
+
+    /// D8–DF with the ModRM byte `modrm_byte` decoded: its `reg` field and
+    /// the `r/m` operand (the decoded-instruction path's entry).
+    pub(crate) fn x87_decoded<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        op: u8,
+        reg: u8,
+        operand: Operand,
+        modrm_byte: u8,
+    ) -> Result<()> {
+        let m = crate::decode::ModRm { reg, op: operand };
         if !no_wait(op, m.reg, m.op) {
             self.x87_pending()?;
         }

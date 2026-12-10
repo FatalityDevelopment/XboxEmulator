@@ -1,6 +1,7 @@
 //! The decoded-instruction cache.
 //!
-//! The common integer instructions decode once into a [`Decoded`]: the
+//! The common integer instructions, and the x87 ones (D8 to DF, run by
+//! [`Cpu::x87_decoded`]), decode once into a [`Decoded`]: the
 //! prefixes, the operation, the operand size, the ModRM `reg` field, the
 //! `r/m` operand's addressing form (registers are read when it runs) and
 //! the immediate. [`Cpu::run_decoded`] runs them; it is the only
@@ -79,6 +80,8 @@ pub(crate) enum Kind {
     Imul2,
     /// IMUL reg, r/m, imm.
     Imul3,
+    /// An x87 instruction, opcode D8 to DF (the ModRM byte in `imm`).
+    X87(u8),
     /// NOP.
     Nop,
     /// An encoding of one of these opcodes that raises #UD.
@@ -333,6 +336,11 @@ impl Cpu {
                         _ => d.kind = Kind::ShiftCl,
                     }
                 }
+                0xD8..=0xDF => {
+                    (d.reg, d.rm) = self.modrm_form(bus)?;
+                    d.imm = u32::from(self.last_modrm);
+                    d.kind = Kind::X87(op);
+                }
                 0xC2 | 0xC3 => {
                     if op == 0xC2 {
                         d.imm = u32::from(self.fetch16(bus)?);
@@ -532,6 +540,10 @@ impl Cpu {
                 let a = self.read_op(bus, size, rm)?;
                 let r = self.imul(size, a, d.imm);
                 self.set(size, d.reg, r);
+            }
+            Kind::X87(op) => {
+                self.fpu_available()?;
+                self.x87_decoded(bus, op, d.reg, rm, d.imm as u8)?;
             }
             Kind::Nop => {}
             Kind::Ud => return ud(),

@@ -103,7 +103,7 @@ impl Cpu {
     }
 
     /// x87 instructions and WAIT check CR0.EM/TS first.
-    fn fpu_available(&self) -> Result<()> {
+    pub(crate) fn fpu_available(&self) -> Result<()> {
         if self.cr0 & (cr0::EM | cr0::TS) != 0 {
             return Err(crate::error::Fault::Exception(vector::NM, None));
         }

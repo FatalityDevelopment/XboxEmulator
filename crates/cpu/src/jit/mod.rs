@@ -507,7 +507,9 @@ impl Jit {
                     if self.execs.len() >= MAX_EXECS {
                         break;
                     }
-                    let pure = !raw || !matches!(opcode, Some(0xD8..=0xDF | 0x9B | 0x0F));
+                    // The FPU and SIMD state is not compared.
+                    let pure = !matches!(d.kind, Kind::X87(_))
+                        && (!raw || !matches!(opcode, Some(0xD8..=0xDF | 0x9B | 0x0F)));
                     self.execs.push(Exec { insn, raw, pure });
                     Some(self.execs.len() as u32 - 1)
                 }
