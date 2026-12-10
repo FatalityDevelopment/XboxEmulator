@@ -12,29 +12,34 @@ The software renderer stays, as the interpreter does for the CPU: it is
 the reference for tests, the fallback for anything the host renderer does
 not do yet, and the renderer on machines without a usable GPU.
 
-## Decisions for the owner
+## Decisions (owner, 2026-12-10)
 
-1. **Host GPU rendering at all.** This reverses the "no Vulkan for now"
-   decision of 2026-12-09.
-   - The picture still goes to Code Designer Studio, through the same
-     `Media.Frames` stream: frames are read back from the GPU into RAM,
-     where scan-out finds them as today.
-   - No window is needed. A native window for playing can come later, as
-     its own decision.
-2. **API: `wgpu`** (recommended). It is a safe Rust API over Vulkan, D3D12
-   and Metal, so no new `unsafe` exception is needed: its unsafe code
-   lives in its own crate, outside our workspace's lint. It renders
-   headless, and its software adapter (WARP on Windows) lets tests run
-   without a graphics card.
-   - The alternative is raw Vulkan (`ash`). That means an `unsafe`
-     exception confined to one module, more code, and no gain at this
-     stage.
-3. **Default renderer.** Software until the host renderer draws the boot
-   animation correctly, then host by default, with `--renderer software`
-   to fall back.
-4. **Build cost.** `wgpu` adds roughly a minute to a clean build and a few
-   MB to the binary. If that matters it can sit behind a cargo feature,
-   on by default.
+As in Ps2Emulator:
+- **Vulkan**, raw, through `ash`, loaded at run time (`Entry::load`), so
+  builds and tests run on machines without Vulkan.
+  - `unsafe` is allowed only in one module, `vk.rs` of the new crate,
+    behind a small safe interface. This is the same exception
+    Ps2Emulator's `crates/gpu` has, and CLAUDE.md will record it when the
+    crate lands.
+  - Shaders are WGSL, compiled to SPIR-V by `naga`: at build time for the
+    fixed ones, at run time for the ones generated per state. No Vulkan
+    SDK is needed.
+- **A window and a headless mode.**
+  - Headless stays the default. It is what Code Designer Studio uses
+    (`--debug-server`, picture through `Media.Frames`), and what `run`
+    with `--ms` and screenshots uses.
+  - `--window` opens a window (`minifb`, as Ps2Emulator's frontend does)
+    that shows the scanned-out picture live and runs until closed. It
+    combines with `--debug-server`.
+  - The keyboard becomes the gamepad once the USB controller is
+    emulated.
+- **`--renderer software|vulkan|auto`.** `auto` (the default once the
+  Vulkan renderer draws the boot animation correctly) uses Vulkan when a
+  usable device exists, else software. Software stays the reference and
+  the fallback.
+
+The window does not need Vulkan. It shows the same picture scan-out
+produces for Studio, so it can come first and work with either renderer.
 
 ## Design
 
@@ -48,9 +53,10 @@ boundary** is cut at "draw this primitive batch with this state":
   (surfaces, the vertex program or the fixed-function setup, texture
   units, combiners, fog, tests, blending, masks, culling).
 - **The renderer:** a trait with two implementations, the existing
-  software one and a new host one in its own crate (`crates/render`,
-  `xbox-render`, depending on `wgpu`). The crate keeps the new
-  dependency, and the work, apart from `crates/gpu`.
+  software one and a Vulkan one in its own crate (`crates/render`,
+  `xbox-render`, with `ash` and `naga`; all Vulkan calls in its `vk.rs`).
+  The crate keeps the new dependencies, the `unsafe`, and the work apart
+  from `crates/gpu`.
 
 This cut is the only change inside `crates/gpu`'s drawing code. It must be
 coordinated with the session that works there (see "Order").
@@ -91,13 +97,25 @@ comes next.
   dirty bits.
 - A texture whose address is a cached surface (render to texture) is used
   straight from the GPU.
-- Sampling state maps onto `wgpu` samplers: wrap, mirror, clamp and border
-  addressing; nearest and bilinear filtering; mipmaps, trilinear.
+- Sampling state maps onto Vulkan samplers: wrap, mirror, clamp and
+  border addressing; nearest and bilinear filtering; mipmaps, trilinear.
+
+### Drawing
+
+The NV2A is a conventional rasterizing GPU, so it maps onto Vulkan
+graphics pipelines, as in xemu's Vulkan renderer:
+- Each NV2A draw becomes a Vulkan draw into the cached surface's image.
+- Depth and stencil go into a matching depth image.
+- Fixed state (blending, depth, stencil, culling, masks) goes into the
+  pipeline; dynamic state where Vulkan allows it.
+
+This differs from Ps2Emulator's GPU renderer, which emulates the GS in
+compute shaders because the GS's rules have no GPU equivalent.
 
 ### Shaders
 
-Generated per state and cached by a hash of that state, as xemu does with
-GLSL:
+Generated per state as WGSL, compiled to SPIR-V by `naga`, and cached by
+a hash of the state, as xemu does with GLSL:
 - **Vertex programs**: the MAC/ILU microcode `vsh.rs` already decodes is
   translated to WGSL. Fixed-function transform is one generic shader
   reading the matrices and lights from uniforms.
@@ -105,8 +123,8 @@ GLSL:
   fragment code: per-stage inputs and mappings, the final combiner, fog,
   alpha test.
 - **Pipeline state** (blend factors and equations, depth compare, stencil
-  ops, write masks, culling) maps directly onto `wgpu` pipelines, cached
-  too.
+  ops, write masks, culling) maps directly onto Vulkan pipelines, cached
+  too, in a pipeline cache kept between runs.
 
 ### Fallback per draw
 
@@ -127,8 +145,10 @@ a step from the software renderer's. That is fine for a picture, and the
 software renderer stays exact for tests.
 - **Differential tests**: the same method streams (synthetic ones in
   code, and push buffers captured from the boot) drawn by both renderers,
-  compared per pixel with a small tolerance. They run on `wgpu`'s
-  software adapter, so no graphics card is needed.
+  compared per pixel with a small tolerance. They run where a Vulkan
+  device exists (lavapipe, Mesa's software Vulkan, serves machines
+  without a GPU) and are skipped otherwise, as Ps2Emulator's GPU tests
+  are.
 - **The boot**: screenshots at fixed times with both renderers, compared
   the same way.
 
@@ -136,19 +156,20 @@ software renderer stays exact for tests.
 
 | Stage | Content | Expected result |
 |---|---|---|
-| **G0** | Renderer boundary in `crates/gpu` (software behind the trait, no behaviour change); `crates/render` with a headless `wgpu` device | Identical output; the cut is in place |
+| **W1** | `--window` in the frontend (`minifb`): the scanned-out picture live, F-keys for screenshots and save states (as Ps2Emulator); runs until closed, alone or with `--debug-server` | Watch the boot outside Studio. Independent of the renderer, so it can come first |
+| **G0** | Renderer boundary in `crates/gpu` (software behind the trait, no behaviour change); `crates/render` with `vk.rs` (device, memory, images, submissions) loaded at run time; `--renderer` | Identical output; the cut and the unsafe module in place |
 | **G1** | Surface cache with download at sync points; clears; fixed-function untextured triangles; depth, culling, blending, masks; fallback for the rest | Simple scenes on the GPU, the rest still correct |
 | **G2** | Textures (decode, upload, cache, samplers, mipmaps); render to texture | Most of the boot animation's draws on the GPU |
-| **G3** | Vertex programs and register combiners to WGSL; fog; alpha and stencil tests | The boot animation entirely on the GPU: drawing drops from ~25× real time to a small part of a frame |
+| **G3** | Vertex programs and register combiners to WGSL, then SPIR-V; fog; alpha and stencil tests | The boot animation entirely on the GPU: drawing drops from ~25× real time to a small part of a frame |
 | **G4** | Page tracking (download on CPU read, upload on write); shadow maps, cube maps, Z formats, swizzled targets, anti-aliased surfaces | Games that read back or reuse surfaces |
-| **G5** | Submission on its own thread; persistent shader and pipeline caches; texture shader modes (bump, dot products) | Smoother frames; more games' effects |
+| **G5** | Submission on its own thread; persistent shader and pipeline caches; texture shader modes (bump, dot products); the window presenting straight from the GPU image (Vulkan swapchain) instead of a readback | Smoother frames; more games' effects |
 
 After G3 the boot animation should be limited by the CPU emulation and
 one readback per frame (about 1.2 MB at 640×480), not by drawing.
 
 ## Order and coordination
 
-1. Owner: the four decisions above.
+1. W1 at any time: it touches only `crates/frontend`.
 2. G0 with the session working in `crates/gpu` (boot-screen rendering).
    Either it lands its current fixes first and then takes the cut, or the
    cut waits for it. Two sessions must not edit `pgraph.rs` at once.
@@ -162,4 +183,7 @@ one readback per frame (about 1.2 MB at 640×480), not by drawing.
 - xemu `hw/xbox/nv2a/` (GPL, read for behaviour only): `pgraph/gl/`, the
   surface cache and shader generators.
 - envytools / nouveau documentation for NV20 3D state.
-- `wgpu` documentation and examples (headless rendering, readback).
+- Ps2Emulator's `crates/gpu` (`vk.rs`, its soundness argument, runtime
+  loading, naga at build time) and its frontend's `--window`: the
+  structure to copy.
+- The Vulkan specification; `ash` documentation.

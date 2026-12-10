@@ -44,13 +44,9 @@ Render the NV2A's draws with the PC's graphics card, as xemu does (it uses
 OpenGL; Vulkan is the modern choice), keeping today's software renderer
 as the reference for tests, the way the interpreter is for the CPU.
 
-1. **Decisions the owner must make first:**
-   - Lift "no window, no Vulkan for now". Frames could still go to Code
-     Designer Studio (read back from the GPU), plus an optional native
-     window for playing, where streaming adds latency.
-   - Approve an `unsafe` exception for the graphics API binding, confined
-     to one module behind a safe API, like `crates/jit`. Alternatively use
-     a safe wrapper crate (`wgpu`) and need no exception.
+1. **Decided (2026-12-10):** Vulkan through `ash`, with `unsafe` in one
+   module as in Ps2Emulator; a window (`--window`) plus the headless mode
+   Code Designer Studio uses; `--renderer software|vulkan|auto`.
 2. Surfaces and clears on the GPU, then the fixed-function path:
    transform, Gouraud triangles, depth, stencil, blending, textures with
    their formats and swizzling. This covers the boot animation.
@@ -105,7 +101,8 @@ identical results where marked.
 
 ## Order
 
-1. Decide on Track A's two questions and on idle-loop skipping (B1).
+1. Track A's questions and idle-loop skipping (B1) are decided; B1 is
+   done.
 2. B1 and B2 in parallel with A2 (they touch different crates).
 3. A3 and B3.
 4. Input, then audio.
