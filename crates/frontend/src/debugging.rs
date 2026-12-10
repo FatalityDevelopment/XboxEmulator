@@ -8,14 +8,14 @@ use xbox_system::Xbox;
 
 use crate::run::Options;
 
-/// Serves the console on `addr` for ever (or until it cannot start).
-pub(crate) fn serve(xbox: Xbox, addr: SocketAddr, o: &Options) -> Result<(), String> {
+/// Starts the debug server on `addr` over the console.
+pub(crate) fn start(xbox: Xbox, addr: SocketAddr, o: &Options) -> Result<Session, String> {
     let mut machine = Machine::new(xbox);
     machine.disc.clone_from(&o.dvd);
     if o.paused {
         machine.debugger.pause(&machine.xbox);
     }
-    let mut session =
+    let session =
         Session::start(addr, machine).map_err(|e| format!("debug server on {addr}: {e}"))?;
     let local = session.server.local_addr();
     if let Some(path) = &o.port_file {
@@ -23,6 +23,11 @@ pub(crate) fn serve(xbox: Xbox, addr: SocketAddr, o: &Options) -> Result<(), Str
             .map_err(|e| format!("writing {path}: {e}"))?;
     }
     eprintln!("debug server listening on {local}");
+    Ok(session)
+}
+
+/// Runs the console under the server for ever.
+pub(crate) fn serve(mut session: Session) -> ! {
     loop {
         session.tick();
     }

@@ -23,8 +23,9 @@ pub(crate) struct Options {
     pub(crate) screenshot: Option<String>,
     /// RAM in MiB (64, or 128 for a development kit).
     pub(crate) ram: usize,
-    /// How long to run, in milliseconds of console time.
-    pub(crate) ms: u64,
+    /// How long to run, in milliseconds of console time (default 100, or
+    /// with a window until it closes).
+    pub(crate) ms: Option<u64>,
     /// Serve the Console Debug Protocol here and run until stopped.
     pub(crate) debug_server: Option<std::net::SocketAddr>,
     /// Where to write the debug server's port file.
@@ -39,6 +40,8 @@ pub(crate) struct Options {
     pub(crate) jit: bool,
     /// With the JIT, skip time in spin loops.
     pub(crate) idle_skip: bool,
+    /// Show the picture in a window.
+    pub(crate) window: bool,
 }
 
 /// Runs `xbox run`.
@@ -83,9 +86,25 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
         x.load_state(&state).map_err(|e| format!("{path}: {e}"))?;
     }
     if let Some(addr) = o.debug_server {
-        return crate::debugging::serve(x, addr, o);
+        let session = crate::debugging::start(x, addr, o)?;
+        if o.window {
+            let console = crate::window::Console::Debugged(Box::new(session));
+            return crate::window::run(console, None, state_file(o)).and_then(|out| out.result);
+        }
+        crate::debugging::serve(session);
     }
-    let result = x.run(o.ms * (CPU_HZ / 1000));
+    let (mut x, result) = if o.window {
+        let cycles = o.ms.map(|ms| ms * (CPU_HZ / 1000));
+        let out =
+            crate::window::run(crate::window::Console::Plain(Box::new(x)), cycles, state_file(o))?;
+        let crate::window::Console::Plain(x) = out.console else {
+            unreachable!("a plain console comes back plain")
+        };
+        (*x, out.result)
+    } else {
+        let result = x.run(o.ms.unwrap_or(100) * (CPU_HZ / 1000)).map_err(|e| e.to_string());
+        (x, result)
+    };
     report(&mut x);
     if let Some(s) = x.cpu.jit_stats() {
         println!("jit {s:?}");
@@ -101,7 +120,12 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     if let Some(path) = &o.save_state {
         std::fs::write(path, x.save_state()).map_err(|e| format!("writing {path}: {e}"))?;
     }
-    result.map_err(|e| e.to_string())
+    result
+}
+
+/// The window's save state file: `--save-state`'s, or `xbox.xst`.
+fn state_file(o: &Options) -> std::path::PathBuf {
+    o.save_state.as_deref().unwrap_or("xbox.xst").into()
 }
 
 fn report(x: &mut Xbox) {

@@ -5,6 +5,7 @@ mod bench;
 mod debugging;
 mod disasm;
 mod run;
+mod window;
 
 use std::fs::File;
 use std::io::{BufReader, Read};
