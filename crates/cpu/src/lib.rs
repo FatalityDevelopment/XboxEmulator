@@ -28,6 +28,7 @@ mod disasm;
 mod error;
 mod exception;
 mod flags;
+mod icache;
 mod mmu;
 mod msr;
 mod ops;

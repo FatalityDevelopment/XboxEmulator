@@ -20,6 +20,15 @@ pub trait Bus {
     /// Writes 32 bits, little-endian.
     fn write32(&mut self, addr: u32, value: u32);
 
+    /// The bytes of RAM from `addr` to the end of its 4 KiB page, if `addr`
+    /// is plain RAM: the decoded-instruction cache compares instructions
+    /// with them. `None` (the default) means no caching there.
+    #[inline]
+    fn code(&mut self, addr: u32) -> Option<&[u8]> {
+        let _ = addr;
+        None
+    }
+
     /// Reads a byte from an I/O port.
     fn io_read8(&mut self, port: u16) -> u8;
     /// Reads 16 bits from an I/O port.
