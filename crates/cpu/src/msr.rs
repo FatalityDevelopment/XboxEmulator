@@ -75,3 +75,5 @@ impl Msrs {
         true
     }
 }
+
+xbox_state::fields!(Msrs { values, tsc_offset });

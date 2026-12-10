@@ -221,6 +221,9 @@ impl Descriptor {
     }
 }
 
+xbox_state::fields!(Segment { selector, base, limit, access, big, usable });
+xbox_state::fields!(DescriptorTable { base, limit });
+
 #[cfg(test)]
 mod tests {
     use super::Descriptor;

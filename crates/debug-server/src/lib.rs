@@ -14,6 +14,7 @@
 mod cdp;
 mod server;
 mod session;
+mod states;
 
 /// The generated protocol types, servers and clients.
 #[allow(missing_docs, unreachable_pub, clippy::all, clippy::pedantic)]

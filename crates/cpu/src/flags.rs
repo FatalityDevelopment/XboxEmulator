@@ -234,6 +234,9 @@ impl Flags {
     }
 }
 
+xbox_state::unit_enum!(Op { Op::Add, Op::Adc, Op::Sub, Op::Sbb, Op::Stored, Op::Explicit });
+xbox_state::fields!(Flags { other, op, size, res, a, b, aux });
+
 #[cfg(test)]
 mod tests {
     use super::{Flags, eflags};

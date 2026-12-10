@@ -75,7 +75,7 @@ mod prim {
 }
 
 /// A transformed vertex: screen position and colour.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Vertex {
     pub(crate) x: f32,
     pub(crate) y: f32,
@@ -1473,6 +1473,37 @@ impl Tri {
         })
     }
 }
+
+xbox_state::fields!(Vertex { x, y, z, w_inv, color, specular, tex, fog });
+
+// Statistics, the pixel history and the drawing threshold are the host's.
+xbox_state::fields!(Geometry {
+    attrs,
+    array_format,
+    array_offset,
+    dma_vertex,
+    composite,
+    program_mode,
+    primitive,
+    vertices,
+    inline,
+    fragment,
+    combiners,
+    program,
+    units,
+    dma_texture,
+    fog_enabled,
+    fog_mode,
+    fog_params,
+    point_size,
+    shader_stages,
+    shadow_func,
+    cull,
+    cull_face,
+    front_face,
+    clip_min,
+    clip_max,
+});
 
 #[cfg(test)]
 mod tests {

@@ -64,6 +64,8 @@ pub(crate) struct Shared {
     /// The latest picture, for `Frames` streams (sent only while one is
     /// open).
     pub(crate) pictures: watch::Sender<Option<Arc<Picture>>>,
+    /// Save states in numbered slots, for the session.
+    pub(crate) states: crate::states::Slots,
 }
 
 /// A frame's picture, as RGBA.
@@ -147,6 +149,7 @@ impl Server {
             events: broadcast::channel(EVENT_BACKLOG).0,
             frame: AtomicU64::new(0),
             pictures: watch::channel(None).0,
+            states: crate::states::Slots::default(),
         });
         let service = Cdp {
             host: Host { jobs: jobs_in, pending: Arc::clone(&pending) },

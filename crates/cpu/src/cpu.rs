@@ -514,3 +514,53 @@ pub(crate) enum Event {
     /// A hardware interrupt between instructions.
     External,
 }
+
+/// The CPU's architectural state and cycle count. Loading drops what was
+/// cached from the old memory and mappings: the TLB (which also ends the
+/// fetch window); decoded instructions check their bytes anyway.
+impl xbox_state::State for Cpu {
+    fn save(&self, w: &mut xbox_state::Writer) {
+        self.regs.save(w);
+        self.eip.save(w);
+        self.flags.save(w);
+        self.segs.save(w);
+        self.cpl.save(w);
+        (self.cr0, self.cr2, self.cr3, self.cr4).save(w);
+        self.dr.save(w);
+        (self.gdtr, self.idtr).save(w);
+        (self.ldtr, self.tr).save(w);
+        self.msrs.save(w);
+        self.fpu.save(w);
+        self.sse.save(w);
+        (self.halted, self.shadow, self.cycles).save(w);
+    }
+
+    fn load(
+        &mut self,
+        r: &mut xbox_state::Reader<'_>,
+    ) -> std::result::Result<(), xbox_state::Error> {
+        self.regs.load(r)?;
+        self.eip.load(r)?;
+        self.flags.load(r)?;
+        self.segs.load(r)?;
+        self.cpl.load(r)?;
+        let mut crs = (0, 0, 0, 0);
+        crs.load(r)?;
+        (self.cr0, self.cr2, self.cr3, self.cr4) = crs;
+        self.dr.load(r)?;
+        let mut tables = (self.gdtr, self.idtr);
+        tables.load(r)?;
+        (self.gdtr, self.idtr) = tables;
+        let mut system = (self.ldtr, self.tr);
+        system.load(r)?;
+        (self.ldtr, self.tr) = system;
+        self.msrs.load(r)?;
+        self.fpu.load(r)?;
+        self.sse.load(r)?;
+        let mut run = (false, false, 0);
+        run.load(r)?;
+        (self.halted, self.shadow, self.cycles) = run;
+        self.tlb.flush(false);
+        Ok(())
+    }
+}

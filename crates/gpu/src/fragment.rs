@@ -256,6 +256,27 @@ impl Fragment {
     }
 }
 
+xbox_state::fields!(Fragment {
+    alpha_test,
+    alpha_func,
+    alpha_ref,
+    blend,
+    sfactor,
+    dfactor,
+    blend_color,
+    equation,
+    depth_test,
+    depth_func,
+    depth_write,
+    stencil_test,
+    stencil_write,
+    stencil_func,
+    stencil_ref,
+    stencil_mask,
+    stencil_ops,
+    color_mask,
+});
+
 #[cfg(test)]
 mod tests {
     use super::Fragment;

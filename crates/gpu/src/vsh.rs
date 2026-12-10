@@ -534,6 +534,8 @@ pub(crate) mod encode {
     }
 }
 
+xbox_state::fields!(VertexProgram { code, load, word, start, constants, const_load, const_word });
+
 #[cfg(test)]
 mod tests {
     use super::encode::{C, Ins, NOP, V, encode, r};

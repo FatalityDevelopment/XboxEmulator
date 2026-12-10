@@ -14,7 +14,7 @@ pub(crate) enum Command {
         files: bool,
     },
     /// Boot a flash image headless.
-    Run(crate::run::Options),
+    Run(Box<crate::run::Options>),
     /// Disassemble an XBE or a raw binary.
     Disasm(crate::disasm::Options),
     /// Measure the CPU's speed.
@@ -41,12 +41,16 @@ usage:
   xbox run --flash <flash.bin> [--mcpx <mcpx.bin>] [--eeprom <eeprom.bin>]
            [--hdd <disk.img|disk.qcow2> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
+           [--load-state in.xst] [--save-state out.xst]
            [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
                     boot from the reset vector for N ms (default 100) and
                     print the CPU state, POST codes and unhandled accesses;
                     with --debug-server, run until stopped under a Console
                     Debug Protocol server (port 0 picks one; --port-file
-                    writes it as JSON; --paused waits at the reset vector)
+                    writes it as JSON; --paused waits at the reset vector);
+                    --load-state starts from a save state (same flash and
+                    MCPX; N ms then count from there), --save-state saves
+                    one when the run ends
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
                     disassemble an XBE from its entry point, or a raw binary
                     loaded at --base (default 0)
@@ -87,6 +91,8 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 debug_server: None,
                 port_file: None,
                 paused: false,
+                load_state: None,
+                save_state: None,
             };
             while let Some(arg) = args.next() {
                 let mut value = || args.next().ok_or(format!("{arg} needs a value"));
@@ -101,6 +107,8 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--debug-server" => o.debug_server = Some(listen_address(&value()?)?),
                     "--port-file" => o.port_file = Some(value()?),
                     "--paused" => o.paused = true,
+                    "--load-state" => o.load_state = Some(value()?),
+                    "--save-state" => o.save_state = Some(value()?),
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,
@@ -121,7 +129,11 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             if o.debug_server.is_none() && (o.port_file.is_some() || o.paused) {
                 return Err("--port-file and --paused need --debug-server".into());
             }
-            Ok(Command::Run(o))
+            if o.debug_server.is_some() && o.save_state.is_some() {
+                return Err("--save-state is for a timed run (with --debug-server, use the                             debugger's State service)"
+                    .into());
+            }
+            Ok(Command::Run(Box::new(o)))
         }
         "disasm" => {
             let mut o = crate::disasm::Options {
@@ -243,6 +255,29 @@ mod tests {
         assert_eq!(o.debug_server, Some(([0, 0, 0, 0], 1).into()));
         assert!(parse_str("run --flash f.bin --debug-server nope").is_err());
         assert!(parse_str("run --flash f.bin --paused").is_err(), "needs --debug-server");
+    }
+
+    #[test]
+    fn parses_save_states() {
+        let Ok(Command::Run(o)) =
+            parse_str("run --flash f.bin --load-state a.xst --save-state b.xst --ms 50")
+        else {
+            panic!("not parsed");
+        };
+        assert_eq!(
+            (o.load_state.as_deref(), o.save_state.as_deref()),
+            (Some("a.xst"), Some("b.xst"))
+        );
+        let Ok(Command::Run(o)) =
+            parse_str("run --flash f.bin --load-state a.xst --debug-server 0")
+        else {
+            panic!("a debug session can start from a state");
+        };
+        assert_eq!(o.load_state.as_deref(), Some("a.xst"));
+        assert!(
+            parse_str("run --flash f.bin --save-state b.xst --debug-server 0").is_err(),
+            "a debug session saves through its State service"
+        );
     }
 
     #[test]

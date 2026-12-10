@@ -380,3 +380,5 @@ impl Cpu {
         if self.p.addr32 { u32::MAX } else { 0xFFFF }
     }
 }
+
+xbox_state::unit_enum!(Size { Size::Byte, Size::Word, Size::Dword });

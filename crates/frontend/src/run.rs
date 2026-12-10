@@ -31,6 +31,10 @@ pub(crate) struct Options {
     pub(crate) port_file: Option<String>,
     /// Start the debug session paused at the reset vector.
     pub(crate) paused: bool,
+    /// A save state to start from (saved with the same flash and MCPX).
+    pub(crate) load_state: Option<String>,
+    /// Where to save the console's state when the run ends.
+    pub(crate) save_state: Option<String>,
 }
 
 /// Runs `xbox run`.
@@ -68,6 +72,10 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     };
     machine = machine.with_dvd(disc);
     let mut x = Xbox::new(machine);
+    if let Some(path) = &o.load_state {
+        let state = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
+        x.load_state(&state).map_err(|e| format!("{path}: {e}"))?;
+    }
     if let Some(addr) = o.debug_server {
         return crate::debugging::serve(x, addr, o);
     }
@@ -80,6 +88,9 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
             }
             None => eprintln!("no screenshot: the display is not set up yet"),
         }
+    }
+    if let Some(path) = &o.save_state {
+        std::fs::write(path, x.save_state()).map_err(|e| format!("writing {path}: {e}"))?;
     }
     result.map_err(|e| e.to_string())
 }

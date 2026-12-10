@@ -560,6 +560,42 @@ fn border(v: u32) -> [f32; 4] {
     decode(0x06, v)
 }
 
+/// The registers; the level table is derived from them again.
+impl xbox_state::State for Unit {
+    fn save(&self, w: &mut xbox_state::Writer) {
+        let regs = [
+            self.offset,
+            self.format,
+            self.address,
+            self.control0,
+            self.control1,
+            self.filter,
+            self.rect,
+            self.palette,
+            self.border,
+        ];
+        regs.save(w);
+    }
+
+    fn load(&mut self, r: &mut xbox_state::Reader<'_>) -> Result<(), xbox_state::Error> {
+        let mut regs = [0u32; 9];
+        regs.load(r)?;
+        [
+            self.offset,
+            self.format,
+            self.address,
+            self.control0,
+            self.control1,
+            self.filter,
+            self.rect,
+            self.palette,
+            self.border,
+        ] = regs;
+        self.derive();
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Unit, cube_face, dxt, swizzle};

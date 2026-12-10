@@ -122,6 +122,18 @@ impl Pit {
     }
 }
 
+xbox_state::fields!(Channel {
+    mode,
+    access,
+    reload,
+    loaded_at,
+    write_msb,
+    read_msb,
+    latch,
+    partial
+});
+xbox_state::fields!(Pit { channels });
+
 #[cfg(test)]
 mod tests {
     use super::Pit;

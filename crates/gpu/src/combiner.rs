@@ -266,6 +266,20 @@ impl Combiners {
     }
 }
 
+xbox_state::fields!(Combiners {
+    alpha_in,
+    color_in,
+    alpha_out,
+    color_out,
+    factor0,
+    factor1,
+    control,
+    final0,
+    final1,
+    fog,
+    programmed,
+});
+
 #[cfg(test)]
 mod tests {
     use super::{Combiners, Inputs};

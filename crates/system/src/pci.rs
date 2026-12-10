@@ -182,6 +182,22 @@ impl Pci {
     }
 }
 
+xbox_state::fields!(Device { config, bars });
+
+/// The address register and each device's configuration space, in place:
+/// the devices themselves are fixed.
+impl xbox_state::State for Pci {
+    fn save(&self, w: &mut xbox_state::Writer) {
+        self.address.save(w);
+        self.devices.as_slice().save(w);
+    }
+
+    fn load(&mut self, r: &mut xbox_state::Reader<'_>) -> Result<(), xbox_state::Error> {
+        self.address.load(r)?;
+        self.devices.as_mut_slice().load(r)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Pci;

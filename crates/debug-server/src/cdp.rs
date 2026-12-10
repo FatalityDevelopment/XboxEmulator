@@ -20,6 +20,7 @@ use crate::{
         memory_server::{Memory, MemoryServer},
         registers_server::{Registers, RegistersServer},
         session_server::{Session, SessionServer},
+        state_server::StateServer,
         target_server::{Target, TargetServer},
     },
     server::{Host, Picture, Shared},
@@ -29,7 +30,7 @@ use crate::{
 const VERSION: &str = "1.0";
 
 /// The services served, for `Hello`.
-const SERVICES: [&str; 8] = [
+const SERVICES: [&str; 9] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -38,10 +39,11 @@ const SERVICES: [&str; 8] = [
     "consoledbg.v1.Registers",
     "consoledbg.v1.Code",
     "consoledbg.v1.Media",
+    "consoledbg.v1.State",
 ];
 
 /// Optional features implemented (the protocol's capability names).
-const CAPABILITIES: [&str; 10] = [
+const CAPABILITIES: [&str; 12] = [
     "breakpoints.exec",
     "execution.step-over",
     "execution.run-to",
@@ -52,6 +54,8 @@ const CAPABILITIES: [&str; 10] = [
     "code.disassemble",
     "media.screenshot",
     "media.frames.png",
+    "state.save",
+    "state.load",
 ];
 
 /// The TV picture's id.
@@ -67,7 +71,7 @@ pub(crate) struct Cdp {
     pub(crate) shared: Arc<Shared>,
 }
 
-type Reply<T> = Result<Response<T>, Status>;
+pub(crate) type Reply<T> = Result<Response<T>, Status>;
 type Streamed<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
 
 macro_rules! limited {
@@ -89,7 +93,8 @@ impl Cdp {
             .add_service(limited!(MemoryServer, self.clone()))
             .add_service(limited!(RegistersServer, self.clone()))
             .add_service(limited!(CodeServer, self.clone()))
-            .add_service(limited!(MediaServer, self));
+            .add_service(limited!(MediaServer, self.clone()))
+            .add_service(limited!(StateServer, self));
         routes.routes()
     }
 }

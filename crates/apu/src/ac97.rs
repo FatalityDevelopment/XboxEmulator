@@ -104,6 +104,8 @@ impl Aci {
     }
 }
 
+xbox_state::fields!(Aci { regs });
+
 #[cfg(test)]
 mod tests {
     use super::{Aci, GLOB_CNT, GLOB_STA};

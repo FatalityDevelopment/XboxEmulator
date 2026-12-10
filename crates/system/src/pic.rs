@@ -178,3 +178,17 @@ impl Pic {
         self.update_cascade();
     }
 }
+
+xbox_state::fields!(Chip {
+    irr,
+    isr,
+    imr,
+    lines,
+    base,
+    init_step,
+    needs_icw4,
+    single,
+    auto_eoi,
+    read_isr,
+});
+xbox_state::fields!(Pic { master, slave });

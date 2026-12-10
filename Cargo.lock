@@ -1115,10 +1115,16 @@ dependencies = [
 [[package]]
 name = "xbox-apu"
 version = "0.1.0"
+dependencies = [
+ "xbox-state",
+]
 
 [[package]]
 name = "xbox-cpu"
 version = "0.1.0"
+dependencies = [
+ "xbox-state",
+]
 
 [[package]]
 name = "xbox-debug"
@@ -1152,7 +1158,12 @@ name = "xbox-gpu"
 version = "0.1.0"
 dependencies = [
  "rayon",
+ "xbox-state",
 ]
+
+[[package]]
+name = "xbox-state"
+version = "0.1.0"
 
 [[package]]
 name = "xbox-system"
@@ -1162,6 +1173,7 @@ dependencies = [
  "xbox-cpu",
  "xbox-disc",
  "xbox-gpu",
+ "xbox-state",
 ]
 
 [[package]]

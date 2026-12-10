@@ -568,3 +568,73 @@ impl Bus for Machine {
         self.pic.acknowledge()
     }
 }
+
+/// What a save state holds of the machine: RAM and the chipset's own
+/// registers, then each device in a named part. The flash and MCPX images
+/// are the host's (a state is tied to them by fingerprint); the POST code
+/// and unhandled-access logs are for debuggers.
+impl Machine {
+    /// The flash image and the MCPX boot ROM, if any.
+    pub(crate) fn firmware(&self) -> (&[u8], Option<&[u8]>) {
+        (&self.flash, self.mcpx.as_deref())
+    }
+
+    pub(crate) fn save_state(&self, w: &mut xbox_state::Writer) {
+        use xbox_state::State;
+        w.section("memory", |w| {
+            w.length(self.ram.len());
+            w.bytes(&self.ram);
+            (self.mcpx_visible, self.nv2a_base).save(w);
+            (self.cmos, self.cmos_index, self.port_b).save(w);
+            (self.now, self.attention).save(w);
+        });
+        w.section("pic", |w| self.pic.save(w));
+        w.section("pit", |w| self.pit.save(w));
+        w.section("pci", |w| self.pci.save(w));
+        w.section("smbus", |w| self.smbus.save(w));
+        w.section("ide", |w| self.ide.save(w));
+        w.section("apu", |w| {
+            self.apu.save(w);
+            self.aci.save(w);
+        });
+        w.section("nv2a", |w| self.gpu.save(w));
+    }
+
+    pub(crate) fn load_state(
+        &mut self,
+        r: &mut xbox_state::Reader<'_>,
+    ) -> Result<(), xbox_state::Error> {
+        use xbox_state::State;
+        r.section("memory", |r| {
+            let len = r.length()?;
+            if len != self.ram.len() {
+                return Err(xbox_state::Error::invalid(format!(
+                    "{} MiB of RAM saved, {} here",
+                    len >> 20,
+                    self.ram.len() >> 20
+                )));
+            }
+            self.ram.copy_from_slice(r.bytes(len)?);
+            let mut chipset = (self.mcpx_visible, self.nv2a_base);
+            chipset.load(r)?;
+            (self.mcpx_visible, self.nv2a_base) = chipset;
+            let mut cmos = (self.cmos, self.cmos_index, self.port_b);
+            cmos.load(r)?;
+            (self.cmos, self.cmos_index, self.port_b) = cmos;
+            let mut run = (self.now, self.attention);
+            run.load(r)?;
+            (self.now, self.attention) = run;
+            Ok(())
+        })?;
+        r.section("pic", |r| self.pic.load(r))?;
+        r.section("pit", |r| self.pit.load(r))?;
+        r.section("pci", |r| self.pci.load(r))?;
+        r.section("smbus", |r| self.smbus.load(r))?;
+        r.section("ide", |r| self.ide.load(r))?;
+        r.section("apu", |r| {
+            self.apu.load(r)?;
+            self.aci.load(r)
+        })?;
+        r.section("nv2a", |r| self.gpu.load(r))
+    }
+}

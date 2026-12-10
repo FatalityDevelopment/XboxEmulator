@@ -40,14 +40,20 @@ An original Xbox emulator written in Rust. The crates (see
   Playing voices, the GP/EP DSPs and sound to come.
 - `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.
 - `crates/nic` — `xbox-nic`: the nForce Ethernet controller.
+- `crates/state` ✱ — `xbox-state`: save state encoding (the `State`
+  trait, `fields!`, named sections; ported from Ps2Emulator's
+  `ps2-state`). `Xbox::save_state`/`load_state` (in `xbox-system`) save
+  the whole console at an instruction boundary; the flash and MCPX images,
+  the disk and disc files, caches and debugger logs stay the host's.
 - `crates/debug` ✱ — `xbox-debug`: the debugger engine: pause, resume,
   step into/over, run-to, frame advance, execute breakpoints (hit counts,
   temporary), memory spaces (`x86` linear, `physical`, `ram`, `flash`,
   `eeprom`) read without side effects, registers and disassembly.
 - `crates/debug-server` ✱ — `xbox-debug-server`: the Console Debug
   Protocol (`proto/consoledbg/v1`, gRPC via tonic, compiled by protox):
-  Target, Session, Execution, Breakpoints, Memory, Registers, Code and
-  Media (screenshots and the `Frames` stream); requests run as jobs on the
+  Target, Session, Execution, Breakpoints, Memory, Registers, Code,
+  Media (screenshots and the `Frames` stream) and State (save states in
+  slots, files or inline); requests run as jobs on the
   emulation thread, as in NdsEmulator. Code Designer Studio drives it
   through its `packs/xbox` pack (see `docs/codedesigner-plugin.md`).
 - `crates/mcp` — `xbox-mcp`: the MCP server, a client of the debug server.
@@ -108,6 +114,8 @@ cargo test --workspace
 cargo run --release -p xbox -- info default.xbe            # XBE header, certificate, sections
 cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XDVDFS files), its default.xbe
 cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--dvd game.iso] [--ms N] [--screenshot out.png]   # boot headless (--hdd: raw or qcow2; --hdd-writable lets a raw image be written)
+cargo run --release -p xbox -- run --flash flash.bin ... --ms 900 --save-state boot.xst   # boot once, keep the moment
+cargo run --release -p xbox -- run --flash flash.bin ... --load-state boot.xst --ms 50 --screenshot s.png   # come back to it in a fraction of a second
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N]        # CPU speed in MIPS
 cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed

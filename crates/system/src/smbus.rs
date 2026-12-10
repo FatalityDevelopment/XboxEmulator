@@ -259,6 +259,48 @@ impl SmBus {
     }
 }
 
+/// The registers and the pending request (0 none, then Reset, PowerCycle,
+/// PowerOff).
+impl xbox_state::State for Smc {
+    fn save(&self, w: &mut xbox_state::Writer) {
+        (self.version_index, self.regs).save(w);
+        let request: u8 = match self.request {
+            None => 0,
+            Some(SmcRequest::Reset) => 1,
+            Some(SmcRequest::PowerCycle) => 2,
+            Some(SmcRequest::PowerOff) => 3,
+        };
+        request.save(w);
+    }
+
+    fn load(&mut self, r: &mut xbox_state::Reader<'_>) -> Result<(), xbox_state::Error> {
+        self.version_index.load(r)?;
+        self.regs.load(r)?;
+        let mut request = 0u8;
+        request.load(r)?;
+        self.request = match request {
+            0 => None,
+            1 => Some(SmcRequest::Reset),
+            2 => Some(SmcRequest::PowerCycle),
+            3 => Some(SmcRequest::PowerOff),
+            n => return Err(xbox_state::Error::invalid(format!("SMC request {n}"))),
+        };
+        Ok(())
+    }
+}
+xbox_state::fields!(SmBus {
+    status,
+    control,
+    address,
+    data,
+    command,
+    smc,
+    eeprom,
+    encoder,
+    thermometer,
+    interrupt,
+});
+
 #[cfg(test)]
 mod tests {
     use super::{SMC, SmBus, SmcRequest, status};

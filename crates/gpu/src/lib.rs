@@ -670,3 +670,43 @@ impl Nv2a {
         self.start
     }
 }
+
+xbox_state::fields!(Traps {
+    nsource,
+    trapped_addr,
+    trapped_data,
+    waiting_for_nop,
+    waiting_for_flip,
+    surface,
+    fifo_access,
+});
+
+// The method logs and counts are for debuggers: a load keeps them.
+xbox_state::fields!(Nv2a {
+    regs,
+    pramin,
+    kelvin_state,
+    pmc_intr_en,
+    pmc_software,
+    ptimer_intr,
+    ptimer_intr_en,
+    numerator,
+    denominator,
+    timer_base,
+    timer_base_cycles,
+    alarm,
+    pcrtc_intr,
+    pcrtc_intr_en,
+    pfifo_intr,
+    pfifo_intr_en,
+    traps,
+    pgraph_intr,
+    pgraph_intr_en,
+    start,
+    nvpll,
+    crtc_index,
+    crtc,
+    ram_size,
+    pfifo,
+    kelvin,
+});
