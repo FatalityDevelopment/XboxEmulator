@@ -178,12 +178,13 @@ impl Combiners {
             let f1 = if self.control & 0x1_0000 != 0 { s } else { 0 };
             regs[1] = argb(self.factor0[f0]);
             regs[2] = argb(self.factor1[f1]);
-            let before = regs;
-            let mux_cd = self.mux_cd(&before);
+            // Every input is read before any output is written, so the
+            // stage sees the registers as they were before it.
+            let mux_cd = self.mux_cd(&regs);
 
             // RGB.
             let (ci, co) = (self.color_in[s], self.color_out[s]);
-            let [a, b, c, d] = [24, 16, 8, 0].map(|sh| Self::rgb_input(&before, (ci >> sh) & 0xFF));
+            let [a, b, c, d] = [24, 16, 8, 0].map(|sh| Self::rgb_input(&regs, (ci >> sh) & 0xFF));
             let product = |x: [f32; 3], y: [f32; 3], dot: bool| -> [f32; 3] {
                 if dot {
                     [x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>(); 3]
@@ -191,20 +192,20 @@ impl Combiners {
                     std::array::from_fn(|i| x[i] * y[i])
                 }
             };
-            let ab = product(a, b, co & 0x2000 != 0).map(|x| Self::op(co, x));
-            let cd = product(c, d, co & 0x1000 != 0).map(|x| Self::op(co, x));
+            let (pab, pcd) = (product(a, b, co & 0x2000 != 0), product(c, d, co & 0x1000 != 0));
+            let ab = pab.map(|x| Self::op(co, x));
+            let cd = pcd.map(|x| Self::op(co, x));
             let sum: [f32; 3] = if co & 0x4000 != 0 {
                 if mux_cd { cd } else { ab }
             } else {
-                // Recompute from the unshifted products so the op applies once.
-                let (pab, pcd) = (product(a, b, co & 0x2000 != 0), product(c, d, co & 0x1000 != 0));
+                // The op applies once, to the sum of the unshifted products.
                 std::array::from_fn(|i| Self::op(co, pab[i] + pcd[i]))
             };
 
             // Alpha.
             let (ai, ao) = (self.alpha_in[s], self.alpha_out[s]);
             let [aa, ab_, ac, ad] =
-                [24, 16, 8, 0].map(|sh| Self::alpha_input(&before, (ai >> sh) & 0xFF));
+                [24, 16, 8, 0].map(|sh| Self::alpha_input(&regs, (ai >> sh) & 0xFF));
             let a_ab = Self::op(ao, aa * ab_);
             let a_cd = Self::op(ao, ac * ad);
             let a_sum = if ao & 0x4000 != 0 {
