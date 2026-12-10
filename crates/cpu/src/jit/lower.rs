@@ -206,11 +206,16 @@ struct Lower {
     mode_before: Mode,
     fault: Option<Label>,
     called: bool,
+    /// The block may write memory (a store or an `EXEC`).
+    stores: bool,
+    /// No exit chains (the block ends after an STI's next instruction:
+    /// the dispatch loop must look at interrupts).
+    unchained: bool,
 }
 
-/// Lowers the block `insns`.
-/// Lowers the block `insns`, for a code segment of limit `limit`.
-pub(super) fn lower(insns: &[Compiled], limit: u32) -> Lowered {
+/// Lowers the block `insns`, for a code segment of limit `limit`; with
+/// `unchained`, none of its exits are linked to other blocks.
+pub(super) fn lower(insns: &[Compiled], limit: u32, unchained: bool) -> Lowered {
     let start = insns.first().map_or(0, |i| i.insn.eip);
     let mut l = Lower {
         ops: Vec::with_capacity(insns.len() * 40),
@@ -225,8 +230,11 @@ pub(super) fn lower(insns: &[Compiled], limit: u32) -> Lowered {
         mode_before: Mode::Entry,
         fault: None,
         called: false,
+        stores: false,
+        unchained,
     };
     l.prologue();
+    let body = l.ops.len();
     for (i, insn) in insns.iter().enumerate() {
         l.index = i;
         l.mode_before = l.mode;
@@ -247,6 +255,25 @@ pub(super) fn lower(insns: &[Compiled], limit: u32) -> Lowered {
             }
         }
     }
+    // The registers the block writes (state slots below 8).
+    let mut written = [false; 8];
+    for op in &l.ops {
+        if let Op::Store(s, _) = *op
+            && s < slot::REGS + 8
+        {
+            written[s - slot::REGS] = true;
+        }
+    }
+    let written: Vec<usize> = (0..8).filter(|&r| written[r]).collect();
+    if !l.stores && l.exits.iter().any(|e| e.chain && e.value as u32 == start) {
+        // A loop back to itself that writes no memory: note the registers
+        // it writes, to compare on the way back.
+        let save: Vec<Op> = written
+            .iter()
+            .flat_map(|&r| [Op::Load(X, slot::REGS + r), Op::Store(slot::SAVED + r, X)])
+            .collect();
+        l.ops.splice(body..body, save);
+    }
     for e in std::mem::take(&mut l.exits) {
         l.push(Op::Label(e.label));
         l.flag_stores(e.mode);
@@ -255,8 +282,38 @@ pub(super) fn lower(insns: &[Compiled], limit: u32) -> Lowered {
             l.push(Op::AddConst(X, e.unrun as i32));
             l.push(Op::Store(slot::BUDGET, X));
         }
-        if e.chain {
-            l.push(Op::Link(e.value));
+        if e.chain && !l.unchained {
+            if !l.stores && e.value as u32 == start {
+                // Back to itself, having written no memory: if no register
+                // changed either, the iteration changed nothing and the
+                // loop is spinning; return so the dispatch loop sees it.
+                let back = l.label();
+                l.push(Op::Const(Z, 0));
+                for &r in &written {
+                    l.push(Op::Load(X, slot::REGS + r));
+                    l.push(Op::Load(Y, slot::SAVED + r));
+                    l.push(Op::Xor(X, Y));
+                    l.push(Op::Or(Z, X));
+                }
+                l.push(Op::JumpIfZero(Z, back));
+                l.push(Op::Link(e.value));
+                l.push(Op::Label(back));
+                l.push(Op::Const(X, e.value));
+                l.push(Op::Return(X));
+            } else if !l.stores {
+                // A block that writes nothing and read a device returns
+                // rather than chaining: it may be spinning on the device,
+                // which the dispatch loop watches for.
+                let back = l.label();
+                l.push(Op::Load(X, slot::DEVICE));
+                l.push(Op::JumpIfNotZero(X, back));
+                l.push(Op::Link(e.value));
+                l.push(Op::Label(back));
+                l.push(Op::Const(X, e.value));
+                l.push(Op::Return(X));
+            } else {
+                l.push(Op::Link(e.value));
+            }
         } else {
             l.push(Op::Const(X, e.value));
             l.push(Op::Return(X));
@@ -513,6 +570,10 @@ impl Lower {
 
     /// The `size` bytes at `LIN` = `t`.
     fn store(&mut self, size: Size, t: Temp, eip: u32) {
+        // Noted for the spin detection (see `slot::WROTE`).
+        self.stores = true;
+        self.push(Op::Const(X, 1));
+        self.push(Op::Store(slot::WROTE, X));
         let (slow, done) = (self.label(), self.label());
         self.lookup(size, true, slow);
         self.push(Op::StoreChecked {
@@ -793,6 +854,8 @@ impl Lower {
 
     /// Runs the instruction through the `EXEC` helper.
     fn exec(&mut self, id: u32, eip: u32) {
+        // The helper notes what it writes itself.
+        self.stores = true;
         // The helper reads the flags from the slots in the mode they are in.
         self.flag_stores(self.mode);
         self.push(Op::Const(X, u64::from(id)));

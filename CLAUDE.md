@@ -124,7 +124,8 @@ cargo run --release -p xbox -- run --flash flash.bin ... --ms 900 --save-state b
 cargo run --release -p xbox -- run --flash flash.bin ... --load-state boot.xst --ms 50 --screenshot s.png   # come back to it in a fraction of a second
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N] [--jit] # CPU speed in MIPS (--jit: compiled blocks)
-cargo run --release -p xbox -- run --flash flash.bin ... --jit   # the same boot with the JIT (identical results)
+cargo run --release -p xbox -- run --flash flash.bin ... --jit   # the same boot with the JIT (spin loops skip time)
+cargo run --release -p xbox -- run --flash flash.bin ... --jit --no-idle-skip   # JIT, instruction for instruction the interpreter's
 cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed
 python tools/testflash/build.py                            # rebuild tests/flash/demo.bin (our own demo flash: draws a moving pattern)
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched

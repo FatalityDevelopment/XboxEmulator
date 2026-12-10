@@ -66,8 +66,16 @@ pub(crate) mod slot {
     /// Set by a helper whose instruction must end the run (see
     /// [`Watch::must_stop`]): stop after the instruction.
     pub(crate) const END: usize = 15;
+    /// Set when a block (or a helper) wrote memory or state outside the
+    /// registers and flags: for the spin detection.
+    pub(crate) const WROTE: usize = 16;
+    /// Set when a helper read or wrote a device: for the spin detection.
+    pub(crate) const DEVICE: usize = 17;
+    /// The registers a block that writes no memory had on entry, for its
+    /// loop back to itself to tell whether an iteration changed anything.
+    pub(crate) const SAVED: usize = 18;
     /// How many there are.
-    pub(crate) const COUNT: usize = 16;
+    pub(crate) const COUNT: usize = 26;
 }
 
 /// The helpers blocks call. Each takes three arguments, the last the
@@ -104,6 +112,9 @@ const MAX_EXECS: usize = 1 << 24;
 struct Exec {
     insn: Insn,
     raw: bool,
+    /// It changes nothing but registers, flags and memory (not the FPU
+    /// or SIMD state, which the spin detection does not compare).
+    pure: bool,
 }
 
 /// A stand-in [`Decoded`] for an instruction of `len` bytes that only the
@@ -120,12 +131,21 @@ fn raw_decoded(len: u8) -> Decoded {
     }
 }
 
+/// The first byte after the prefixes of the instruction at `eip` (in
+/// `page`, at EIP `page_eip`).
+fn first_opcode(page: &[u8], page_eip: u32, eip: u32) -> Option<u8> {
+    page[(eip - page_eip) as usize..].iter().copied().find(|b| {
+        !matches!(b, 0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3)
+    })
+}
+
 /// The length of the instruction at `eip` (in `page`, at EIP `page_eip`)
 /// if blocks may run it through the whole interpreter: one that only
 /// changes registers, flags, the FPU and SIMD state and memory, and goes on
 /// to the next instruction (x87, MMX and SSE, bit operations, exchanges,
-/// CLD/STD and the like). Not string instructions (REP runs in slices),
-/// nor anything touching segments, control registers, IF or the TSC.
+/// CLD/STD and the like, CLI and STI). Not string instructions (REP runs
+/// in slices), nor anything touching segments, control registers or the
+/// TSC.
 fn interpretable(page: &[u8], page_eip: u32, eip: u32) -> Option<u8> {
     let at = (eip - page_eip) as usize;
     let bytes = &page[at..];
@@ -139,7 +159,7 @@ fn interpretable(page: &[u8], page_eip: u32, eip: u32) -> Option<u8> {
     let op = *bytes.get(i)?;
     let ok = match op {
         0xD8..=0xDF | 0x9B => true,
-        0x98 | 0x99 | 0x9E | 0x9F | 0xF5 | 0xF8 | 0xF9 | 0xFC | 0xFD => true,
+        0x98 | 0x99 | 0x9E | 0x9F | 0xF5 | 0xF8 | 0xF9 | 0xFA | 0xFB | 0xFC | 0xFD => true,
         0x86 | 0x87 | 0x91..=0x97 | 0xC9 => true,
         0x0F => matches!(
             *bytes.get(i + 1)?,
@@ -213,6 +233,8 @@ pub struct JitStats {
     pub no_code: u64,
     /// See [`JitStats::stops`].
     pub not_now: u64,
+    /// Cycles skipped in spin loops (see [`Cpu::set_idle_skip`]).
+    pub skipped: u64,
 }
 
 /// The JIT's caches and code, kept by the CPU while it is on.
@@ -236,6 +258,9 @@ pub(crate) struct Jit {
     decoder: Box<Cpu>,
     /// The RAM size the blocks are compiled for.
     ram_len: usize,
+    /// The state at the last block exit of the dispatch loop that wrote
+    /// nothing, if the one before it wrote nothing either.
+    spin: Option<Spin>,
 }
 
 impl std::fmt::Debug for Jit {
@@ -249,17 +274,39 @@ impl std::fmt::Debug for Jit {
 
 /// The CPU's JIT switch and, while on, its state. Cloning a CPU keeps the
 /// switch and drops the caches.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct JitCell {
     pub(crate) enabled: bool,
+    /// Skip time in spin loops (see [`Cpu::set_idle_skip`]).
+    pub(crate) skip_idle: bool,
     pub(crate) jit: Option<Box<Jit>>,
+}
+
+impl Default for JitCell {
+    fn default() -> Self {
+        Self { enabled: false, skip_idle: true, jit: None }
+    }
 }
 
 impl Clone for JitCell {
     fn clone(&self) -> Self {
-        Self { enabled: self.enabled, jit: None }
+        Self { enabled: self.enabled, skip_idle: self.skip_idle, jit: None }
     }
 }
+
+/// The state at a block exit, to recognize a loop iteration that changed
+/// nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Spin {
+    eip: u32,
+    regs: [u32; 8],
+    eflags: u32,
+}
+
+/// The most cycles skipped at once in a loop spinning on a device, whose
+/// value may depend on the time itself: less than the shortest window a
+/// poll could miss (the NV2A's horizontal blank, about 4,600 cycles).
+const SPIN_SKIP: u64 = 2048;
 
 impl Jit {
     fn new() -> Result<Self, xbox_jit::Error> {
@@ -276,6 +323,7 @@ impl Jit {
             stale: Vec::new(),
             decoder: Box::new(Cpu::new()),
             ram_len: 0,
+            spin: None,
         })
     }
 
@@ -402,6 +450,10 @@ impl Jit {
         let page = &ram[page_phys as usize..page_phys as usize + 0x1000];
         let mut list = Vec::new();
         let mut at = eip;
+        // An STI must be followed in its block by the next instruction
+        // (which runs in its interrupt shadow), and the block then ends
+        // without chaining, so the dispatch loop looks at interrupts.
+        let mut sti = false;
         while list.len() < MAX_INSNS {
             let (d, raw) = match self.decode(page, page_eip, at) {
                 Some(d) => (d, false),
@@ -424,6 +476,10 @@ impl Jit {
                 break;
             }
             let how = if raw { How::Exec } else { lower::how(&d) };
+            let opcode = first_opcode(page, page_eip, at);
+            if raw && opcode == Some(0xFB) && list.len() + 2 > MAX_INSNS {
+                break;
+            }
             let exec = match how {
                 How::Not => break,
                 How::Inline => None,
@@ -431,20 +487,37 @@ impl Jit {
                     if self.execs.len() >= MAX_EXECS {
                         break;
                     }
-                    self.execs.push(Exec { insn, raw });
+                    let pure = !raw || !matches!(opcode, Some(0xD8..=0xDF | 0x9B | 0x0F));
+                    self.execs.push(Exec { insn, raw, pure });
                     Some(self.execs.len() as u32 - 1)
                 }
             };
             list.push(Compiled { insn, exec });
             at = insn.next();
+            if sti {
+                // The STI's next instruction: the block ends with it.
+                sti = false;
+                break;
+            }
+            sti = raw && opcode == Some(0xFB);
             if lower::ends_block(&d) || at & 0xFFF == 0 {
                 break;
             }
         }
+        if sti {
+            // The STI's next instruction did not compile: leave the STI to
+            // the interpreter too.
+            list.pop();
+        }
+        let unchained = list.iter().any(|c| {
+            c.exec.is_some_and(|e| {
+                first_opcode(page, page_eip, self.execs[e as usize].insn.eip) == Some(0xFB)
+            })
+        });
         let (id, entry_flags) = if list.is_empty() {
             (None, false)
         } else {
-            let lowered = lower::lower(&list, limit);
+            let lowered = lower::lower(&list, limit, unchained);
             let layout = Layout { slots: slot::COUNT, memory: self.ram_len, second: FAST_BYTES };
             match self.arena.add(&lowered.ops, layout) {
                 Ok(id) => (Some(id), lowered.entry_flags),
@@ -607,6 +680,8 @@ pub(crate) struct Watch<'a, B: Bus> {
     device: bool,
     /// A page holding blocks was written.
     wrote_code: bool,
+    /// RAM was written.
+    wrote: bool,
     /// The time to tell the bus before the first device access, if not
     /// told yet.
     now: Option<u64>,
@@ -632,7 +707,7 @@ impl<'a, B: Bus> Watch<'a, B> {
         now: Option<u64>,
     ) -> Self {
         let ram_len = u32::try_from(ram_len).unwrap_or(u32::MAX);
-        Self { bus, code, ram_len, stale, device: false, wrote_code: false, now }
+        Self { bus, code, ram_len, stale, device: false, wrote_code: false, wrote: false, now }
     }
 
     /// Before a device access.
@@ -653,6 +728,7 @@ impl<'a, B: Bus> Watch<'a, B> {
 
     #[inline]
     fn write(&mut self, addr: u32) {
+        self.wrote = true;
         if addr >= self.ram_len {
             self.device();
         } else if self.code.get((addr >> 12) as usize).copied().unwrap_or(false) {
@@ -809,6 +885,9 @@ impl<B: Bus> Ctx<'_, B> {
         match cpu.read_linear(&mut w, linear, size, false) {
             Ok(v) => {
                 let stop = w.must_stop(cpu.flags.other & eflags::IF != 0);
+                if w.device {
+                    self.state[slot::DEVICE] = 1;
+                }
                 fill_fast(cpu, code, ram_len, linear, size, false);
                 u64::from(v) | if stop { STOP } else { 0 }
             }
@@ -825,6 +904,9 @@ impl<B: Bus> Ctx<'_, B> {
         match cpu.write_linear(&mut w, linear, size, value, false) {
             Ok(()) => {
                 let stop = w.must_stop(cpu.flags.other & eflags::IF != 0);
+                if w.device {
+                    self.state[slot::DEVICE] = 1;
+                }
                 fill_fast(cpu, code, ram_len, linear, size, true);
                 if stop { STOP } else { 0 }
             }
@@ -837,7 +919,7 @@ impl<B: Bus> Ctx<'_, B> {
 
     /// Runs `EXEC` entry `id` on the CPU, from and back to the slots.
     fn exec(&mut self, id: usize) -> u64 {
-        let Exec { insn, raw } = self.execs[id];
+        let Exec { insn, raw, pure } = self.execs[id];
         let cpu = &mut *self.cpu;
         for (r, v) in cpu.regs.iter_mut().zip(&self.state[slot::REGS..slot::REGS + 8]) {
             *r = *v as u32;
@@ -875,6 +957,12 @@ impl<B: Bus> Ctx<'_, B> {
                 }
                 self.state[slot::FLAG_AUX] = u64::from(cpu.flags.arith());
                 self.state[slot::FLAG_OP] = u64::from(lazy::EXPLICIT);
+                if w.wrote || !pure {
+                    self.state[slot::WROTE] = 1;
+                }
+                if w.device {
+                    self.state[slot::DEVICE] = 1;
+                }
                 if stop { STOP } else { 0 }
             }
             Err(f) => {
@@ -946,6 +1034,22 @@ impl Cpu {
     #[must_use]
     pub fn jit_enabled(&self) -> bool {
         self.jit.enabled
+    }
+
+    /// With the JIT on, whether loops that spin waiting for a device or an
+    /// interrupt skip time ahead instead of running every iteration (on by
+    /// default). They then take fewer instructions than on the hardware
+    /// for the same console time, so the run is no longer
+    /// instruction-for-instruction the interpreter's; turn it off to
+    /// compare the two.
+    pub fn set_idle_skip(&mut self, on: bool) {
+        self.jit.skip_idle = on;
+    }
+
+    /// Whether spin loops skip time (see [`Cpu::set_idle_skip`]).
+    #[must_use]
+    pub fn idle_skip(&self) -> bool {
+        self.jit.skip_idle
     }
 
     /// How many blocks the JIT has compiled since it last emptied its
@@ -1079,6 +1183,7 @@ impl Cpu {
         bus.device_writes(&mut |addr, len| jit.note_range(addr, len));
         jit.apply_stale();
         let mut done = 0;
+        jit.spin = None;
         while done < budget {
             if !self.jit_can_enter(bus) {
                 jit.stats.not_now += 1;
@@ -1116,6 +1221,8 @@ impl Cpu {
             }
             state[slot::FLAG_OP] = UNCHANGED;
             state[slot::END] = 0;
+            state[slot::WROTE] = 0;
+            state[slot::DEVICE] = 0;
             state[slot::BUDGET] = left;
             if entry_flags {
                 state[slot::FLAG_AUX] = u64::from(self.flags.arith());
@@ -1138,18 +1245,27 @@ impl Cpu {
             let fault = ctx.fault.take();
 
             let ran = left - state[slot::BUDGET];
+            let (wrote, device) = (state[slot::WROTE] != 0, state[slot::DEVICE] != 0);
             for (r, s) in self.regs.iter_mut().zip(&state[slot::REGS..slot::REGS + 8]) {
                 *r = *s as u32;
             }
             load_flags(self, state);
             self.eip = result as u32;
             self.cycles = start_cycles + ran;
+            if ran > 0 {
+                // An STI's shadow covered its next instruction, which ran
+                // in the same block.
+                self.shadow = false;
+            }
             done += ran;
             jit.stats.instructions += ran;
             match result & exit::KIND {
                 exit::NEXT => {
                     if let Some(link) = jit.arena.returned_link(result) {
                         self.link(jit, bus, link, phys, result as u32);
+                    }
+                    if self.jit.skip_idle {
+                        done += self.skip_spin(jit, wrote, device, budget - done);
                     }
                 }
                 exit::FAULT => {
@@ -1174,6 +1290,30 @@ impl Cpu {
             }
         }
         Ok(done)
+    }
+
+    /// After a block run that left normally: if it was a loop iteration
+    /// that changed nothing (no memory or state written, and the
+    /// registers, flags and EIP as after the previous run), the loop is
+    /// spinning, waiting for something outside the CPU. Skips time ahead
+    /// (at most `left` cycles) and returns how much: up to the next device
+    /// event if it touched no device (only an event can change what it
+    /// waits for, as with HLT), or [`SPIN_SKIP`] if it read one, whose
+    /// value may move with time. The loop then runs fewer iterations than
+    /// on the hardware, for the same console time.
+    fn skip_spin(&mut self, jit: &mut Jit, wrote: bool, device: bool, left: u64) -> u64 {
+        if wrote {
+            jit.spin = None;
+            return 0;
+        }
+        let now = Spin { eip: self.eip, regs: self.regs, eflags: self.flags.get() };
+        if jit.spin.replace(now) != Some(now) {
+            return 0;
+        }
+        let skip = if device { left.min(SPIN_SKIP) } else { left };
+        self.cycles += skip;
+        jit.stats.skipped += skip;
+        skip
     }
 
     /// Links exit `link` of a block on the page of `phys` to the block at

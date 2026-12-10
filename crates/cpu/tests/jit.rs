@@ -26,6 +26,7 @@ struct JitBus {
     dma_data: Vec<u8>,
     dma_written: Vec<(u32, u32)>,
     ports: Vec<(u16, u32)>,
+    ready_at: u64,
 }
 
 impl JitBus {
@@ -39,6 +40,7 @@ impl JitBus {
             dma_data: Vec::new(),
             dma_written: Vec::new(),
             ports: Vec::new(),
+            ready_at: 0,
         }
     }
 
@@ -48,7 +50,9 @@ impl JitBus {
             v[..n].copy_from_slice(b);
             return u32::from_le_bytes(v);
         }
-        let v = self.now as u32;
+        // MMIO + 8 is a status register: 1 from cycle `ready_at` on.
+        let v =
+            if addr == MMIO + 8 { u32::from(self.now >= self.ready_at) } else { self.now as u32 };
         self.log.push((addr, v, self.now, false));
         v
     }
@@ -166,6 +170,8 @@ impl Pair {
             let mut bus = JitBus::new(bus.ram);
             setup(&mut cpu, &mut bus);
             cpu.set_jit(jit);
+            // Instruction for instruction: no skipping in spin loops.
+            cpu.set_idle_skip(false);
             Machine { cpu, bus }
         };
         Self { interp: make(false), jit: make(true) }
@@ -251,7 +257,7 @@ fn random_instruction(rng: &mut Rng) -> Vec<u8> {
         out.push(0x66);
     }
     let w = u8::from(!byte);
-    match rng.below(27) {
+    match rng.below(28) {
         0..=3 => {
             // ALU r/m, r and r, r/m, registers or memory.
             let k = rng.below(8) as u8;
@@ -435,6 +441,11 @@ fn random_instruction(rng: &mut Rng) -> Vec<u8> {
                 4 => out.extend([0x0F, 0xC1, 0x46 | (r(rng) << 3), disp(rng)]),
                 _ => out.extend([0x0F, 0xA4, 0xC0 | (r(rng) << 3) | r(rng), rng.byte()]),
             }
+        }
+        26 => {
+            // CLI; STI and the instruction in its shadow.
+            out.clear();
+            out.extend([0xFA, 0xFB, 0x01, 0xC0 | (r(rng) << 3) | r(rng)]);
         }
         25 => {
             // CDQ, CLD/STD, CMC.
@@ -781,4 +792,65 @@ fn the_code_segment_limit_is_kept() {
     // The #GP returns to the jump, which now goes to 0x1100.
     assert!(pair.jit.cpu.is_halted());
     assert_eq!(pair.jit.cpu.reg(reg::EBX), 0x1102);
+}
+
+/// One machine with the JIT and spin skipping on.
+fn skipping(program: &[&[u8]], setup: impl Fn(&mut Cpu, &mut JitBus)) -> Machine {
+    let (mut cpu, bus) = pm(program);
+    let mut bus = JitBus::new(bus.ram);
+    setup(&mut cpu, &mut bus);
+    cpu.set_jit(true);
+    Machine { cpu, bus }
+}
+
+#[test]
+fn a_loop_polling_a_device_skips_ahead_a_little_at_a_time() {
+    // Wait for the device's status to say ready (at cycle 200 000), then
+    // read its time.
+    let mut code = vec![0xA1]; // mov eax, [MMIO + 8]
+    code.extend((MMIO + 8).to_le_bytes());
+    code.extend([0x85, 0xC0]); // test eax, eax
+    code.extend([0x74, 0xF7]); // jz back
+    code.push(0xA1); // mov eax, [MMIO]
+    code.extend(MMIO.to_le_bytes());
+    code.push(0xF4);
+    let mut m = skipping(&[&code], |_, bus| bus.ready_at = 200_000);
+    m.run(1_000_000);
+    assert!(m.cpu.is_halted());
+    let seen = m.cpu.reg(reg::EAX);
+    assert!((200_000..200_000 + 2048 + 16).contains(&seen), "read the time {seen} at the end");
+    let stats = m.cpu.jit_stats().unwrap();
+    assert!(stats.skipped > 150_000, "{stats:?}");
+    assert!(stats.instructions < 2_000, "few iterations ran: {stats:?}");
+}
+
+#[test]
+fn an_idle_loop_waits_for_the_interrupt_in_one_skip() {
+    // sti; wait for the flag the interrupt handler sets; hlt.
+    let handler = 0x5000u32;
+    let mut code = vec![0xFB, 0x90]; // sti; nop
+    let top = code.len();
+    code.extend([0x83, 0x3D]); // cmp dword [DATA], 0
+    code.extend(DATA.to_le_bytes());
+    code.push(0);
+    let back = top as i32 - (code.len() as i32 + 2);
+    code.extend([0x74, back as u8]); // je top
+    code.push(0xF4);
+    let mut h = vec![0xC7, 0x05]; // mov dword [DATA], 1
+    h.extend(DATA.to_le_bytes());
+    h.extend(1u32.to_le_bytes());
+    h.push(0xCF); // iretd
+    let mut m = skipping(&[&code], |_, bus| {
+        bus.ram[handler as usize..handler as usize + h.len()].copy_from_slice(&h);
+        gate(bus, 0x42, handler);
+    });
+    // Up to the "event": the loop spins, then skips the rest at once.
+    m.run(100_000);
+    assert!(!m.cpu.is_halted());
+    let stats = m.cpu.jit_stats().unwrap();
+    assert!(stats.skipped > 90_000 && stats.instructions < 100, "{stats:?}");
+    m.bus.irq = Some(0x42);
+    m.run(1_000);
+    assert!(m.cpu.is_halted(), "the interrupt ended the wait");
+    assert_eq!(m.bus.ram[DATA as usize], 1);
 }
