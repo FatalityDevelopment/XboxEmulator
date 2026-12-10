@@ -119,6 +119,34 @@ impl Fragment {
         true
     }
 
+    /// The state as the host renderer's job holds it (`crate::host`): 20
+    /// words.
+    pub(crate) fn encode(&self, out: &mut [u32]) {
+        let b = u32::from;
+        out[..20].copy_from_slice(&[
+            b(self.alpha_test),
+            self.alpha_func,
+            self.alpha_ref,
+            b(self.blend),
+            self.sfactor,
+            self.dfactor,
+            self.blend_color,
+            self.equation,
+            b(self.depth_test),
+            self.depth_func,
+            b(self.depth_write),
+            b(self.stencil_test),
+            self.stencil_write,
+            self.stencil_func,
+            self.stencil_ref,
+            self.stencil_mask,
+            self.stencil_ops[0],
+            self.stencil_ops[1],
+            self.stencil_ops[2],
+            self.color_mask,
+        ]);
+    }
+
     /// The colour write mask per channel: R, G, B, A.
     pub(crate) fn writes(&self) -> [bool; 4] {
         let m = self.color_mask;

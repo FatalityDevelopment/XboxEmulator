@@ -33,6 +33,7 @@ use std::collections::{HashMap, VecDeque};
 mod combiner;
 mod display;
 mod fragment;
+mod host;
 mod kelvin;
 mod pfifo;
 mod pgraph;
@@ -40,6 +41,7 @@ mod texture;
 mod vsh;
 
 pub use display::{Mode, Picture};
+pub use host::{RASTER_SPIRV, RASTER_WORKGROUP, Raster, RasterJob};
 pub use kelvin::KELVIN;
 pub use pfifo::{DmaObject, Method, dma_object};
 pub use pgraph::{DrawStats, PixelWrite};
@@ -557,6 +559,19 @@ impl Nv2a {
     }
 
     /// Records every write the renderer makes to the colour pixel at
+    /// Sets the renderer big draws go to (`None`: the software renderer
+    /// draws everything). It is the host's: save states and clones do not
+    /// keep it.
+    pub fn set_raster(&mut self, raster: Option<Box<dyn Raster>>) {
+        *self.kelvin.raster() = raster;
+    }
+
+    /// The renderer big draws go to, by name, if any.
+    #[must_use]
+    pub fn raster_name(&mut self) -> Option<String> {
+        self.kelvin.raster().as_ref().map(|r| r.name())
+    }
+
     /// physical address `at` from now on (`None` stops), for diagnostics.
     pub fn watch_pixel(&mut self, at: Option<u32>) {
         self.kelvin.watch_pixel(at);

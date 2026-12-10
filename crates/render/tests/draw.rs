@@ -1,0 +1,79 @@
+//! The Vulkan renderer on a hand-built job (layout in `xbox_gpu`'s
+//! `host.rs`). Skipped where no Vulkan device is usable. The boot's
+//! pictures are compared with the software renderer's by hand (see
+//! `docs/gpu-host.md`).
+
+use xbox_gpu::{Raster, RasterJob};
+use xbox_render::VulkanRaster;
+
+const WIDTH: u32 = 16;
+
+/// One triangle, (0, 0), (16, 0), (0, 16), of colour `color`, over a 16×16
+/// A8R8G8B8 surface at 0, the fragment state at its defaults.
+fn job(color: [f32; 4]) -> RasterJob {
+    let mut w = vec![0u32; 384 + 96];
+    w[..5].copy_from_slice(&[1, 0, 0, WIDTH, WIDTH]);
+    // Surface: base, limit, offset, pitch, format (A8R8G8B8), clip.
+    w[16..25].copy_from_slice(&[0, 0xFFFF, 0, WIDTH * 4, 8, 0, 0, WIDTH - 1, WIDTH - 1]);
+    // Fragment: alpha func ALWAYS, blend factors ONE/ZERO, equation ADD,
+    // depth func LESS, depth write, stencil write/func/mask, KEEP ×3,
+    // colour mask all.
+    w[48..68].copy_from_slice(&[
+        0,
+        0x207,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0x8006,
+        0,
+        0x201,
+        1,
+        0,
+        0xFF,
+        0x207,
+        0,
+        0xFF,
+        0x1E00,
+        0x1E00,
+        0x1E00,
+        0x0101_0101,
+    ]);
+    let f = f32::to_bits;
+    // The triangle: twice its area and its box, then three vertices.
+    w[384..389].copy_from_slice(&[f(256.0), 0, WIDTH - 1, 0, WIDTH - 1]);
+    for (k, (x, y)) in [(0.0, 0.0), (16.0, 0.0), (0.0, 16.0)].into_iter().enumerate() {
+        let o = 384 + 8 + 29 * k;
+        w[o..o + 4].copy_from_slice(&[f(x), f(y), f(0.0), f(1.0)]);
+        for c in 0..4 {
+            w[o + 4 + c] = f(color[c]);
+        }
+    }
+    RasterJob { words: w, pixels: WIDTH * WIDTH, reads: Vec::new(), writes: vec![(0, 1024)] }
+}
+
+#[test]
+fn a_triangle_lands_where_the_software_renderer_puts_it() {
+    let Ok(mut r) = VulkanRaster::new(None) else {
+        eprintln!("no Vulkan device: skipped");
+        return;
+    };
+    let mut ram = vec![0x11u8; 64 << 10];
+    assert!(r.draw(&job([1.0, 0.0, 0.5, 1.0]), &mut ram));
+    let pixel = |x: u32, y: u32| {
+        let a = ((y * WIDTH + x) * 4) as usize;
+        u32::from_le_bytes([ram[a], ram[a + 1], ram[a + 2], ram[a + 3]])
+    };
+    // Inside: red, half blue (0.5 × 255 rounds half away from zero).
+    assert_eq!(pixel(1, 1), 0xFFFF_0080);
+    assert_eq!(pixel(10, 3), 0xFFFF_0080);
+    // Outside: untouched, and nothing past the surface.
+    assert_eq!(pixel(15, 15), 0x1111_1111);
+    assert_eq!(pixel(9, 9), 0x1111_1111, "x + y = 18 > 16");
+    assert!(ram[1024..].iter().all(|&b| b == 0x11));
+    // The edge x + y = 16 belongs to the triangle only where it is a top
+    // or left edge: the hypotenuse is neither, so (7, 8)'s centre (on it)
+    // stays out.
+    assert_eq!(pixel(7, 8), 0x1111_1111);
+}

@@ -3,7 +3,8 @@ name = "xbox-gpu"
 description = "The NV2A graphics chip of the Xbox emulator: registers, timer, display, interrupts"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# naga (the shader compiler, a build dependency) needs 1.87.
+rust-version = "1.87"
 license.workspace = true
 repository.workspace = true
 
@@ -13,3 +14,7 @@ workspace = true
 [dependencies]
 xbox-state = { path = "../state" }
 rayon = "1"
+
+[build-dependencies]
+# Compiles and validates the WGSL shaders to SPIR-V: no SDK needed.
+naga = { version = "30", default-features = false, features = ["wgsl-in", "spv-out"] }

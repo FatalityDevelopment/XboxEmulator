@@ -1,0 +1,113 @@
+//! Drawing on another device: the boundary between the NV2A's geometry
+//! path and a host renderer (`xbox-render`, Vulkan compute).
+//!
+//! The geometry path (vertex fetch, transform, primitive assembly and
+//! triangle setup) stays here. A draw call's triangles, with the state the
+//! pixel pipeline reads, are packed into a [`RasterJob`]: words laid out as
+//! `shaders/draw.wgsl` reads them, the port of this crate's pixel pipeline
+//! that the renderer runs on a GPU copy of RAM. The job also lists the
+//! RAM it reads and writes, so the renderer moves only that.
+//!
+//! The software renderer stays the reference: a renderer may refuse any
+//! job, and the draw is then done here as before.
+//!
+//! Layout (32-bit words; floats as their bits):
+//!
+//! | Words | Contents |
+//! |---|---|
+//! | 0–15 | triangle count; the box's x, y, width, height |
+//! | 16–31 | the colour surface (base, limit, offset, pitch, format, clip x0 y0 x1 y1), the zeta surface (base, limit, offset, pitch, format), a swizzled surface's width and height (0 for pitch-linear) |
+//! | 32–47 | texture stage modes, shadow function, texture DMA bases A and B, fog on, mode, three parameters, clip min, clip max, whether clip max is set |
+//! | 48–71 | the fragment tests and blending ([`crate::fragment`]) |
+//! | 72–127 | the combiners ([`crate::combiner`]) |
+//! | 128–383 | four texture units, 64 words each ([`crate::texture`]) |
+//! | 384– | triangles, 96 words each: twice the area, the clipped box, then three vertices of 29 words (x y z 1/w, colour, specular, four texture coordinates, fog) |
+
+/// The SPIR-V of the pixel pipeline (`shaders/draw.wgsl`): one storage
+/// buffer of RAM, one of the job, and 4 bytes of push constants (the
+/// first pixel of the dispatch).
+pub const RASTER_SPIRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv"));
+
+/// Invocations per workgroup of the shader.
+pub const RASTER_WORKGROUP: u32 = 64;
+
+/// Word offsets of the job's parts (mirrored by the shader).
+pub(crate) mod at {
+    pub(crate) const SURFACE: usize = 16;
+    pub(crate) const SHADER: usize = 32;
+    pub(crate) const FRAGMENT: usize = 48;
+    pub(crate) const COMBINERS: usize = 72;
+    pub(crate) const UNITS: usize = 128;
+    pub(crate) const UNIT_WORDS: usize = 64;
+    pub(crate) const TRIS: usize = 384;
+    pub(crate) const TRI_WORDS: usize = 96;
+}
+
+/// One draw call for a host renderer.
+#[derive(Debug, Clone, Default)]
+pub struct RasterJob {
+    /// The job, as the shader reads it.
+    pub words: Vec<u32>,
+    /// The pixels the shader runs on: the box's width × height, one
+    /// invocation each.
+    pub pixels: u32,
+    /// RAM the draw reads: (address, length) ranges, inside RAM.
+    pub reads: Vec<(u32, u32)>,
+    /// RAM it may write (also read): the colour and zeta surfaces under its
+    /// box.
+    pub writes: Vec<(u32, u32)>,
+}
+
+/// A renderer on another device.
+pub trait Raster: Send {
+    /// Draws `job` into `ram` (reading and writing only its ranges); false
+    /// if it cannot, and the software renderer draws it instead.
+    fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool;
+
+    /// What it is, for reports: e.g. the device's name.
+    fn name(&self) -> String;
+}
+
+/// The geometry state's renderer, if any: not part of the console's state
+/// (a clone or a loaded state has none until the host sets one again).
+#[derive(Default)]
+pub(crate) struct HostRaster(pub(crate) Option<Box<dyn Raster>>);
+
+impl Clone for HostRaster {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl std::fmt::Debug for HostRaster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Some(r) => write!(f, "HostRaster({})", r.name()),
+            None => f.write_str("HostRaster(none)"),
+        }
+    }
+}
+
+/// Clips `(address, length)` to RAM of `ram` bytes; `None` if nothing is
+/// left.
+pub(crate) fn clip(address: u64, length: u64, ram: usize) -> Option<(u32, u32)> {
+    let end = (address + length).min(ram as u64);
+    (address < end).then(|| (address as u32, (end - address) as u32))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ranges_are_clipped_to_ram() {
+        assert_eq!(super::clip(10, 20, 100), Some((10, 20)));
+        assert_eq!(super::clip(90, 20, 100), Some((90, 10)));
+        assert_eq!(super::clip(100, 20, 100), None);
+        assert_eq!(super::clip(u64::from(u32::MAX), 8, 100), None);
+    }
+
+    #[test]
+    fn the_shader_is_built() {
+        // SPIR-V's magic number.
+        assert_eq!(&super::RASTER_SPIRV[..4], &0x0723_0203u32.to_le_bytes());
+    }
+}
