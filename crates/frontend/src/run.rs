@@ -62,14 +62,19 @@ fn set_renderer(x: &mut Xbox, renderer: Renderer) -> Result<(), String> {
     if renderer == Renderer::Software {
         return Ok(());
     }
+    if renderer == Renderer::Auto {
+        // Made while the console starts; software if it cannot be.
+        let starting = xbox_render::Starting::new(None, |made| match made {
+            Ok(r) => eprintln!("renderer: vulkan on {}", r.device()),
+            Err(e) => eprintln!("renderer: software (no Vulkan: {e})"),
+        });
+        x.machine.gpu.set_raster(Some(Box::new(starting)));
+        return Ok(());
+    }
     match xbox_render::VulkanRaster::new(None) {
         Ok(r) => {
             eprintln!("renderer: vulkan on {}", r.device());
             x.machine.gpu.set_raster(Some(Box::new(r)));
-            Ok(())
-        }
-        Err(e) if renderer == Renderer::Auto => {
-            eprintln!("renderer: software (no Vulkan: {e})");
             Ok(())
         }
         Err(e) => Err(format!("the Vulkan renderer: {e}")),
