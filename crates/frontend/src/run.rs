@@ -37,6 +37,8 @@ pub(crate) struct Options {
     pub(crate) save_state: Option<String>,
     /// Run the CPU's compiled blocks.
     pub(crate) jit: bool,
+    /// With the JIT, skip time in spin loops.
+    pub(crate) idle_skip: bool,
 }
 
 /// Runs `xbox run`.
@@ -75,6 +77,7 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     machine = machine.with_dvd(disc);
     let mut x = Xbox::new(machine);
     x.cpu.set_jit(o.jit);
+    x.cpu.set_idle_skip(o.idle_skip);
     if let Some(path) = &o.load_state {
         let state = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
         x.load_state(&state).map_err(|e| format!("{path}: {e}"))?;

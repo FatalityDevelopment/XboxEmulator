@@ -44,6 +44,7 @@ usage:
            [--hdd <disk.img|disk.qcow2> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
            [--load-state in.xst] [--save-state out.xst] [--jit | --no-jit]
+           [--no-idle-skip]
            [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
                     boot from the reset vector for N ms (default 100) and
                     print the CPU state, POST codes and unhandled accesses;
@@ -56,7 +57,10 @@ usage:
                     blocks (same results, faster) instead of interpreting
                     (the default with --debug-server, where armed
                     breakpoints still run the interpreter; --no-jit for
-                    the interpreter alone)
+                    the interpreter alone); with the JIT, loops spinning on
+                    a device or waiting for an interrupt skip time ahead,
+                    unless --no-idle-skip (then the run is instruction for
+                    instruction the interpreter's)
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
                     disassemble an XBE from its entry point, or a raw binary
                     loaded at --base (default 0)
@@ -100,6 +104,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 load_state: None,
                 save_state: None,
                 jit: false,
+                idle_skip: true,
             };
             let mut jit = None;
             while let Some(arg) = args.next() {
@@ -119,6 +124,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--save-state" => o.save_state = Some(value()?),
                     "--jit" => jit = Some(true),
                     "--no-jit" => jit = Some(false),
+                    "--no-idle-skip" => o.idle_skip = false,
                     "--ram" => {
                         o.ram = match value()?.as_str() {
                             "64" => 64,

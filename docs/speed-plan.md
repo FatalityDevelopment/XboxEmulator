@@ -65,7 +65,9 @@ coordination with the session working in `crates/gpu`.
 Each step is measured on the boot against the interpreter, with
 identical results where marked.
 
-1. **Idle and spin loops** (largest win for the boot; owner's decision).
+1. **Idle and spin loops** (done: see `docs/jit.md`, "Spin loops"; the
+   first 95 ms take 38% less CPU time, and the boot animation is now bound
+   by the GPU drawing).
    Detect a block that only polls a device register or idles with
    interrupts on, and skip ahead to the next device event. This gives up
    instruction-exact counts against the interpreter (the waits become

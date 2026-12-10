@@ -165,6 +165,46 @@ into those blocks is undone.
 structures) without telling the JIT. They do not write code. Hooking them
 needs a change to `crates/gpu` and `crates/apu`.
 
+## Spin loops (idle skipping)
+
+On by default with the JIT; off with `Cpu::set_idle_skip(false)` or
+`xbox run --no-idle-skip`, which makes the run instruction-for-instruction
+the interpreter's again (the differential tests run that way).
+
+A loop that spins waiting for something outside the CPU changes nothing
+from one iteration to the next. The kernel's idle loop (`sti; nop; nop;
+cli; cmp …; je`) and its vblank wait (reading the VGA status register)
+are like this. The dispatch loop recognizes such an iteration: a block run
+that wrote no memory and no FPU or SIMD state (slot `WROTE`) and left EIP,
+the registers and EFLAGS as the previous run left them. It then moves time
+ahead instead of running more iterations:
+- **No device read** (`DEVICE` clear): up to the next device event. Only
+  an event (an interrupt, a timer) can change what the loop waits for, as
+  with HLT.
+- **A device read**: at most 2,048 cycles. The device's value may move
+  with time; the shortest window a poll could miss is the NV2A's
+  horizontal blank, about 4,600 cycles.
+
+The loop then runs fewer iterations than on the hardware, for the same
+console time.
+
+To make spins visible, two kinds of exit return to the dispatch loop
+instead of chaining:
+- In a block that writes no memory, a loop back to itself compares the
+  registers it writes with their values on entry (slots `SAVED`), and
+  returns when they are equal.
+- Its other link exits return after a device access.
+
+CLI and STI run in blocks through the `EXEC` helper. An STI ends its block
+right after the next instruction, which runs in its interrupt shadow, and
+that exit never chains, so interrupts are taken exactly where the
+interpreter takes them.
+
+Measured: the first 95 ms of the boot use 38% less CPU time (38.6 million
+cycles skipped). The final state is still the interpreter's (registers,
+display, screenshot), here and at 400 ms. From about 300 ms the boot is
+bound by the NV2A's software drawing, which the skipping cannot help.
+
 ## The debugger
 
 The debugger works like Ps2Emulator's: it runs compiled blocks, and
