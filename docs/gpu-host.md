@@ -107,9 +107,11 @@ compute shader instead of translating it to graphics pipelines:
 - The picture matches the software renderer's to within 4 pixels off by
   one step out of 255 (16 before the planes), and the console's state is
   the same, with and without idle skipping.
-- 5,448 draws on the GPU with 77 read-backs (105 MiB): preparing 0.7 s,
-  waiting for the device 2.0 s, copying back 0.04 s. The whole run takes
-  10 to 12 s (29 s with the interpreter and the software renderer).
+- 5,448 draws on the GPU with 77 read-backs (105 MiB): preparing 0.33 s
+  (0.6 s while staging buffers were sized to each draw, and made and
+  freed 175 times), waiting for the device 0.8 s, copying back 0.04 s.
+  The whole run takes 6 to 7 s (29 s with the interpreter and the
+  software renderer).
   Before small draws followed held surfaces, 1,595 draws needed 451
   read-backs (810 MiB); before that, a software draw read everything
   back, 950 times (1.9 GiB).
@@ -129,11 +131,26 @@ compute shader instead of translating it to graphics pipelines:
 **What is left, by payoff:**
 1. **A faster shader.** With the planes, the device is busy 1.64 s (2.48
    s before them), and the CPU waits 0.8 s for it. Specializing the
-   shader per state is the next lead.
+   shader per state is the next lead. Timed per submission, 170 draws of
+   half a million pixels or more take 0.73 s of it: the costliest is a
+   1280×480 copy of the 1024×512 scene through four bilinear texture
+   stages and six combiner stages, 17 ms each (28 ns a pixel); without
+   sampling, the device is busy 1.26 s. Draws with many overlapping
+   triangles over the whole 1024×512 surface take about 10 ms. Tried
+   without gain: dispatching only the tiles a triangle touches (few are
+   empty), fewer barriers in a submission, and swizzling by bit spreading
+   rather than a loop.
 2. **Startup.** Opening the device still costs the first draw 0.5 to
    1.2 s of waiting, even started early.
 3. **Surfaces kept on the GPU across runs** (G4), instead of reading back
    at the end of each push buffer run, with page tracking of CPU access.
+4. **The CPU's share of drawing.** Submitting a draw costs the driver
+   about 37 µs (0.2 s for the boot); batching draws into fewer
+   submissions would save most of it. The vertex program interpreter
+   takes about 0.45 s (some 660,000 vertices at 700 ns). Transforming a
+   draw's vertices on all cores, deferred until a method other than
+   vertex data, gave nothing measurable: the boot's batches are a few
+   hundred vertices.
 
 The stages below are the original plan. G0 to G3 are covered by the
 compute port; G4 and G5 still apply.

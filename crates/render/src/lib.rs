@@ -28,6 +28,12 @@ use xbox_gpu::{RASTER_SPIRV, RASTER_WORKGROUP, Raster, RasterJob};
 /// Bytes of a page of the RAM copy, the unit of uploads.
 const PAGE: usize = 4096;
 
+/// The smallest staging buffer. Draws upload from a few KiB to a few MiB;
+/// with buffers sized to each, the boot made and freed one every 30 draws,
+/// at about a millisecond each. With 1 MiB, the pool (at most
+/// [`IN_FLIGHT`] + 1 buffers) holds 65 MiB of host memory at most.
+const STAGING_MIN: usize = 1 << 20;
+
 /// The NV2A's pixel pipeline on a Vulkan device.
 pub struct VulkanRaster {
     vulkan: Vulkan,
@@ -125,9 +131,15 @@ impl VulkanRaster {
     /// A staging buffer of at least `size` bytes no running submission
     /// uses: its index in the pool.
     fn staging_for(&mut self, size: usize) -> Result<usize, Error> {
-        let size = size.next_power_of_two().max(PAGE);
-        if let Some(i) = self.staging.iter().position(|b| !b.is_busy() && b.size() as usize >= size)
-        {
+        let size = size.next_power_of_two().max(STAGING_MIN);
+        // The smallest that fits, keeping big ones for big uploads.
+        let fits = self
+            .staging
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.is_busy() && b.size() as usize >= size)
+            .min_by_key(|(_, b)| b.size());
+        if let Some((i, _)) = fits {
             return Ok(i);
         }
         let buffer = self.vulkan.buffer(size as u64, Memory::Host)?;
