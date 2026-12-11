@@ -109,7 +109,7 @@ compute shader instead of translating it to graphics pipelines:
   the same, with and without idle skipping.
 - 5,448 draws on the GPU with 77 read-backs (105 MiB): preparing 0.33 s
   (0.6 s while staging buffers were sized to each draw, and made and
-  freed 175 times), waiting for the device 0.8 s, copying back 0.04 s.
+  freed 175 times), waiting for the device 0.6 s, copying back 0.04 s.
   The whole run takes 6 to 7 s (29 s with the interpreter and the
   software renderer).
   Before small draws followed held surfaces, 1,595 draws needed 451
@@ -129,17 +129,30 @@ compute shader instead of translating it to graphics pipelines:
   s, and the driver's first compile of the shader from about 40 s to 4.
 
 **What is left, by payoff:**
-1. **A faster shader.** With the planes, the device is busy 1.64 s (2.48
-   s before them), and the CPU waits 0.8 s for it. Specializing the
-   shader per state is the next lead. Timed per submission, 170 draws of
-   half a million pixels or more take 0.73 s of it: the costliest is a
-   1280×480 copy of the 1024×512 scene through four bilinear texture
-   stages and six combiner stages, 17 ms each (28 ns a pixel); without
-   sampling, the device is busy 1.26 s. Draws with many overlapping
-   triangles over the whole 1024×512 surface take about 10 ms. Tried
-   without gain: dispatching only the tiles a triangle touches (few are
-   empty), fewer barriers in a submission, and swizzling by bit spreading
-   rather than a loop.
+1. **A faster shader.** The device is busy 1.44 s (2.48 s before the
+   planes, 1.64 s before the changes below), and the CPU waits about 0.6
+   s for it. Cutting parts of the shader out shows where it goes: 0.07 s
+   for a shader that does nothing, 0.33 s with the coverage tests, 0.71
+   s with interpolation, the tests and the writes, about 0.88 s with
+   texture sampling, and the rest with the register combiners. Their
+   cost hardly depends on how many stages run (one stage: 1.37 s against
+   1.41 s): the combiners make the shader need 128 registers (56 without
+   them, 80 with them in an array in local memory), so fewer pixels run
+   at once to hide memory latency. Done, each exact: texture reads
+   through a read-only view of RAM rather than atomic loads (0.06 s),
+   the combiner registers as variables picked by switches rather than an
+   array (0.12 s), and the input and output mappings as arithmetic
+   rather than branches (0.05 s). Worse: the registers in workgroup
+   memory (2.55 s). Specializing the shader per state, so that a draw's
+   pipeline holds only the combiners and texture paths it uses, is what
+   is left; it means building shaders while the console runs. Timed per
+   submission, 170 draws of half a million pixels or more took 0.73 s:
+   the costliest is a 1280×480 copy of the 1024×512 scene through four
+   bilinear texture stages and six combiner stages, 17 ms each. Draws
+   with many overlapping triangles over the whole 1024×512 surface take
+   about 10 ms. Tried without gain: dispatching only the tiles a
+   triangle touches (few are empty), fewer barriers in a submission, and
+   swizzling by bit spreading rather than a loop.
 2. **Startup.** Opening the device still costs the first draw 0.5 to
    1.2 s of waiting, even started early.
 3. **Surfaces kept on the GPU across runs** (G4), instead of reading back
