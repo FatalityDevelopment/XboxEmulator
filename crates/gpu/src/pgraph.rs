@@ -1240,16 +1240,12 @@ impl Geometry {
                 t.max_y as u32,
             ]);
             for (k, v) in t.v.iter().enumerate() {
-                let o = b + 8 + 29 * k;
-                w[o..o + 4].copy_from_slice(&[f(v.x), f(v.y), f(v.z), f(v.w_inv)]);
-                for c in 0..4 {
-                    w[o + 4 + c] = f(v.color[c]);
-                    w[o + 8 + c] = f(v.specular[c]);
-                    for u in 0..UNITS {
-                        w[o + 12 + 4 * u + c] = f(v.tex[u][c]);
-                    }
-                }
-                w[o + 28] = f(v.fog);
+                w[b + at::POSITIONS + 2 * k] = f(v.x);
+                w[b + at::POSITIONS + 2 * k + 1] = f(v.y);
+            }
+            for (k, plane) in t.planes().iter().enumerate() {
+                let o = b + at::PLANES + 3 * k;
+                w[o..o + 3].copy_from_slice(&plane.map(f));
             }
         }
         let invocations = across * down * crate::host::RASTER_WORKGROUP;
@@ -1595,6 +1591,50 @@ struct Tri {
 }
 
 impl Tri {
+    /// The triangle's planes for a host renderer, each the value at vertex
+    /// a and its gradient along x and y: (d/dx, d/dy, value at a). In order
+    /// (see [`crate::host::plane`]): depth, the perspective denominator Q
+    /// (1/w), then 1/w times each of colour, specular, fog and the four
+    /// units' coordinates. An attribute at a pixel is its plane over Q's,
+    /// as the barycentric weights give it (worked out in f64). When the
+    /// three 1/w are equal, 1 takes their place: the same result, including
+    /// where they are all 0 (no perspective correction).
+    fn planes(&self) -> Vec<[f32; 3]> {
+        let [a, b, c] = &self.v;
+        let (d1x, d1y) = (f64::from(b.x) - f64::from(a.x), f64::from(b.y) - f64::from(a.y));
+        let (d2x, d2y) = (f64::from(c.x) - f64::from(a.x), f64::from(c.y) - f64::from(a.y));
+        let det = d1x * d2y - d2x * d1y;
+        let plane = |fa: f64, fb: f64, fc: f64| -> [f32; 3] {
+            if det == 0.0 {
+                return [0.0, 0.0, fa as f32];
+            }
+            let (e1, e2) = (fb - fa, fc - fa);
+            [((e1 * d2y - e2 * d1y) / det) as f32, ((e2 * d1x - e1 * d2x) / det) as f32, fa as f32]
+        };
+        let same = a.w_inv == b.w_inv && b.w_inv == c.w_inv;
+        let w = |v: &Vertex| if same { 1.0 } else { f64::from(v.w_inv) };
+        let attribute = |get: &dyn Fn(&Vertex) -> f32| {
+            let value = |v: &Vertex| f64::from(get(v)) * w(v);
+            plane(value(a), value(b), value(c))
+        };
+        let mut planes = Vec::with_capacity(crate::host::plane::COUNT);
+        planes.push(plane(f64::from(a.z), f64::from(b.z), f64::from(c.z)));
+        planes.push(plane(w(a), w(b), w(c)));
+        for i in 0..4 {
+            planes.push(attribute(&|v| v.color[i]));
+        }
+        for i in 0..4 {
+            planes.push(attribute(&|v| v.specular[i]));
+        }
+        planes.push(attribute(&|v| v.fog));
+        for u in 0..UNITS {
+            for i in 0..4 {
+                planes.push(attribute(&|v| v.tex[u][i]));
+            }
+        }
+        planes
+    }
+
     fn pixels(&self) -> usize {
         (self.max_x - self.min_x + 1) as usize * (self.max_y - self.min_y + 1) as usize
     }
@@ -1772,6 +1812,52 @@ mod tests {
         m(0x17FC, 0, &mut ram);
         let px = u32::from_le_bytes(ram[0x1000 + 64 + 4..0x1000 + 64 + 8].try_into().unwrap());
         assert_eq!(px, 0xFF00_FF00, "the program's constant colour, not the white diffuse");
+    }
+
+    #[test]
+    fn planes_interpolate_with_perspective() {
+        let vertex = |x: f32, y: f32, z: f32, w_inv: f32, s: f32| super::Vertex {
+            x,
+            y,
+            z,
+            w_inv,
+            color: [s, 1.0 - s, 0.5, 1.0],
+            tex: [[s * 4.0, s, 0.0, 1.0]; super::UNITS],
+            fog: s,
+            ..super::Vertex::default()
+        };
+        let v = [
+            vertex(10.0, 10.0, 100.0, 1.0, 0.0),
+            vertex(90.0, 20.0, 200.0, 0.25, 1.0),
+            vertex(30.0, 70.0, 300.0, 0.5, 0.5),
+        ];
+        let tri = super::Tri { v, area: 0.0, min_x: 0, max_x: 0, min_y: 0, max_y: 0 };
+        let planes = tri.planes();
+        assert_eq!(planes.len(), crate::host::plane::COUNT);
+        let at = |k: usize, x: f32, y: f32| {
+            let [a, b, c] = planes[k];
+            a * (x - v[0].x) + b * (y - v[0].y) + c
+        };
+        // At each vertex: its own depth, and each attribute (plane over Q).
+        for vx in &v {
+            assert!((at(0, vx.x, vx.y) - vx.z).abs() < 1e-3, "depth");
+            let q = at(1, vx.x, vx.y);
+            assert!((at(2, vx.x, vx.y) / q - vx.color[0]).abs() < 1e-5, "colour");
+            assert!((at(10, vx.x, vx.y) / q - vx.fog).abs() < 1e-5, "fog");
+            assert!((at(11, vx.x, vx.y) / q - vx.tex[0][0]).abs() < 1e-4, "s");
+        }
+        // Inside: the perspective-correct blend of the barycentric weights.
+        let (x, y) = (40.5, 30.5);
+        let edge = |p: &super::Vertex, q: &super::Vertex| super::Tri::edge(p, q, x, y);
+        let area = super::Tri::edge(&v[0], &v[1], v[2].x, v[2].y);
+        let l = [edge(&v[1], &v[2]) / area, edge(&v[2], &v[0]) / area, edge(&v[0], &v[1]) / area];
+        let q: f32 = (0..3).map(|i| l[i] * v[i].w_inv).sum();
+        let fog: f32 = (0..3).map(|i| l[i] * v[i].w_inv * v[i].fog).sum::<f32>() / q;
+        assert!((at(10, x, y) / at(1, x, y) - fog).abs() < 1e-5, "{fog}");
+        // Equal 1/w: no perspective, and Q is 1.
+        let flat = super::Tri { v: v.map(|p| super::Vertex { w_inv: 0.0, ..p }), ..tri };
+        let planes = flat.planes();
+        assert_eq!(planes[1], [0.0, 0.0, 1.0]);
     }
 
     #[test]

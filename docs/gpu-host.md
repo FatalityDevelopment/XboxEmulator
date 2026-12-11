@@ -93,10 +93,20 @@ compute shader instead of translating it to graphics pipelines:
   it first and stops if it cannot. The renderer prints what it did on
   stderr when the run ends (`renderer: ...`).
 
+- **Triangle setup once.** The CPU sets up each triangle's planes (depth,
+  Q = 1/w, and 1/w times each attribute, as gradients and the value at
+  its first vertex, in f64) and the shader evaluates the ones a pixel
+  needs, over Q: the same interpolation as the software renderer's
+  barycentric weights, rounded differently. The coverage test still uses
+  the vertices' positions as the software renderer does, so the same
+  pixels are drawn. The owner allowed the GPU's picture to differ from
+  the software renderer's slightly for this (2026-12-10); the software
+  renderer stays the reference.
+
 **Results on the real boot** (first 400 ms with the JIT, GTX 1050 Ti):
-- The picture matches the software renderer's to within 16 pixels off by
-  one step out of 255, and the console's state is the same, with and
-  without idle skipping.
+- The picture matches the software renderer's to within 4 pixels off by
+  one step out of 255 (16 before the planes), and the console's state is
+  the same, with and without idle skipping.
 - 5,448 draws on the GPU with 77 read-backs (105 MiB): preparing 0.7 s,
   waiting for the device 2.0 s, copying back 0.04 s. The whole run takes
   10 to 12 s (29 s with the interpreter and the software renderer).
@@ -117,12 +127,9 @@ compute shader instead of translating it to graphics pipelines:
   s, and the driver's first compile of the shader from about 40 s to 4.
 
 **What is left, by payoff:**
-1. **A faster shader.** Shading is most of the device time. Setting up
-   each triangle once (edge and attribute plane equations) rather than
-   loading its vertices per pixel would cut the per-pixel work most, but
-   changes the arithmetic, so the picture would no longer match the
-   software renderer bit for bit; specializing the shader per state is
-   the other lead.
+1. **A faster shader.** With the planes, the device is busy 1.64 s (2.48
+   s before them), and the CPU waits 0.8 s for it. Specializing the
+   shader per state is the next lead.
 2. **Startup.** Opening the device still costs the first draw 0.5 to
    1.2 s of waiting, even started early.
 3. **Surfaces kept on the GPU across runs** (G4), instead of reading back

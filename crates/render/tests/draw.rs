@@ -42,14 +42,17 @@ fn job(color: [f32; 4]) -> RasterJob {
         0x0101_0101,
     ]);
     let f = f32::to_bits;
-    // The triangle: twice its area and its box, then three vertices.
+    // The triangle: twice its area and its box, the vertices' positions,
+    // then its planes (gradients along x and y, value at the first vertex):
+    // depth 0, Q 1, the colour flat.
     w[384..389].copy_from_slice(&[f(256.0), 0, WIDTH - 1, 0, WIDTH - 1]);
     for (k, (x, y)) in [(0.0, 0.0), (16.0, 0.0), (0.0, 16.0)].into_iter().enumerate() {
-        let o = 384 + 8 + 29 * k;
-        w[o..o + 4].copy_from_slice(&[f(x), f(y), f(0.0), f(1.0)]);
-        for c in 0..4 {
-            w[o + 4 + c] = f(color[c]);
-        }
+        w[384 + 8 + 2 * k..384 + 10 + 2 * k].copy_from_slice(&[f(x), f(y)]);
+    }
+    let planes = 384 + 14;
+    w[planes + 5] = f(1.0);
+    for c in 0..4 {
+        w[planes + 3 * (2 + c) + 2] = f(color[c]);
     }
     // The bins: each of the four tiles lists the triangle.
     w.extend_from_slice(&[0, 1, 2, 3, 4, 0, 0, 0, 0]);

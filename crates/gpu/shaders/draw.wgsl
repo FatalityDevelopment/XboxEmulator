@@ -38,7 +38,15 @@ const UNITS: u32 = 128u;
 const UNIT_WORDS: u32 = 64u;
 const TRIS: u32 = 384u;
 const TRI_WORDS: u32 = 96u;
-const VERTEX_WORDS: u32 = 29u;
+// In a triangle: the vertices' x and y, then the planes, in this order.
+const POSITIONS: u32 = 8u;
+const PLANES: u32 = 14u;
+const P_Z: u32 = 0u;
+const P_Q: u32 = 1u;
+const P_COLOR: u32 = 2u;
+const P_SPECULAR: u32 = 6u;
+const P_FOG: u32 = 10u;
+const P_TEX: u32 = 11u;
 
 // Texture stage modes.
 const PROJECT2D: u32 = 1u;
@@ -252,45 +260,43 @@ fn encode_color(c: vec4<f32>) -> u32 {
 
 // ---- Triangles ------------------------------------------------------------
 
+// A vertex's position on the screen.
 struct Vertex {
     x: f32,
     y: f32,
-    z: f32,
-    w_inv: f32,
-    color: vec4<f32>,
-    specular: vec4<f32>,
-    tex: array<vec4<f32>, 4>,
-    fog: f32,
 }
 
-fn vec4_at(i: u32) -> vec4<f32> {
-    return vec4<f32>(fword(i), fword(i + 1u), fword(i + 2u), fword(i + 3u));
-}
-
-fn load_vertex(t: u32, k: u32) -> Vertex {
-    let b = TRIS + t * TRI_WORDS + 8u + k * VERTEX_WORDS;
-    var v: Vertex;
-    v.x = fword(b);
-    v.y = fword(b + 1u);
-    v.z = fword(b + 2u);
-    v.w_inv = fword(b + 3u);
-    v.color = vec4_at(b + 4u);
-    v.specular = vec4_at(b + 8u);
-    for (var u = 0u; u < 4u; u++) {
-        v.tex[u] = vec4_at(b + 12u + 4u * u);
-    }
-    v.fog = fword(b + 28u);
-    return v;
-}
-
-// A vertex's position only: enough to test coverage, which most of a
-// tile's triangles fail (the rest of the vertex is 25 more loads each).
+// A vertex's position: for the coverage test, done as the software
+// renderer does it.
 fn load_position(t: u32, k: u32) -> Vertex {
-    let b = TRIS + t * TRI_WORDS + 8u + k * VERTEX_WORDS;
+    let b = TRIS + t * TRI_WORDS + POSITIONS + 2u * k;
     var v: Vertex;
     v.x = fword(b);
     v.y = fword(b + 1u);
     return v;
+}
+
+// A triangle's plane `k` (see `P_*`): its gradient along x and y, and its
+// value at the first vertex.
+fn plane(t: u32, k: u32) -> vec3<f32> {
+    let o = TRIS + t * TRI_WORDS + PLANES + 3u * k;
+    return vec3<f32>(fword(o), fword(o + 1u), fword(o + 2u));
+}
+
+// A plane at (dx, dy) from the first vertex.
+fn on(p: vec3<f32>, dx: f32, dy: f32) -> f32 {
+    return p.x * dx + p.y * dy + p.z;
+}
+
+// Four planes from `k` at (dx, dy).
+fn on4(t: u32, k: u32, dx: f32, dy: f32) -> vec4<f32> {
+    return vec4<f32>(on(plane(t, k), dx, dy), on(plane(t, k + 1u), dx, dy),
+        on(plane(t, k + 2u), dx, dy), on(plane(t, k + 3u), dx, dy));
+}
+
+// 1 over Q, the perspective denominator (1 where it is 0).
+fn over(q: f32) -> f32 {
+    return select(1.0 / q, 1.0, q == 0.0);
 }
 
 struct Frag {
@@ -299,18 +305,6 @@ struct Frag {
     tex: array<vec4<f32>, 4>,
     lod: vec4<f32>,
     fog: f32,
-}
-
-fn blend3(a: Vertex, b: Vertex, c: Vertex, w: vec3<f32>) -> Frag {
-    var f: Frag;
-    f.color = a.color * w.x + b.color * w.y + c.color * w.z;
-    f.specular = a.specular * w.x + b.specular * w.y + c.specular * w.z;
-    for (var u = 0u; u < 4u; u++) {
-        f.tex[u] = a.tex[u] * w.x + b.tex[u] * w.y + c.tex[u] * w.z;
-    }
-    f.lod = vec4<f32>(0.0);
-    f.fog = a.fog * w.x + b.fog * w.y + c.fog * w.z;
-    return f;
 }
 
 fn edge(p: Vertex, q: Vertex, x: f32, y: f32) -> f32 {
@@ -324,22 +318,6 @@ fn top_left(p: Vertex, q: Vertex) -> bool {
 fn inside(p: Vertex, q: Vertex, x: f32, y: f32) -> bool {
     let e = edge(p, q, x, y);
     return e > 0.0 || (e == 0.0 && top_left(p, q));
-}
-
-// Screen-space weights (in `l`) and perspective-correct ones.
-struct Weights {
-    l: vec3<f32>,
-    p: vec3<f32>,
-}
-
-fn weights(a: Vertex, b: Vertex, c: Vertex, area: f32, x: f32, y: f32) -> Weights {
-    let l = vec3<f32>(edge(b, c, x, y) / area, edge(c, a, x, y) / area, edge(a, b, x, y) / area);
-    let q = l.x * a.w_inv + l.y * b.w_inv + l.z * c.w_inv;
-    var p = l;
-    if q != 0.0 {
-        p = vec3<f32>(l.x * a.w_inv / q, l.y * b.w_inv / q, l.z * c.w_inv / q);
-    }
-    return Weights(l, p);
 }
 
 // ---- Texture units --------------------------------------------------------
@@ -1357,12 +1335,11 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
                 continue;
             }
         }
-        let a = load_vertex(t, 0u);
-        let b = load_vertex(t, 1u);
-        let c = load_vertex(t, 2u);
-        let area = fword(TRIS + t * TRI_WORDS);
-        let wt = weights(a, b, c, area, px, py);
-        let depth = a.z * wt.l.x + b.z * wt.l.y + c.z * wt.l.z;
+        // The planes, from the first vertex.
+        let first = load_position(t, 0u);
+        let dx = px - first.x;
+        let dy = py - first.y;
+        let depth = on(plane(t, P_Z), dx, dy);
 
         // The zeta pixel.
         let za = zeta_at(x, y);
@@ -1376,21 +1353,38 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
         var color = vec4<f32>(0.0, 0.0, 0.0, 1.0);
         if fails_early(z, has_zeta, zeta) != 1u {
             lit = true;
-            var f = blend3(a, b, c, wt.p);
-            // The level of detail, from the coordinates a pixel across and
-            // a pixel down.
-            let wx = weights(a, b, c, area, px + 1.0, py);
-            let wy = weights(a, b, c, area, px, py + 1.0);
-            let fx = blend3(a, b, c, wx.p);
-            let fy = blend3(a, b, c, wy.p);
+            // The attributes this draw uses: each plane over Q's.
+            let qp = plane(t, P_Q);
+            let inv = over(on(qp, dx, dy));
+            var f: Frag;
+            f.color = on4(t, P_COLOR, dx, dy) * inv;
+            f.specular = vec4<f32>(0.0);
+            if programmed() {
+                f.specular = on4(t, P_SPECULAR, dx, dy) * inv;
+            }
+            f.fog = 0.0;
+            if fog_on {
+                f.fog = on(plane(t, P_FOG), dx, dy) * inv;
+            }
+            f.lod = vec4<f32>(0.0);
             for (var u = 0u; u < 4u; u++) {
-                if samples(u) {
+                let sampled = samples(u);
+                if !sampled && stage_mode(u) != PASSTHRU {
+                    continue;
+                }
+                let k = P_TEX + 4u * u;
+                f.tex[u] = on4(t, k, dx, dy) * inv;
+                if sampled {
+                    // The level of detail, from the coordinates a pixel
+                    // across and a pixel down.
+                    let right = on4(t, k, dx + 1.0, dy) * over(on(qp, dx + 1.0, dy));
+                    let below = on4(t, k, dx, dy + 1.0) * over(on(qp, dx, dy + 1.0));
                     let sc = u_scale(u);
-                    let dx = length(vec2<f32>((fx.tex[u].x - f.tex[u].x) * sc.x,
-                        (fx.tex[u].y - f.tex[u].y) * sc.y));
-                    let dy = length(vec2<f32>((fy.tex[u].x - f.tex[u].x) * sc.x,
-                        (fy.tex[u].y - f.tex[u].y) * sc.y));
-                    f.lod[u] = log2(max(max(dx, dy), 1e-12));
+                    let lx = length(vec2<f32>((right.x - f.tex[u].x) * sc.x,
+                        (right.y - f.tex[u].y) * sc.y));
+                    let ly = length(vec2<f32>((below.x - f.tex[u].x) * sc.x,
+                        (below.y - f.tex[u].y) * sc.y));
+                    f.lod[u] = log2(max(max(lx, ly), 1e-12));
                 }
             }
             var textures: array<vec4<f32>, 4>;

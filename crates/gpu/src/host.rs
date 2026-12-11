@@ -21,7 +21,7 @@
 //! | 48–71 | the fragment tests and blending ([`crate::fragment`]) |
 //! | 72–127 | the combiners ([`crate::combiner`]) |
 //! | 128–383 | four texture units, 64 words each ([`crate::texture`]) |
-//! | 384– | triangles, 96 words each: twice the area, the clipped box, then three vertices of 29 words (x y z 1/w, colour, specular, four texture coordinates, fog) |
+//! | 384– | triangles, 96 words each: twice the area, the clipped box; at 8 the vertices' x and y (for the coverage test, as the software renderer does it); at 14 the planes, 27 of 3 words: depth, Q (1/w), and 1/w times colour (4), specular (4), fog and four texture coordinates (4 each), each as its gradient along x and y and its value at the first vertex (an attribute at a pixel is its plane over Q) |
 //! | bins | for each tile of 8×8 pixels of the box (row-major), where its list starts, then where the last ends; then the lists: the triangles whose boxes touch the tile, in draw order |
 //!
 //! The shader runs a workgroup per tile, so each pixel looks only at the
@@ -49,6 +49,16 @@ pub(crate) mod at {
     pub(crate) const UNIT_WORDS: usize = 64;
     pub(crate) const TRIS: usize = 384;
     pub(crate) const TRI_WORDS: usize = 96;
+    /// In a triangle: the vertices' x and y, then the planes.
+    pub(crate) const POSITIONS: usize = 8;
+    pub(crate) const PLANES: usize = 14;
+}
+
+/// The planes of a triangle in the job, in order (three words each).
+pub(crate) mod plane {
+    /// Depth, Q (1/w), then colour (4), specular (4), fog, and the four
+    /// units' coordinates (4 each), each times 1/w.
+    pub(crate) const COUNT: usize = 27;
 }
 
 /// The bins of a box at (`min_x`, `min_y`), `across` × `down` tiles, of
