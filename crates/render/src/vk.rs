@@ -348,6 +348,12 @@ pub(crate) struct Vulkan {
     next: usize,
     /// Largest workgroup count of a dispatch.
     max_groups: u32,
+    /// Two timestamps per slot, around its submission, and nanoseconds
+    /// per tick and the ticks' valid bits; `None` where the queue has no
+    /// timestamps.
+    timestamps: Option<(vk::QueryPool, f64, u32)>,
+    /// Nanoseconds the device spent on the submissions waited for.
+    busy_ns: u64,
 }
 
 // SAFETY: the handles are only used through `&mut self` or by objects that
@@ -515,7 +521,22 @@ impl Vulkan {
         let memory_types = unsafe { instance.get_physical_device_memory_properties(physical) };
         let shared = Arc::new(Shared { _entry: entry, instance, device });
         let max_groups = properties.limits.max_compute_work_group_count[0];
-        Ok(Self::finish(shared, (name, others), family, memory_types, max_groups))
+        // SAFETY: a device of this instance.
+        let families =
+            unsafe { shared.instance.get_physical_device_queue_family_properties(physical) };
+        let bits = families.get(family as usize).map_or(0, |f| f.timestamp_valid_bits);
+        let period = f64::from(properties.limits.timestamp_period);
+        let mut vulkan = Self::finish(shared, (name, others), family, memory_types, max_groups);
+        if bits != 0 {
+            let info = vk::QueryPoolCreateInfo::default()
+                .query_type(vk::QueryType::TIMESTAMP)
+                .query_count(2 * IN_FLIGHT as u32);
+            // SAFETY: a valid create info; destroyed in `Vulkan::drop`.
+            if let Ok(pool) = unsafe { vulkan.shared.device.create_query_pool(&info, None) } {
+                vulkan.timestamps = Some((pool, period, bits));
+            }
+        }
+        Ok(vulkan)
     }
 
     /// The queue, command buffers, descriptor pools and fences of a new
@@ -566,7 +587,25 @@ impl Vulkan {
                 Slot { commands, descriptors, fence, in_flight: false, busy: Vec::new() }
             })
             .collect();
-        Self { shared, name, others, queue, memory_types, pool, slots, next: 0, max_groups }
+        Self {
+            shared,
+            name,
+            others,
+            queue,
+            memory_types,
+            pool,
+            slots,
+            next: 0,
+            max_groups,
+            timestamps: None,
+            busy_ns: 0,
+        }
+    }
+
+    /// Seconds the device spent on the submissions waited for so far (0
+    /// without timestamps).
+    pub(crate) fn busy(&self) -> f64 {
+        self.busy_ns as f64 * 1e-9
     }
 
     /// Largest workgroup count of a dispatch.
@@ -802,6 +841,20 @@ impl Vulkan {
             device
                 .reset_command_buffer(slot.commands, vk::CommandBufferResetFlags::empty())
                 .map_err(failed("vkResetCommandBuffer"))?;
+            if let Some((pool, period, bits)) = self.timestamps {
+                let mut ticks = [0u64; 2];
+                let read = device.get_query_pool_results(
+                    pool,
+                    2 * n as u32,
+                    &mut ticks,
+                    vk::QueryResultFlags::TYPE_64,
+                );
+                if read.is_ok() {
+                    let mask = if bits >= 64 { u64::MAX } else { (1 << bits) - 1 };
+                    let ticks = (ticks[1] & mask).wrapping_sub(ticks[0] & mask) & mask;
+                    self.busy_ns += (ticks as f64 * period) as u64;
+                }
+            }
         }
         for busy in slot.busy.drain(..) {
             busy.fetch_sub(1, Ordering::AcqRel);
@@ -887,6 +940,13 @@ impl Vulkan {
             // writes are visible, and so are host writes to staging buffers.
             barrier(&between, stages, stages);
             barrier(&host_reads, vk::PipelineStageFlags::HOST, stages);
+            if let Some((pool, ..)) = self.timestamps {
+                device.cmd_reset_query_pool(commands, pool, 2 * n as u32, 2);
+                // When everything before has finished: submissions that
+                // overlap are not counted twice.
+                let all = vk::PipelineStageFlags::ALL_COMMANDS;
+                device.cmd_write_timestamp(commands, all, pool, 2 * n as u32);
+            }
             for (n, step) in steps.iter().enumerate() {
                 if n > 0 {
                     barrier(&between, stages, stages);
@@ -961,6 +1021,10 @@ impl Vulkan {
                     }
                 }
             }
+            if let Some((pool, ..)) = self.timestamps {
+                let all = vk::PipelineStageFlags::ALL_COMMANDS;
+                device.cmd_write_timestamp(commands, all, pool, 2 * n as u32 + 1);
+            }
             // Results are visible to host reads of staging buffers.
             barrier(&to_host, stages, vk::PipelineStageFlags::HOST);
             device.end_command_buffer(commands).map_err(failed("vkEndCommandBuffer"))?;
@@ -984,6 +1048,9 @@ impl Drop for Vulkan {
                 device.destroy_descriptor_pool(slot.descriptors, None);
             }
             device.destroy_command_pool(self.pool, None);
+            if let Some((pool, ..)) = self.timestamps {
+                device.destroy_query_pool(pool, None);
+            }
         }
     }
 }

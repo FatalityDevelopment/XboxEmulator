@@ -686,47 +686,77 @@ fn sample_level(u: u32, face: u32, level: u32, s: f32, t: f32, tent: bool) -> ve
         uu = s * f32(lv.x);
         vv = t * f32(lv.y);
     }
+    // The texel nearest, or the four around (in the order bilerp takes
+    // them), fetched in one loop: `texel` is big, and one call of it keeps
+    // the shader small.
+    var xi = 0;
+    var yi = 0;
+    var fx = 0.0;
+    var fy = 0.0;
+    var n = 1u;
     if !tent {
-        return texel(u, face, level, to_i32(floor(uu)), to_i32(floor(vv)));
+        xi = to_i32(floor(uu));
+        yi = to_i32(floor(vv));
+    } else {
+        let uc = uu - 0.5;
+        let vc = vv - 0.5;
+        let x0 = floor(uc);
+        let y0 = floor(vc);
+        fx = uc - x0;
+        fy = vc - y0;
+        xi = to_i32(x0);
+        yi = to_i32(y0);
+        n = 4u;
     }
-    let uc = uu - 0.5;
-    let vc = vv - 0.5;
-    let x0 = floor(uc);
-    let y0 = floor(vc);
-    let fx = uc - x0;
-    let fy = vc - y0;
-    let xi = to_i32(x0);
-    let yi = to_i32(y0);
-    return bilerp(texel(u, face, level, xi, yi), texel(u, face, level, xi + 1, yi),
-        texel(u, face, level, xi, yi + 1), texel(u, face, level, xi + 1, yi + 1), fx, fy);
+    var near: array<vec4<f32>, 4>;
+    for (var i = 0u; i < n; i++) {
+        near[i] = texel(u, face, level, xi + i32(i & 1u), yi + i32(i >> 1u));
+    }
+    if !tent {
+        return near[0];
+    }
+    return bilerp(near[0], near[1], near[2], near[3], fx, fy);
 }
 
 fn sample_face(u: u32, face: u32, s: f32, t: f32, lod_in: f32) -> vec4<f32> {
     let filt = u_filter(u);
     let bias = bitcast<i32>((filt & 0x1FFFu) << 19u) >> 19u;
     let lod = lod_in + f32(bias) / 256.0;
+    // The levels to sample (one, or two blended by `frac`) and the filter,
+    // then one loop over them: `sample_level` is called once.
+    var levels = vec2<u32>(0u, 0u);
+    var count = 1u;
+    var frac = 0.0;
+    var tent = false;
     if lod <= 0.0 {
-        return sample_level(u, face, 0u, s, t, ((filt >> 24u) & 0xFu) == 2u);
-    }
-    let last = u_levels(u) - 1u;
-    let minify = (filt >> 16u) & 0xFFu;
-    let tent = minify == 2u || minify == 4u || minify == 6u || minify == 7u;
-    if minify == 3u || minify == 4u {
-        let level = min(to_u32(rround(lod)), last);
-        return sample_level(u, face, level, s, t, tent);
-    }
-    if minify == 5u || minify == 6u {
-        let l0 = min(to_u32(floor(lod)), last);
-        let l1 = min(l0 + 1u, last);
-        var frac = lod - floor(lod);
-        if l0 == l1 {
-            frac = 0.0;
+        tent = ((filt >> 24u) & 0xFu) == 2u;
+    } else {
+        let last = u_levels(u) - 1u;
+        let minify = (filt >> 16u) & 0xFFu;
+        tent = minify == 2u || minify == 4u || minify == 6u || minify == 7u;
+        if minify == 3u || minify == 4u {
+            levels.x = min(to_u32(rround(lod)), last);
+        } else if minify == 5u || minify == 6u {
+            let l0 = min(to_u32(floor(lod)), last);
+            let l1 = min(l0 + 1u, last);
+            frac = lod - floor(lod);
+            if l0 == l1 {
+                frac = 0.0;
+            }
+            levels = vec2<u32>(l0, l1);
+            count = 2u;
         }
-        let a = sample_level(u, face, l0, s, t, tent);
-        let b = sample_level(u, face, l1, s, t, tent);
-        return a + (b - a) * frac;
     }
-    return sample_level(u, face, 0u, s, t, tent);
+    var sampled: array<vec4<f32>, 2>;
+    for (var i = 0u; i < count; i++) {
+        sampled[i] = sample_level(u, face, levels[i], s, t, tent);
+    }
+    if count == 1u {
+        return sampled[0];
+    }
+    let a = sampled[0];
+    let b = sampled[1];
+    return a + (b - a) * frac;
 }
 
 // The cube face a direction points at, and its 0–1 coordinates on it.
@@ -849,18 +879,29 @@ fn samples(u: u32) -> bool {
 fn sample_unit(u: u32, f: Frag) -> vec4<f32> {
     let c = f.tex[u];
     let mode = stage_mode(u);
+    // One call of `sample_face`, for a cube map's face or the plane.
+    var face = 0u;
+    var s = 0.0;
+    var t = 0.0;
+    var lod = 0.0;
     if mode == CUBEMAP || u_cube(u) {
-        let face = cube_face(c.xyz);
-        return sample_face(u, u32(face.x), face.y, face.z, 0.0);
+        let fc = cube_face(c.xyz);
+        face = u32(fc.x);
+        s = fc.y;
+        t = fc.z;
+    } else {
+        var q = c.w;
+        if q == 0.0 {
+            q = 1.0;
+        }
+        if mode == PROJECT3D && u_depth(u) {
+            return vec4<f32>(shadow(u, c.x / q, c.y / q, c.z / q, shadow_func()));
+        }
+        s = c.x / q;
+        t = c.y / q;
+        lod = f.lod[u];
     }
-    var q = c.w;
-    if q == 0.0 {
-        q = 1.0;
-    }
-    if mode == PROJECT3D && u_depth(u) {
-        return vec4<f32>(shadow(u, c.x / q, c.y / q, c.z / q, shadow_func()));
-    }
-    return sample_face(u, 0u, c.x / q, c.y / q, f.lod[u]);
+    return sample_face(u, face, s, t, lod);
 }
 
 fn fog_factor(c_in: f32) -> f32 {

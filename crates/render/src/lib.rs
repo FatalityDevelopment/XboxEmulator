@@ -357,12 +357,13 @@ impl Raster for VulkanRaster {
     fn stats(&self) -> String {
         format!(
             "{} draws, {} read-backs; preparing {:.2} s, waiting for the device {:.2} s, \
-             copying back {:.2} s; {} MiB uploaded, {} MiB read back",
+             copying back {:.2} s; the device busy {:.2} s; {} MiB uploaded, {} MiB read back",
             self.draws,
             self.flushes,
             self.prepare.as_secs_f64(),
             self.device.as_secs_f64(),
             self.read_back.as_secs_f64(),
+            self.vulkan.busy(),
             self.uploaded >> 20,
             self.downloaded >> 20,
         )
