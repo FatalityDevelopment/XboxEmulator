@@ -103,13 +103,26 @@ compute shader instead of translating it to graphics pipelines:
   Before small draws followed held surfaces, 1,595 draws needed 451
   read-backs (810 MiB); before that, a software draw read everything
   back, 950 times (1.9 GiB).
-- The first run of a new build takes about 40 s more: the driver
-  compiles the shader once and caches it.
+- The device is busy 2.5 s (timestamps around each submission, in the
+  renderer's stats line). Of that, measured by cutting the shader short:
+  about 0.6 s with a shader that returns at once (starting its 160M
+  invocations), 0.25 s more for the coverage tests of about 8 triangles
+  per tile, then the shading of covered pixels: about 0.35 s for the
+  combiners, little for textures (a quarter of the draws sample one).
+  Starting fewer, longer invocations (four pixels each) was slower (4.0
+  s): the latency they hide matters more.
+- Texel fetches, mip levels and the cube/plane paths each have one call
+  site, in loops: the driver had inlined the texel decoder dozens of
+  times (an 811 KB binary, now 104 KB). Device time went from 2.8 to 2.5
+  s, and the driver's first compile of the shader from about 40 s to 4.
 
 **What is left, by payoff:**
-1. **A faster shader.** Shading is most of the device time. Specializing
-   the shader per state (it is big: the driver's compile takes 40 s), and
-   early-out paths, would help.
+1. **A faster shader.** Shading is most of the device time. Setting up
+   each triangle once (edge and attribute plane equations) rather than
+   loading its vertices per pixel would cut the per-pixel work most, but
+   changes the arithmetic, so the picture would no longer match the
+   software renderer bit for bit; specializing the shader per state is
+   the other lead.
 2. **Startup.** Opening the device still costs the first draw 0.5 to
    1.2 s of waiting, even started early.
 3. **Surfaces kept on the GPU across runs** (G4), instead of reading back
