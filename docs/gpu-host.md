@@ -143,9 +143,14 @@ compute shader instead of translating it to graphics pipelines:
    the combiner registers as variables picked by switches rather than an
    array (0.12 s), and the input and output mappings as arithmetic
    rather than branches (0.05 s). Worse: the registers in workgroup
-   memory (2.55 s). Specializing the shader per state, so that a draw's
-   pipeline holds only the combiners and texture paths it uses, is what
-   is left; it means building shaders while the console runs. Timed per
+   memory (2.55 s). Specializing the shader per state pays little: the
+   boot draws with 27 states, and a shader with the commonest one's
+   combiners, fog and fragment tests made constant (no textures, three
+   combiner stages; 60% of the boot's pixels) cut the device's time from
+   1.41 to 1.30 s, and the CPU's wait by about 0.05 s. All states would
+   give perhaps 0.2 s of device time, for building shaders while the
+   console runs; not worth it while the device is not what the boot
+   waits for. Timed per
    submission, 170 draws of half a million pixels or more took 0.73 s:
    the costliest is a 1280×480 copy of the 1024×512 scene through four
    bilinear texture stages and six combiner stages, 17 ms each. Draws
