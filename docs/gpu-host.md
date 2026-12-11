@@ -133,10 +133,10 @@ compute shader instead of translating it to graphics pipelines:
    s before them), and the CPU waits 0.8 s for it. Specializing the
    shader per state is the next lead. Timed per submission, 170 draws of
    half a million pixels or more take 0.73 s of it: the costliest is a
-   1280×480 copy of the 1024×512 scene through four bilinear texture
+   1280Ã—480 copy of the 1024Ã—512 scene through four bilinear texture
    stages and six combiner stages, 17 ms each (28 ns a pixel); without
    sampling, the device is busy 1.26 s. Draws with many overlapping
-   triangles over the whole 1024×512 surface take about 10 ms. Tried
+   triangles over the whole 1024Ã—512 surface take about 10 ms. Tried
    without gain: dispatching only the tiles a triangle touches (few are
    empty), fewer barriers in a submission, and swizzling by bit spreading
    rather than a loop.
@@ -144,9 +144,12 @@ compute shader instead of translating it to graphics pipelines:
    1.2 s of waiting, even started early.
 3. **Surfaces kept on the GPU across runs** (G4), instead of reading back
    at the end of each push buffer run, with page tracking of CPU access.
-4. **The CPU's share of drawing.** Submitting a draw costs the driver
-   about 37 µs (0.2 s for the boot); batching draws into fewer
-   submissions would save most of it. The vertex program interpreter
+4. **The CPU's share of drawing.** Draws go to the device in batches of
+   up to 16, sent early whenever the device is idle: 5,448 draws in about
+   730 submissions, and the CPU spends 0.08 s submitting rather than 0.42
+   s. The run is no faster on the laptop, as the GPU is what the
+   read-backs wait for: the CPU's saving became waiting there (0.85 s).
+   It will show once the shader is faster. The vertex program interpreter
    takes about 0.45 s (some 660,000 vertices at 700 ns). Transforming a
    draw's vertices on all cores, deferred until a method other than
    vertex data, gave nothing measurable: the boot's batches are a few
