@@ -363,7 +363,7 @@ pub(crate) struct Vulkan {
 unsafe impl Send for Vulkan {}
 
 /// Descriptor sets (and their buffers) one submission can use.
-const SETS_PER_SUBMIT: u32 = 64;
+pub(crate) const SETS_PER_SUBMIT: u32 = 64;
 const BUFFERS_PER_SET: u32 = 8;
 
 impl Vulkan {
@@ -811,6 +811,18 @@ impl Vulkan {
             }
         }
         Ok(())
+    }
+
+    /// Whether the last submission has finished (or there is none): the
+    /// device has nothing left to do.
+    pub(crate) fn is_idle(&self) -> Result<bool, Error> {
+        let slot = &self.slots[(self.next + IN_FLIGHT - 1) % IN_FLIGHT];
+        if !slot.in_flight {
+            return Ok(true);
+        }
+        // SAFETY: the fence belongs to the submission in this slot.
+        unsafe { self.shared.device.get_fence_status(slot.fence) }
+            .map_err(failed("vkGetFenceStatus"))
     }
 
     /// Waits for running submissions, oldest first, until none uses
