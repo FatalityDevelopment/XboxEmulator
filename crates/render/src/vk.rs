@@ -243,8 +243,10 @@ pub(crate) enum Step<'a> {
 
 /// Submissions that can run at once. Games wait on many small ones; the
 /// GPU finishes each long after it is submitted, so with few slots the CPU
-/// waits for a free one while the GPU is mostly idle.
-pub(crate) const IN_FLIGHT: usize = 16;
+/// waits for a free one while the GPU is mostly idle. Draws also come in
+/// bursts: with 64 rather than 16 the boot's CPU waited 0.3 s less for a
+/// slot (the GPU catches up between bursts).
+pub(crate) const IN_FLIGHT: usize = 64;
 
 /// What one submission needs: reused once its fence was waited for.
 struct Slot {
