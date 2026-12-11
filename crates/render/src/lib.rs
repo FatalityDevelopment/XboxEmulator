@@ -125,7 +125,7 @@ impl VulkanRaster {
     /// If there is no usable Vulkan device or the pipeline cannot be made.
     pub fn new(wanted: Option<&str>) -> Result<Self, Error> {
         let vulkan = Vulkan::new(wanted)?;
-        let pipeline = vulkan.pipeline(RASTER_SPIRV, 2, 4)?;
+        let pipeline = vulkan.pipeline(RASTER_SPIRV, 3, 4)?;
         Ok(Self {
             vulkan,
             pipeline,
@@ -323,7 +323,7 @@ impl VulkanRaster {
             self.copy.as_ref().expect("made by the draw"),
             self.job.as_ref().expect("made by the draw"),
         );
-        let buffers = [copy, job_buffer];
+        let buffers = [copy, job_buffer, copy];
         let mut steps = Vec::with_capacity(batch.draws.len() * 3);
         for (draw, firsts) in batch.draws.iter().zip(&firsts) {
             steps.push(Step::Copies {

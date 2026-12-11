@@ -20,6 +20,8 @@
 
 @group(0) @binding(0) var<storage, read_write> ram: array<atomic<u32>>;
 @group(0) @binding(1) var<storage, read> job: array<u32>;
+// RAM again, read-only (the same buffer).
+@group(0) @binding(2) var<storage, read> tex_ram: array<u32>;
 
 struct Immediates {
     // The first invocation this dispatch handles (64 per tile of 8×8
@@ -110,6 +112,24 @@ fn rd(a: u32, n: u32) -> u32 {
     var v = atomicLoad(&ram[i]) >> s;
     if s != 0u && s + n * 8u > 32u {
         v = v | (atomicLoad(&ram[i + 1u]) << (32u - s));
+    }
+    if n == 4u {
+        return v;
+    }
+    return v & ((1u << (n * 8u)) - 1u);
+}
+
+// As `rd`, through the read-only view of RAM, for textures and palettes:
+// plain loads, which the device may cache, where `ram`'s are atomic.
+// Earlier draws' writes are visible (submissions and dispatches are
+// separated by barriers); a draw sampling the surface it draws to sees
+// its own pixels in no particular order either way.
+fn rdt(a: u32, n: u32) -> u32 {
+    let i = a >> 2u;
+    let s = (a & 3u) * 8u;
+    var v = tex_ram[i] >> s;
+    if s != 0u && s + n * 8u > 32u {
+        v = v | (tex_ram[i + 1u] << (32u - s));
     }
     if n == 4u {
         return v;
@@ -481,11 +501,11 @@ fn dxt(base: u32, color: u32, w: u32, x: u32, y: u32) -> vec4<f32> {
     if color != 0x0Cu {
         colors = at + 8u;
     }
-    let c0 = rd(colors, 2u);
-    let c1 = rd(colors + 2u, 2u);
+    let c0 = rdt(colors, 2u);
+    let c1 = rdt(colors + 2u, 2u);
     let a = rgb565(c0);
     let b = rgb565(c1);
-    let index = (rd(colors + 4u, 4u) >> (2u * i)) & 3u;
+    let index = (rdt(colors + 4u, 4u) >> (2u * i)) & 3u;
     let punch = color == 0x0Cu && c0 <= c1;
     var rgb = vec3<f32>(0.0);
     var alpha = 0.0;
@@ -506,8 +526,8 @@ fn dxt(base: u32, color: u32, w: u32, x: u32, y: u32) -> vec4<f32> {
         alpha = 1.0;
     }
     if color == 0x0Eu {
-        let lo = rd(at, 4u);
-        let hi = rd(at + 4u, 4u);
+        let lo = rdt(at, 4u);
+        let hi = rdt(at + 4u, 4u);
         let shift = 4u * i;
         var bits = 0u;
         if shift < 32u {
@@ -517,13 +537,13 @@ fn dxt(base: u32, color: u32, w: u32, x: u32, y: u32) -> vec4<f32> {
         }
         alpha = ch(bits & 15u, 4u);
     } else if color == 0x0Fu {
-        let a0b = rd(at, 1u);
-        let a1b = rd(at + 1u, 1u);
+        let a0b = rdt(at, 1u);
+        let a1b = rdt(at + 1u, 1u);
         let a0 = f32(a0b) / 255.0;
         let a1 = f32(a1b) / 255.0;
         // 48 bits of 3-bit indices from byte 2.
-        let lo = rd(at + 2u, 4u);
-        let hi = rd(at + 6u, 2u);
+        let lo = rdt(at + 2u, 4u);
+        let hi = rdt(at + 6u, 2u);
         let shift = 3u * i;
         var k = 0u;
         if shift + 3u <= 32u {
@@ -621,7 +641,7 @@ fn raw_texel(u: u32, at: vec4<u32>, h: u32) -> vec2<u32> {
     if !in_ram(a, lay.y) {
         return vec2<u32>(0u, 1u);
     }
-    return vec2<u32>(rd(a, lay.y), 0u);
+    return vec2<u32>(rdt(a, lay.y), 0u);
 }
 
 fn texel(u: u32, face: u32, level: u32, x: i32, y: i32) -> vec4<f32> {
@@ -644,7 +664,7 @@ fn texel(u: u32, face: u32, level: u32, x: i32, y: i32) -> vec4<f32> {
         if !in_ram(pal, 4u) {
             return vec4<f32>(0.0);
         }
-        return decode_texel(0x06u, rd(pal, 4u));
+        return decode_texel(0x06u, rdt(pal, 4u));
     }
     return decode_texel(color, raw.x);
 }
@@ -921,51 +941,136 @@ fn argb(v: u32) -> vec4<f32> {
         f32((v >> 24u) & 0xFFu)) / 255.0;
 }
 
+// An input mapping as clamp(x, lo, hi) * scale + bias: (lo, hi, scale,
+// bias), with no branch on the mapping. The unsigned identity and invert
+// clamp to 0–1, the expansions and half-bias ones only below 0, the signed
+// identity and negation not at all. Each scale is ±1 or ±2, so the product
+// is exact and a fused multiply-add rounds as the separate operations do.
+fn mapping_of(m: u32) -> vec4<f32> {
+    let inf = bitcast<f32>(0x7F800000u);
+    let lo = select(0.0, -inf, m >= 6u);
+    let hi = select(inf, 1.0, m <= 1u);
+    var scale = select(1.0, 2.0, m == 2u || m == 3u);
+    scale = select(scale, -scale, (m & 1u) != 0u);
+    var bias = 0.0;
+    switch m {
+        case 1u, 3u: { bias = 1.0; }
+        case 2u: { bias = -1.0; }
+        case 4u: { bias = -0.5; }
+        case 5u: { bias = 0.5; }
+        default: {}
+    }
+    return vec4<f32>(lo, hi, scale, bias);
+}
+
 fn map_input(mapping: u32, x: f32) -> f32 {
-    let u = max(x, 0.0);
-    switch mapping {
-        case 0u: { return min(u, 1.0); }
-        case 1u: { return 1.0 - clamp(x, 0.0, 1.0); }
-        case 2u: { return 2.0 * u - 1.0; }
-        case 3u: { return -2.0 * u + 1.0; }
-        case 4u: { return u - 0.5; }
-        case 5u: { return -u + 0.5; }
-        case 6u: { return x; }
-        default: { return -x; }
+    let k = mapping_of(mapping);
+    return clamp(x, k.x, k.y) * k.z + k.w;
+}
+
+fn map3(mapping: u32, x: vec3<f32>) -> vec3<f32> {
+    let k = mapping_of(mapping);
+    return clamp(x, vec3<f32>(k.x), vec3<f32>(k.y)) * k.z + k.w;
+}
+
+// The output mapping as (x + bias) * scale, then clamped to -1–1: the
+// scales are powers of two, so this is exact.
+fn op_of(w: u32) -> vec2<f32> {
+    switch (w >> 15u) & 7u {
+        case 1u: { return vec2<f32>(-0.5, 1.0); }
+        case 2u: { return vec2<f32>(0.0, 2.0); }
+        case 3u: { return vec2<f32>(-0.5, 2.0); }
+        case 4u: { return vec2<f32>(0.0, 4.0); }
+        case 6u: { return vec2<f32>(0.0, 0.5); }
+        default: { return vec2<f32>(0.0, 1.0); }
     }
 }
 
 fn op(w: u32, x: f32) -> f32 {
-    var v = x;
-    switch (w >> 15u) & 7u {
-        case 1u: { v = x - 0.5; }
-        case 2u: { v = x * 2.0; }
-        case 3u: { v = (x - 0.5) * 2.0; }
-        case 4u: { v = x * 4.0; }
-        case 6u: { v = x / 2.0; }
-        default: {}
-    }
-    return clamp(v, -1.0, 1.0);
+    let k = op_of(w);
+    return clamp((x + k.x) * k.y, -1.0, 1.0);
 }
 
 fn op3(w: u32, x: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(op(w, x.x), op(w, x.y), op(w, x.z));
+    let k = op_of(w);
+    return clamp((x + k.x) * k.y, vec3<f32>(-1.0), vec3<f32>(1.0));
 }
 
-var<private> regs: array<vec4<f32>, 16>;
+// The combiners' registers, as variables rather than an array: their
+// numbers come from the job, and an array indexed by them lived in local
+// memory (the device was busy 0.12 s longer over the boot). The numbers
+// are the same for every pixel, so the switches below do not diverge.
+var<private> r0: vec4<f32>;
+var<private> r1: vec4<f32>;
+var<private> r2: vec4<f32>;
+var<private> r3: vec4<f32>;
+var<private> r4: vec4<f32>;
+var<private> r5: vec4<f32>;
+var<private> r6: vec4<f32>;
+var<private> r7: vec4<f32>;
+var<private> r8: vec4<f32>;
+var<private> r9: vec4<f32>;
+var<private> r10: vec4<f32>;
+var<private> r11: vec4<f32>;
+var<private> r12: vec4<f32>;
+var<private> r13: vec4<f32>;
+var<private> r14: vec4<f32>;
+var<private> r15: vec4<f32>;
+
+fn reg(i: u32) -> vec4<f32> {
+    switch i {
+        case 0u: { return r0; }
+        case 1u: { return r1; }
+        case 2u: { return r2; }
+        case 3u: { return r3; }
+        case 4u: { return r4; }
+        case 5u: { return r5; }
+        case 6u: { return r6; }
+        case 7u: { return r7; }
+        case 8u: { return r8; }
+        case 9u: { return r9; }
+        case 10u: { return r10; }
+        case 11u: { return r11; }
+        case 12u: { return r12; }
+        case 13u: { return r13; }
+        case 14u: { return r14; }
+        default: { return r15; }
+    }
+}
+
+fn set_reg(i: u32, v: vec4<f32>) {
+    switch i {
+        case 0u: { r0 = v; }
+        case 1u: { r1 = v; }
+        case 2u: { r2 = v; }
+        case 3u: { r3 = v; }
+        case 4u: { r4 = v; }
+        case 5u: { r5 = v; }
+        case 6u: { r6 = v; }
+        case 7u: { r7 = v; }
+        case 8u: { r8 = v; }
+        case 9u: { r9 = v; }
+        case 10u: { r10 = v; }
+        case 11u: { r11 = v; }
+        case 12u: { r12 = v; }
+        case 13u: { r13 = v; }
+        case 14u: { r14 = v; }
+        default: { r15 = v; }
+    }
+}
+
 
 fn rgb_input(b: u32) -> vec3<f32> {
-    let r = regs[b & 0xFu];
+    let r = reg(b & 0xFu);
     var v = r.rgb;
     if (b & 0x10u) != 0u {
         v = vec3<f32>(r.a);
     }
-    let m = b >> 5u;
-    return vec3<f32>(map_input(m, v.x), map_input(m, v.y), map_input(m, v.z));
+    return map3(b >> 5u, v);
 }
 
 fn alpha_input(b: u32) -> f32 {
-    let r = regs[b & 0xFu];
+    let r = reg(b & 0xFu);
     var v = r.b;
     if (b & 0x10u) != 0u {
         v = r.a;
@@ -974,7 +1079,7 @@ fn alpha_input(b: u32) -> f32 {
 }
 
 fn mux_cd() -> bool {
-    let a = regs[12u].a;
+    let a = r12.a;
     if (c_control() & 0x100u) != 0u {
         return a >= 0.5;
     }
@@ -989,7 +1094,7 @@ fn product(x: vec3<f32>, y: vec3<f32>, dot_: bool) -> vec3<f32> {
 }
 
 fn final_read(b: u32) -> vec4<f32> {
-    let r = clamp(regs[b & 0xFu], vec4<f32>(0.0), vec4<f32>(1.0));
+    let r = clamp(reg(b & 0xFu), vec4<f32>(0.0), vec4<f32>(1.0));
     var v = r;
     if (b & 0x10u) != 0u {
         v = vec4<f32>(r.a);
@@ -1002,17 +1107,22 @@ fn final_read(b: u32) -> vec4<f32> {
 
 fn combine(primary: vec4<f32>, secondary: vec4<f32>, textures: array<vec4<f32>, 4>, fog: f32)
     -> vec4<f32> {
-    for (var i = 0u; i < 16u; i++) {
-        regs[i] = vec4<f32>(0.0);
-    }
-    regs[3u] = argb(fog_word());
-    regs[3u].a = fog;
-    regs[4u] = primary;
-    regs[5u] = secondary;
-    for (var u = 0u; u < 4u; u++) {
-        regs[8u + u] = textures[u];
-    }
-    regs[12u].a = textures[0].a;
+    r0 = vec4<f32>(0.0);
+    r1 = vec4<f32>(0.0);
+    r2 = vec4<f32>(0.0);
+    r3 = vec4<f32>(argb(fog_word()).rgb, fog);
+    r4 = primary;
+    r5 = secondary;
+    r6 = vec4<f32>(0.0);
+    r7 = vec4<f32>(0.0);
+    r8 = textures[0];
+    r9 = textures[1];
+    r10 = textures[2];
+    r11 = textures[3];
+    r12 = vec4<f32>(0.0, 0.0, 0.0, textures[0].a);
+    r13 = vec4<f32>(0.0);
+    r14 = vec4<f32>(0.0);
+    r15 = vec4<f32>(0.0);
     let control = c_control();
     let count = clamp(control & 0xFFu, 1u, 8u);
     for (var s = 0u; s < count; s++) {
@@ -1024,8 +1134,8 @@ fn combine(primary: vec4<f32>, secondary: vec4<f32>, textures: array<vec4<f32>, 
         if (control & 0x10000u) != 0u {
             f1 = s;
         }
-        regs[1u] = argb(factor0(f0));
-        regs[2u] = argb(factor1(f1));
+        r1 = argb(factor0(f0));
+        r2 = argb(factor1(f1));
         let mux = mux_cd();
         let ci = color_in(s);
         let co = color_out(s);
@@ -1056,32 +1166,34 @@ fn combine(primary: vec4<f32>, secondary: vec4<f32>, textures: array<vec4<f32>, 
         let cd_dst = co & 0xFu;
         let ab_dst = (co >> 4u) & 0xFu;
         if ab_dst != 0u {
-            regs[ab_dst] = vec4<f32>(ab, regs[ab_dst].a);
+            var v = vec4<f32>(ab, reg(ab_dst).a);
             if (co & 0x80000u) != 0u {
-                regs[ab_dst].a = ab.z;
+                v.a = ab.z;
             }
+            set_reg(ab_dst, v);
         }
         if cd_dst != 0u {
-            regs[cd_dst] = vec4<f32>(cd, regs[cd_dst].a);
+            var v = vec4<f32>(cd, reg(cd_dst).a);
             if (co & 0x40000u) != 0u {
-                regs[cd_dst].a = cd.z;
+                v.a = cd.z;
             }
+            set_reg(cd_dst, v);
         }
         let sum_dst = (co >> 8u) & 0xFu;
         if sum_dst != 0u {
-            regs[sum_dst] = vec4<f32>(sum, regs[sum_dst].a);
+            set_reg(sum_dst, vec4<f32>(sum, reg(sum_dst).a));
         }
         let d1 = (ao >> 4u) & 0xFu;
         if d1 != 0u {
-            regs[d1].a = a_ab;
+            set_reg(d1, vec4<f32>(reg(d1).rgb, a_ab));
         }
         let d2 = ao & 0xFu;
         if d2 != 0u {
-            regs[d2].a = a_cd;
+            set_reg(d2, vec4<f32>(reg(d2).rgb, a_cd));
         }
         let d3 = (ao >> 8u) & 0xFu;
         if d3 != 0u {
-            regs[d3].a = a_sum;
+            set_reg(d3, vec4<f32>(reg(d3).rgb, a_sum));
         }
     }
     // The final combiner.
@@ -1089,21 +1201,21 @@ fn combine(primary: vec4<f32>, secondary: vec4<f32>, textures: array<vec4<f32>, 
     let f1w = final1();
     let e = final_read((f1w >> 24u) & 0xFFu);
     let f = final_read((f1w >> 16u) & 0xFFu);
-    regs[15u] = e * f;
+    r15 = e * f;
     let flags = f1w & 0xFFu;
-    var v1 = regs[5u];
-    var r0 = regs[12u];
+    var v1 = r5;
+    var rr0 = r12;
     if (flags & 0x40u) != 0u {
         v1 = vec4<f32>(1.0) - v1;
     }
     if (flags & 0x20u) != 0u {
-        r0 = vec4<f32>(1.0) - r0;
+        rr0 = vec4<f32>(1.0) - rr0;
     }
-    var sum = v1 + r0;
+    var sum = v1 + rr0;
     if (flags & 0x80u) != 0u {
         sum = clamp(sum, vec4<f32>(0.0), vec4<f32>(1.0));
     }
-    regs[14u] = sum;
+    r14 = sum;
     let a = final_read((f0w >> 24u) & 0xFFu);
     let b = final_read((f0w >> 16u) & 0xFFu);
     let c = final_read((f0w >> 8u) & 0xFFu);

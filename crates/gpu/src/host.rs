@@ -28,9 +28,9 @@
 //! triangles near it: a draw's pixels each tested every triangle before,
 //! about five times the work of the boot's draws.
 
-/// The SPIR-V of the pixel pipeline (`shaders/draw.wgsl`): one storage
-/// buffer of RAM, one of the job, and 4 bytes of push constants (the
-/// first pixel of the dispatch).
+/// The SPIR-V of the pixel pipeline (`shaders/draw.wgsl`): three storage
+/// buffers (RAM, the job, and RAM again, read only, for texture reads) and
+/// 4 bytes of push constants (the first pixel of the dispatch).
 pub const RASTER_SPIRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv"));
 
 /// Invocations per workgroup of the shader: one per pixel of a tile.
