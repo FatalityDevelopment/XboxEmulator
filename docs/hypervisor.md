@@ -33,10 +33,12 @@ uses the interpreter). It is on by default where the host offers it
   the emulator does the access on the machine's bus.
 - **Time.** The console's time advances by the host time the guest
   actually runs, at 733.33 MHz; it stands still while an exit is handled,
-  as it does while the interpreter runs a device access. What entering
-  and leaving the partition costs (10 to 30 µs a round trip, a running
-  average) is not the guest's: each exit is charged half a microsecond,
-  about a real PCI register access. (Charged in full, it made the
+  as it does while the interpreter runs a device access. A run the alarm
+  ended is charged the slice it was given; one an exit ended, its time
+  less what entering and leaving the partition costs (10 to 30 µs a round
+  trip, a running average), at most 20 µs, plus half a microsecond, about
+  a real PCI register access: the host's noise (another thread on the
+  core, a hot laptop's clock) never reaches the guest's time. (Charged in full, it made the
   kernel's GPU interrupt work, which polls the GPU's registers hundreds
   of times, run past the next vblank, and the dashboard lost most of its
   frames.) A thread cancels the run at the next device deadline (the
@@ -81,6 +83,15 @@ uses the interpreter). It is on by default where the host offers it
 
 VT-x refuses an unusable task register in protected mode, which is what TR
 is until the kernel loads one; a busy 32-bit TSS stands in until then.
+
+- **Answers that came too soon.** Devices answer in the same exit as
+  the access that asked, and the interrupt is injected before the guest
+  runs another instruction. The APU reported a stopped voice that way,
+  while DirectSound marks the voice as stopping only after sending the
+  command: its interrupt found nothing to clear, DirectSound then waited
+  for ever at raised IRQL, the NV2A's deferred work never ran and the
+  dashboard froze after a few frames, in one run out of three. The voice
+  processor now reports stops at its next frame, as the hardware does.
 
 ## Speed
 

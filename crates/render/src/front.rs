@@ -258,14 +258,15 @@ impl Front {
         }
         self.track(ram);
         let surfaces = surface_ranges(&job.words);
+        let writes = spans(&job.writes);
         let ranges = job
             .reads
             .iter()
-            .chain(&job.writes)
+            .chain(&writes)
             .map(|&(a, n)| (u64::from(a), u64::from(n)))
             .chain(surfaces);
         let uploads = self.changed(ranges, ram);
-        self.note_writes(&job.writes);
+        self.note_writes(&writes);
         self.draws += 1;
         let len = ram.len();
         self.queue(Request::Draw(job, uploads, len))
@@ -279,9 +280,10 @@ impl Front {
         }
         self.track(ram);
         let surfaces = surface_ranges(&job.words);
-        let ranges = job.writes.iter().map(|&(a, n)| (u64::from(a), u64::from(n))).chain(surfaces);
+        let writes = spans(&job.writes);
+        let ranges = writes.iter().map(|&(a, n)| (u64::from(a), u64::from(n))).chain(surfaces);
         let uploads = self.changed(ranges, ram);
-        self.note_writes(&job.writes);
+        self.note_writes(&writes);
         let len = ram.len();
         self.queue(Request::Clear(job, uploads, len))
     }
@@ -328,6 +330,25 @@ impl Front {
             _ => String::new(),
         }
     }
+}
+
+/// A draw's writes (often a range a row) as spans: ranges less than 64 KiB
+/// apart join, with what lies between (its pages are compared and uploaded
+/// as the draw's, so reading the span back brings nothing stale).
+fn spans(writes: &[(u32, u32)]) -> Vec<(u32, u32)> {
+    let mut sorted = writes.to_vec();
+    sorted.sort_unstable();
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for (a, n) in sorted {
+        let end = a.saturating_add(n);
+        match out.last_mut() {
+            Some((b, m)) if a <= b.saturating_add(*m).saturating_add(0x1_0000) => {
+                *m = end.max(*b + *m) - *b;
+            }
+            _ => out.push((a, n)),
+        }
+    }
+    out
 }
 
 /// `(a, n)` clipped to RAM of `len` bytes.

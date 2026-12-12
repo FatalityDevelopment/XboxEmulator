@@ -4,9 +4,12 @@
 //! Voices are 0x80-byte structures at `VPVADDR + handle * 0x80` in system
 //! RAM. The methods configure the current voice (`SET_CURRENT_VOICE`),
 //! link voices into the 2D, 3D and multipass lists and turn them on, off
-//! and pause them. Turning a voice off clears its active bit, writes a
-//! "done" notifier at `FENADDR` and raises the voice and notify
-//! interrupts. When the driver has enabled it (FETFORCE1 bit 15), the
+//! and pause them. Turning a voice off clears its active bit; at the voice
+//! processor's next frame, as on the hardware, its "done" notifier is
+//! written at `FENADDR` and the voice and notify interrupts are raised.
+//! (Doing that within the method raced the drivers: DirectSound marks the
+//! voice as stopping after sending the method, so an interrupt delivered
+//! at once found nothing to clear, and the driver then waited for ever.) When the driver has enabled it (FETFORCE1 bit 15), the
 //! voice processor then tells the front end the voice is idle: the front
 //! end traps with the internal method SE2FE_IDLE_VOICE (0x8000) and the
 //! voice in FEDECMETH/FEDECPARAM, and raises the trap interrupt; the
@@ -139,6 +142,8 @@ pub(crate) struct FrontEnd<'a> {
     pub(crate) ram: &'a mut [u8],
     /// Idle voices waiting to be reported to the front end.
     pub(crate) idle: &'a mut std::collections::VecDeque<u32>,
+    /// Voices turned off, to be reported at the next frame.
+    pub(crate) stopping: &'a mut std::collections::VecDeque<u32>,
 }
 
 impl FrontEnd<'_> {
@@ -234,20 +239,30 @@ impl FrontEnd<'_> {
         );
     }
 
-    /// Stops a voice: inactive, its notifier done, the voice and notify
-    /// interrupts raised. It stays in its list (skipped while inactive).
+    /// Stops a voice: inactive now (it stays in its list, skipped), the
+    /// rest at the next frame ([`FrontEnd::finish_stops`]).
     fn voice_off(&mut self, voice: u32) {
         self.update(voice, field::PAR_STATE, state::ACTIVE, 0);
-        // A streamed voice has two notifiers (buffers A and B); until
-        // streams are played, the first is the one that completes.
-        let notifier = self.reg(reg::FENADDR) + 16 * (2 + 4 * voice) + 15;
-        if let Some(b) = self.ram.get_mut(notifier as usize) {
-            *b = NOTIFY_DONE;
-        }
-        let ists = self.reg(reg::ISTS) | ists::FE_VOICE | ists::FE_NOTIFY;
-        self.set_reg(reg::ISTS, ists);
-        if self.reg(reg::FETFORCE1) & (1 << 15) != 0 {
-            self.idle.push_back(voice);
+        self.stopping.push_back(voice);
+    }
+
+    /// The voice processor's frame reports the voices turned off since the
+    /// last: each one's notifier done, the voice and notify interrupts
+    /// raised, and (when the driver asked) the idle voice queued for the
+    /// front end.
+    pub(crate) fn finish_stops(&mut self) {
+        while let Some(voice) = self.stopping.pop_front() {
+            // A streamed voice has two notifiers (buffers A and B); until
+            // streams are played, the first is the one that completes.
+            let notifier = self.reg(reg::FENADDR) + 16 * (2 + 4 * voice) + 15;
+            if let Some(b) = self.ram.get_mut(notifier as usize) {
+                *b = NOTIFY_DONE;
+            }
+            let ists = self.reg(reg::ISTS) | ists::FE_VOICE | ists::FE_NOTIFY;
+            self.set_reg(reg::ISTS, ists);
+            if self.reg(reg::FETFORCE1) & (1 << 15) != 0 {
+                self.idle.push_back(voice);
+            }
         }
     }
 
@@ -279,12 +294,14 @@ mod tests {
         u32::from_le_bytes([ram[at], ram[at + 1], ram[at + 2], ram[at + 3]])
     }
 
+    type Queue = std::collections::VecDeque<u32>;
+
     fn front_end<'a>(
         regs: &'a mut [u32],
         ram: &'a mut [u8],
-        idle: &'a mut std::collections::VecDeque<u32>,
+        (idle, stopping): (&'a mut Queue, &'a mut Queue),
     ) -> FrontEnd<'a> {
-        FrontEnd { regs, ram, idle }
+        FrontEnd { regs, ram, idle, stopping }
     }
 
     fn setup() -> (Vec<u32>, Vec<u8>) {
@@ -300,8 +317,8 @@ mod tests {
     #[test]
     fn configures_links_and_stops_voices() {
         let (mut regs, mut ram) = setup();
-        let mut idle = std::collections::VecDeque::new();
-        let mut fe = front_end(&mut regs, &mut ram, &mut idle);
+        let (mut idle, mut stopping) = (Queue::new(), Queue::new());
+        let mut fe = front_end(&mut regs, &mut ram, (&mut idle, &mut stopping));
         fe.method(0x2F8, 3); // current voice 3
         fe.method(0x304, 0x5200_E0E6); // CFG_FMT
         fe.method(0x37C, 0x1234_5678); // pitch only
@@ -317,19 +334,22 @@ mod tests {
         assert_eq!(regs[(reg::TOP_2D / 4) as usize], 5);
         assert_eq!(word(&ram, voice(3, 0x54)), 0x5020_0000, "active, envelopes from VOICE_ON");
 
-        let mut idle = std::collections::VecDeque::new();
-        let mut fe = front_end(&mut regs, &mut ram, &mut idle);
+        let (mut idle, mut stopping) = (Queue::new(), Queue::new());
+        let mut fe = front_end(&mut regs, &mut ram, (&mut idle, &mut stopping));
         fe.method(0x128, 3);
-        assert_eq!(word(&ram, voice(3, 0x54)) & (1 << 21), 0, "inactive");
-        assert_eq!(ram[(NOTIFIERS + 16 * (2 + 4 * 3) + 15) as usize], 1, "its notifier done");
+        let notifier = (NOTIFIERS + 16 * (2 + 4 * 3) + 15) as usize;
+        assert_eq!(word(fe.ram, voice(3, 0x54)) & (1 << 21), 0, "inactive");
+        assert_eq!(fe.ram[notifier], 0, "reported at the next frame, not during the method");
+        fe.finish_stops(); // the frame
+        assert_eq!(ram[notifier], 1, "its notifier done");
         assert_eq!(regs[(reg::ISTS / 4) as usize] & 0x60, 0x60, "voice and notify interrupts");
     }
 
     #[test]
     fn pause_and_release() {
         let (mut regs, mut ram) = setup();
-        let mut idle = std::collections::VecDeque::new();
-        let mut fe = front_end(&mut regs, &mut ram, &mut idle);
+        let (mut idle, mut stopping) = (Queue::new(), Queue::new());
+        let mut fe = front_end(&mut regs, &mut ram, (&mut idle, &mut stopping));
         fe.method(0x120, 0x1_FFFF);
         fe.method(0x124, 7);
         fe.method(0x140, 7 | 1 << 18);
@@ -345,22 +365,24 @@ mod tests {
     fn idle_voices_trap_the_front_end_one_at_a_time() {
         let (mut regs, mut ram) = setup();
         regs[(reg::FETFORCE1 / 4) as usize] = 1 << 15;
-        let mut idle = std::collections::VecDeque::new();
-        let mut fe = front_end(&mut regs, &mut ram, &mut idle);
+        let (mut idle, mut stopping) = (Queue::new(), Queue::new());
+        let mut fe = front_end(&mut regs, &mut ram, (&mut idle, &mut stopping));
         fe.method(0x128, 4);
         fe.method(0x128, 9);
         assert_eq!(regs[(reg::FECTL / 4) as usize], 0, "not during the method");
-        front_end(&mut regs, &mut ram, &mut idle).trap_idle_voice(); // a frame
+        // A frame reports the stops, the next traps on the first idle voice.
+        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).finish_stops();
+        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).trap_idle_voice();
         assert_eq!(regs[(reg::FEDECMETH / 4) as usize], 0x8000);
         assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 4);
         assert_eq!(regs[(reg::FECTL / 4) as usize] & 0xFE0, 0xFE0, "trapped, reason: requested");
         assert_ne!(regs[(reg::ISTS / 4) as usize] & 0x10, 0, "the trap interrupt");
         // The driver sets the front end running again: the next voice.
         regs[(reg::FECTL / 4) as usize] = 0;
-        front_end(&mut regs, &mut ram, &mut idle).trap_idle_voice();
+        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).trap_idle_voice();
         assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 9);
         regs[(reg::FECTL / 4) as usize] = 0;
-        front_end(&mut regs, &mut ram, &mut idle).trap_idle_voice();
+        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).trap_idle_voice();
         assert_eq!(regs[(reg::FECTL / 4) as usize], 0, "nothing left");
     }
 }
