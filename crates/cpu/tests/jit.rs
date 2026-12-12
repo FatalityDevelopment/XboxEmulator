@@ -905,6 +905,29 @@ fn the_code_segment_limit_is_kept() {
     assert_eq!(pair.jit.cpu.reg(reg::EBX), 0x1102);
 }
 
+#[test]
+fn code_is_compiled_on_its_third_visit() {
+    let code: &[u8] = &[
+        0xB8, 1, 0, 0, 0, // mov eax, 1
+        0xBB, 2, 0, 0, 0, // mov ebx, 2
+        0xB9, 10, 0, 0, 0, // mov ecx, 10
+        0x01, 0xD8, // top: add eax, ebx
+        0x49, // dec ecx
+        0x75, 0xFB, // jnz top
+        0xF4, // hlt
+    ];
+    let mut pair = Pair::new(&[code], |_, _| {});
+    pair.run(40, 40);
+    assert!(pair.jit.cpu.is_halted());
+    assert_eq!(pair.jit.cpu.reg(reg::EAX), 21);
+    // The straight code before the loop and the HLT after it ran once, in
+    // the interpreter, and so did the loop's first two iterations: the
+    // other seven ran in its block.
+    let stats = pair.jit.cpu.jit_stats().unwrap();
+    assert_eq!(stats.compiled, 1, "{stats:?}");
+    assert_eq!(stats.instructions, 7 * 3, "{stats:?}");
+}
+
 /// One machine with the JIT and spin skipping on.
 fn skipping(program: &[&[u8]], setup: impl Fn(&mut Cpu, &mut JitBus)) -> Machine {
     let (mut cpu, bus) = pm(program);

@@ -122,6 +122,14 @@ pub(crate) mod helper {
 const MAX_INSNS: usize = 64;
 /// Bytes of host code before the arena is emptied and filled again.
 const ARENA_BYTES: usize = 64 << 20;
+/// Times the dispatch loop reaches an address before the code there is
+/// compiled: until then the interpreter runs it. A third of the boot's
+/// blocks run once and a tenth two or three times, and compiling one costs
+/// about 40 µs, the time to interpret a thousand instructions.
+const COMPILE_AFTER: u8 = 2;
+/// The most instructions the interpreter runs for an address not compiled
+/// yet: a block's worth.
+const COLD_RUN: u64 = MAX_INSNS as u64;
 /// Entries of the lookup cache.
 const LOOKUP: usize = 1 << 12;
 /// `EXEC` entries per arena.
@@ -313,6 +321,12 @@ pub(crate) struct Jit {
     /// What the dispatch table's entries were registered under (see
     /// [`DispatchKey`]).
     dispatch_key: Option<DispatchKey>,
+    /// Times the dispatch loop met each address with no block, until
+    /// [`COMPILE_AFTER`].
+    visits: HashMap<(u32, u32), u8>,
+    /// The dispatch loop left an address to the interpreter: it runs up
+    /// to a block's worth of instructions there.
+    cold: bool,
 }
 
 /// What a block found in the dispatch table relies on beyond what blocks
@@ -392,6 +406,8 @@ impl Jit {
             ram_len: 0,
             spin: None,
             dispatch_key: None,
+            visits: HashMap::new(),
+            cold: false,
         })
     }
 
@@ -406,6 +422,7 @@ impl Jit {
         self.code.fill(false);
         self.execs.clear();
         self.stale.clear();
+        self.visits.clear();
     }
 
     fn slot(phys: u32, eip: u32) -> usize {
@@ -1192,9 +1209,11 @@ impl Cpu {
     /// instructions, stopping early where only the interpreter can go on
     /// (an instruction blocks do not compile, a device access, a fault
     /// delivered, an interrupt to take); where no block can run, steps the
-    /// interpreter once instead, as [`Cpu::step`]. Returns how many steps
-    /// that was (a faulting instruction counts, as in the interpreter).
-    /// With the JIT off, it is one [`Cpu::step`].
+    /// interpreter instead, as [`Cpu::step`]: once, or at code not
+    /// compiled yet up to the next jump (at most a block's worth, within
+    /// the budget). Returns how many steps that was (a faulting instruction
+    /// counts, as in the interpreter). With the JIT off, it is one
+    /// [`Cpu::step`].
     ///
     /// # Errors
     ///
@@ -1215,12 +1234,29 @@ impl Cpu {
         // The interpreter, watched while blocks exist (not `step`, so the
         // interpreter's own loop stays its only caller and keeps it
         // inline).
-        if self.jit.jit.is_some() {
-            self.step_watched(bus)?;
-        } else {
+        let Some(jit) = self.jit.jit.as_mut() else {
             self.step_inner(bus)?;
+            return Ok(1);
+        };
+        if !std::mem::take(&mut jit.cold) {
+            self.step_watched(bus)?;
+            return Ok(1);
         }
-        Ok(1)
+        // An address not compiled yet: the interpreter runs on to the next
+        // jump (an EIP outside the 15 bytes after the last), as a block
+        // would, so the addresses met in between are not visits. As in a
+        // block, devices are told the time, and a device access ends the
+        // run (the caller looks at interrupts).
+        let mut steps = 0;
+        while steps < budget.clamp(1, COLD_RUN) {
+            let eip = self.eip;
+            let device = self.step_watched_at(bus, Some(self.cycles))?;
+            steps += 1;
+            if device || self.halted || self.eip.wrapping_sub(eip).wrapping_sub(1) >= 15 {
+                break;
+            }
+        }
+        Ok(steps)
     }
 
     /// The blocks of [`Cpu::run_jit`]; 0 when none could run.
@@ -1334,6 +1370,18 @@ impl Cpu {
             let index = match jit.find(phys, eip, limit) {
                 Some(i) => i,
                 None => {
+                    // An address is counted once per visit: when blocks ran
+                    // first, at the next call, which starts with it.
+                    if done > 0 {
+                        break;
+                    }
+                    let visits = jit.visits.entry((phys, eip)).or_default();
+                    if *visits < COMPILE_AFTER {
+                        *visits += 1;
+                        jit.cold = true;
+                        break;
+                    }
+                    jit.visits.remove(&(phys, eip));
                     let ram = bus.ram().expect("checked above");
                     jit.compile(self, ram, phys, eip)
                 }
@@ -1406,7 +1454,7 @@ impl Cpu {
             match result & exit::KIND {
                 exit::NEXT => {
                     if let Some(link) = jit.arena.returned_link(result) {
-                        self.link(jit, bus, link, result as u32);
+                        self.link(jit, link, result as u32);
                     }
                     if self.jit.skip_idle {
                         done += self.skip_spin(jit, wrote, device, budget - done);
@@ -1461,28 +1509,19 @@ impl Cpu {
     }
 
     /// Links exit `link`, which leads to `eip` on its own block's page, to
-    /// the block there, compiling it if need be. The run may have left the
+    /// the block there, if one is compiled. The run may have left the
     /// page it started on (through the dispatch table), so the target is
     /// found by translating `eip` afresh.
-    fn link<B: Bus>(&mut self, jit: &mut Jit, bus: &mut B, link: LinkId, eip: u32) {
+    fn link(&mut self, jit: &mut Jit, link: LinkId, eip: u32) {
         let saved = std::mem::replace(&mut self.eip, eip);
         let target = self.code_phys().filter(|&p| (p as usize) + 0x1000 <= jit.ram_len);
         self.eip = saved;
         let Some(target_phys) = target else { return };
         let limit = self.segs[Seg::Cs as usize].limit;
-        let index = match jit.find(target_phys, eip, limit) {
-            Some(i) => i,
-            None => {
-                let epoch = jit.blocks.len();
-                let ram = bus.ram().expect("blocks run only on a bus with RAM");
-                let i = jit.compile(self, ram, target_phys, eip);
-                // Compiling may have emptied the arena, making `link` stale.
-                if jit.blocks.len() != epoch + 1 {
-                    return;
-                }
-                i
-            }
-        };
+        // A target not compiled yet is left to the dispatch loop, which
+        // compiles it once it is visited often enough; the exit is linked
+        // when taken after that.
+        let Some(index) = jit.find(target_phys, eip, limit) else { return };
         let target = &mut jit.blocks[index];
         if let Some(id) = target.id {
             jit.arena.link(link, id);
@@ -1515,12 +1554,24 @@ impl Cpu {
     /// writes to code.
     #[inline(never)]
     pub(crate) fn step_watched(&mut self, bus: &mut DynBus<'_>) -> Result<(), CpuError> {
-        let Some(mut jit) = self.jit.jit.take() else { return self.step_inner(bus) };
+        self.step_watched_at(bus, None).map(|_| ())
+    }
+
+    /// [`Cpu::step_watched`], telling the bus the time is `now` before a
+    /// device access; returns whether there was one.
+    fn step_watched_at(
+        &mut self,
+        bus: &mut DynBus<'_>,
+        now: Option<u64>,
+    ) -> Result<bool, CpuError> {
+        let Some(mut jit) = self.jit.jit.take() else {
+            return self.step_inner(bus).map(|()| false);
+        };
         jit.stats.interpreted += 1;
         let result = {
             let Jit { code, stale, ram_len, .. } = &mut *jit;
-            let mut w = Watch::new(bus, code, *ram_len, stale, None);
-            self.step_inner(&mut w)
+            let mut w = Watch::new(bus, code, *ram_len, stale, now);
+            self.step_inner(&mut w).map(|()| w.device)
         };
         jit.apply_stale();
         self.jit.jit = Some(jit);
