@@ -195,9 +195,11 @@ mod tests {
         apu.write32(0x2_0124, 2, &mut ram);
         assert!(!apu.irq());
         apu.write32(0x2_0128, 2, &mut ram);
-        assert!(!apu.irq(), "not during the method: at the next frame");
+        assert!(!apu.irq(), "not during the method");
         apu.frame(&mut ram);
-        assert!(apu.irq());
+        assert!(!apu.irq(), "nor at the end of the frame it was stopped in");
+        apu.frame(&mut ram);
+        assert!(apu.irq(), "a full frame later");
         assert_eq!(apu.read32(0x1000) & 0x41, 0x41, "voice event, and the summary bit");
         apu.write32(0x1000, 0xFFFF_FFFF, &mut ram);
         assert!(!apu.irq(), "acknowledged");
