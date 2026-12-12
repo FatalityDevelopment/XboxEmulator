@@ -79,6 +79,15 @@ pub(super) enum Form87 {
     Exchange { i: u8 },
     /// FST/FSTP ST(i).
     StoreReg { i: u8, pop: bool },
+    /// FCOM/FCOMP/FCOMPP: ST(0) against m32/m64 (`bytes`) or ST(i)
+    /// (`bytes` 0), into C3/C2/C0, popping `pops` times after.
+    Compare { bytes: usize, i: u8, pops: u8 },
+    /// FCHS, or FABS (`abs`).
+    Sign { abs: bool },
+    /// FLD1, or FLDZ (not `one`).
+    Constant { one: bool },
+    /// FNSTSW AX.
+    StatusAx,
 }
 
 impl Form87 {
@@ -91,6 +100,9 @@ impl Form87 {
                     return None;
                 }
                 Some(match (op, r) {
+                    (0xD8 | 0xDC, 2 | 3) => {
+                        Self::Compare { bytes: if op == 0xD8 { 4 } else { 8 }, i: 0, pops: r - 2 }
+                    }
                     (0xD9, 0) => Self::Load { bytes: 4 },
                     (0xDD, 0) => Self::Load { bytes: 8 },
                     (0xD9, 2 | 3) => Self::Store { bytes: 4, pop: r == 3 },
@@ -101,6 +113,11 @@ impl Form87 {
                 })
             }
             Form::Reg(i) => Some(match (op, r) {
+                (0xD8, 2 | 3) => Self::Compare { bytes: 0, i, pops: r - 2 },
+                (0xDE, 3) if i == 1 => Self::Compare { bytes: 0, i, pops: 2 },
+                (0xD9, 4) if i <= 1 => Self::Sign { abs: i == 1 },
+                (0xD9, 5) if i == 0 || i == 6 => Self::Constant { one: i == 0 },
+                (0xDF, 4) if i == 0 => Self::StatusAx,
                 (0xD8, _) => Self::ArithSt0 { i, arith: Arith::of(r)? },
                 (0xDC | 0xDE, _) => Self::ArithSti { i, arith: Arith::of_sti(r)?, pop: op == 0xDE },
                 (0xD9, 0) => Self::LoadReg { i },
@@ -119,6 +136,21 @@ impl Lower {
         let d = &insn.d;
         let eip = insn.eip;
         let (bail, done) = (self.label(), self.label());
+        if let Form87::StatusAx = form {
+            // No wait and no pointers: only CR0.EM/TS stop it.
+            self.push(Op::Load(X, slot::FPU_OK));
+            self.push(Op::JumpIfZero(X, bail));
+            self.push(Op::Load(R, slot::FPU_SW));
+            self.push(Op::Load(Y, slot::FPU_TOP));
+            self.push(Op::ShiftLeft(Y, 11));
+            self.push(Op::Or(R, Y));
+            self.write_reg(crate::decode::Size::Word, 0, R);
+            self.push(Op::Jump(done));
+            self.push(Op::Label(bail));
+            self.x87_fallback(id, eip);
+            self.push(Op::Label(done));
+            return;
+        }
         // The spin detection does not compare the x87 state: a loop that
         // changes it is not idle.
         self.stores = true;
@@ -211,6 +243,58 @@ impl Lower {
                 self.set_reg(LIN, R, Z);
                 self.clear_c1();
             }
+            Form87::Compare { bytes, i, pops } => {
+                if bytes > 0 {
+                    self.read_double(bytes, Z, bail);
+                } else {
+                    self.phys(LIN, i);
+                    self.require_full(LIN, bail);
+                    self.read_double_reg(LIN, Z, bail);
+                }
+                self.phys(A, 0);
+                self.require_full(A, bail);
+                self.read_double_reg(A, PHYS, bail);
+                self.order_key(PHYS, R);
+                self.order_key(Z, B);
+                // C0 for less, C3 for equal, C1 and C2 clear.
+                let unequal = self.label();
+                self.push(Op::Move(Y, R));
+                self.push(Op::SetLess(Y, B));
+                self.push(Op::ShiftLeft(Y, 8));
+                self.push(Op::Load(X, slot::FPU_SW));
+                self.push(Op::AndConst(X, !i32::from(sw::C0 | sw::C1 | sw::C2 | sw::C3)));
+                self.push(Op::Or(X, Y));
+                self.push(Op::Xor(R, B));
+                self.push(Op::JumpIfNotZero(R, unequal));
+                self.push(Op::Const(Y, u64::from(sw::C3)));
+                self.push(Op::Or(X, Y));
+                self.push(Op::Label(unequal));
+                self.push(Op::Store(slot::FPU_SW, X));
+                for _ in 0..pops {
+                    self.phys(A, 0);
+                    self.fpop(A);
+                }
+            }
+            Form87::Sign { abs } => {
+                self.phys(A, 0);
+                self.require_full(A, bail);
+                self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_SE, index: A });
+                if abs {
+                    self.push(Op::AndConst(Z, 0x7FFF));
+                } else {
+                    self.push(Op::Const(Y, 0x8000));
+                    self.push(Op::Xor(Z, Y));
+                }
+                self.push(Op::StoreIndexed { base: slot::FPU_SE, index: A, value: Z });
+                self.clear_c1();
+            }
+            Form87::Constant { one } => {
+                let (m, se) = if one { (1 << 63, 0x3FFF) } else { (0, 0) };
+                self.push(Op::Const(R, m));
+                self.push(Op::Const(Z, se));
+                self.fpush(R, Z, bail);
+            }
+            Form87::StatusAx => unreachable!("done above"),
             Form87::StoreReg { i, pop } => {
                 self.phys(A, 0);
                 self.require_full(A, bail);
@@ -262,6 +346,18 @@ impl Lower {
         self.push(Op::Store(slot::FLAG_OP, B));
         self.push(Op::Store(slot::FLAG_SIZE, R));
         self.push(Op::Store(slot::FLAG_AUX, LIN));
+    }
+
+    /// `key` = the double `f` (not a NaN) as a signed integer in the same
+    /// order, both zeros 0. Uses `X`.
+    fn order_key(&mut self, f: Temp, key: Temp) {
+        self.push(Op::Move(key, f));
+        self.push(Op::ShiftLeft(key, 1));
+        self.push(Op::ShiftRight(key, 1));
+        self.push(Op::Move(X, f));
+        self.push(Op::ShiftRightArithmetic(X, 63));
+        self.push(Op::Xor(key, X));
+        self.push(Op::Sub(key, X));
     }
 
     /// `t` = the physical register of ST(`i`).

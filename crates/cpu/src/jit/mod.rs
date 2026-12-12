@@ -1137,10 +1137,27 @@ impl<B: Bus> Ctx<'_, B> {
             );
             result
         } else {
+            // An x87 access to flat memory: its page goes in the fast TLB
+            // after it, as a block's own loads and stores put theirs, so
+            // the inline path finds it next time (pages only x87
+            // instructions touch would miss it for ever).
+            let x87_access = match (insn.d.kind, insn.d.rm) {
+                (Kind::X87(op), crate::decode::Form::Mem(m))
+                    if m.addr32 && matches!(m.seg, Seg::Ds | Seg::Es | Seg::Ss) =>
+                {
+                    let store = matches!(op, 0xD9 | 0xDD) && matches!(insn.d.reg, 2 | 3);
+                    Some((cpu.effective(&m), store))
+                }
+                _ => None,
+            };
             cpu.p = insn.d.p;
             cpu.ilen = insn.d.len;
             cpu.eip = insn.next();
-            cpu.run_decoded(&mut w, &insn.d)
+            let result = cpu.run_decoded(&mut w, &insn.d);
+            if let (Ok(()), Some((linear, store))) = (&result, x87_access) {
+                fill_fast(cpu, code, ram_len, linear, Size::Dword, store);
+            }
+            result
         };
         if fpu {
             // Whatever happened, the slots hold the CPU's x87 state again.
