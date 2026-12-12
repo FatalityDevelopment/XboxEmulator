@@ -139,6 +139,9 @@ const PGRAPH_INTR_ERROR: u32 = 1 << 20;
 /// CPU, a flip waiting for vblank, FIFO access turned off.
 #[derive(Debug, Clone, Default)]
 struct Traps {
+    /// Frames the 3D flip write counter counted (finished pictures; the
+    /// host's statistics, not saved).
+    flips: u64,
     nsource: u32,
     trapped_addr: u32,
     trapped_data: u32,
@@ -240,6 +243,11 @@ pub struct Nv2a {
     pgraph_intr: u32,
     pgraph_intr_en: u32,
     start: u32,
+    /// Pictures shown: vblanks at which the scan-out address had changed
+    /// since the last one (a game's frames, double-buffered), and that
+    /// address. The host's statistics, not saved.
+    presented: u64,
+    shown: u32,
     nvpll: u32,
     crtc_index: u8,
     crtc: [u8; 256],
@@ -279,6 +287,8 @@ impl Nv2a {
             pgraph_intr: 0,
             pgraph_intr_en: 0,
             start: 0,
+            presented: 0,
+            shown: 0,
             nvpll: NVPLL_RESET,
             crtc_index: 0,
             crtc: [0; 256],
@@ -348,6 +358,18 @@ impl Nv2a {
     /// The display's vblank: sets PCRTC's interrupt.
     pub fn vblank(&mut self) {
         self.pcrtc_intr |= 1;
+        if self.start != self.shown {
+            self.shown = self.start;
+            self.presented += 1;
+        }
+    }
+
+    /// Pictures finished so far: flips (the 3D flip write counter's
+    /// increments), or else vblanks at which the scan-out address had
+    /// changed.
+    #[must_use]
+    pub fn presented(&self) -> u64 {
+        self.traps.flips.max(self.presented)
     }
 
     /// Checks the PTIMER alarm at `now`; returns whether it fired.
@@ -693,7 +715,10 @@ impl Nv2a {
                 0x0120 if fifo.bound[sub].1 == KELVIN => traps.set_field(24, m.param),
                 0x0124 if fifo.bound[sub].1 == KELVIN => traps.set_field(20, m.param),
                 0x0128 if fifo.bound[sub].1 == KELVIN => traps.set_field(28, m.param),
-                0x012C if fifo.bound[sub].1 == KELVIN => traps.advance(20),
+                0x012C if fifo.bound[sub].1 == KELVIN => {
+                    traps.flips += 1;
+                    traps.advance(20);
+                }
                 // FLIP_STALL: wait until the read counter moves on.
                 0x0130 if fifo.bound[sub].1 == KELVIN => {
                     traps.waiting_for_flip = true;

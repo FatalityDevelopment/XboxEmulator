@@ -43,14 +43,15 @@ fn run() {
     );
     let mut ram = GuestMemory::new(0x10000);
     // At 0x1000: mov al, 0x42; out 0x80, al; mov [0x20000], al; cpuid; hlt.
-    ram.as_mut_slice()[0x1000..0x100C]
-        .copy_from_slice(&[0xB0, 0x42, 0xE6, 0x80, 0xA2, 0x00, 0x00, 0x0F, 0xA2, 0xF4, 0xF4, 0xF4]);
+    ram.as_mut_slice()[0x1000..0x100E].copy_from_slice(&[
+        0xB0, 0x42, 0xE6, 0x80, 0xA2, 0x00, 0x00, 0x0F, 0xA2, 0x0F, 0x31, 0xF4, 0xF4, 0xF4,
+    ]);
     partition.map(&ram, 0, true).expect("map");
     let mut state = partition.state().expect("state");
     state.segs[1] = xbox_hv::SegmentReg { base: 0, limit: 0xFFFF, selector: 0, attributes: 0x9B };
     state.eip = 0x1000;
     partition.set_state(&state).expect("set state");
-    for _ in 0..8 {
+    for _ in 0..10 {
         match partition.run() {
             Ok((exit, cx)) => {
                 println!("exit: {exit:?} at {:#x}", cx.rip());
@@ -58,6 +59,10 @@ fn run() {
                     Exit::Halt => break,
                     Exit::Io { .. } | Exit::Memory { .. } => {
                         println!("emulated: {:?}", partition.emulate(&cx, &mut Ports));
+                    }
+                    Exit::Rdtsc => {
+                        let next = cx.rip() + cx.instruction_length();
+                        partition.complete(next, &[(0, 0x1234), (2, 0)]).expect("rdtsc");
                     }
                     Exit::Cpuid { .. } => {
                         let next = cx.rip() + cx.instruction_length();

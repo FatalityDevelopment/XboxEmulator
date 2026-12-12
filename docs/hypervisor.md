@@ -33,12 +33,32 @@ uses the interpreter). It is on by default where the host offers it
   the emulator does the access on the machine's bus.
 - **Time.** The console's time advances by the host time the guest
   actually runs, at 733.33 MHz; it stands still while an exit is handled,
-  as it does while the interpreter runs a device access. A thread cancels
-  the run at the next device deadline (the PIT, vblank, APU frames). A
+  as it does while the interpreter runs a device access. What entering
+  and leaving the partition costs (10 to 30 µs a round trip, a running
+  average) is not the guest's: each exit is charged half a microsecond,
+  about a real PCI register access. (Charged in full, it made the
+  kernel's GPU interrupt work, which polls the GPU's registers hundreds
+  of times, run past the next vblank, and the dashboard lost most of its
+  frames.) A thread cancels the run at the next device deadline (the
+  PIT, vblank, APU frames); it spins while the guest runs, since sleeps
+  are only as precise as Windows' timer resolution (up to 15.6 ms). A
   halted guest skips to the next event.
+- **Idle.** The Xbox kernel never halts: its idle loop spins (`sti; nop;
+  nop; cli`, then looks for work), and the dashboard polls memory for
+  what its vblank interrupt will change. A run that reaches its deadline
+  with the registers as the last such run left them is such a wait, and
+  the time goes straight to the next event, as the JIT's idle skip does
+  (`--no-idle-skip` turns it off).
 - **Interrupts** from the PIC are injected when the guest can take them
-  (IF set, no interrupt shadow, or halted); otherwise the partition is
-  asked for an interrupt window.
+  (IF set, no interrupt shadow, or halted) and no injected one is still
+  waiting (overwriting it would lose it, with the PIC keeping it in
+  service); otherwise the partition is asked for an interrupt window.
+  The NV2A's and the APU's inputs are level triggered, as on the chipset:
+  an event raised while the line is already high would be lost on an
+  edge-triggered input, which the native guest's timing makes common.
+- **Caching.** The guest's MTRR writes exit to the CPU model, so the
+  processor's own MTRRs would stay off (everything uncached); they are
+  set to write-back for all memory.
 - **CPUID, RDMSR/WRMSR and RDTSC** exit and are answered by the CPU model:
   the Pentium III's CPUID, its MSRs, and a time stamp counter that follows
   the console's time.
@@ -58,9 +78,16 @@ is until the kernel loads one; a busy 32-bit TSS stands in until then.
 
 ## Speed
 
-The BIOS dashboard from the same save state, alternating runs on a
-6-core laptop (i7-8750H): the JIT 10.6–12.1 fps, the hypervisor
-16.7–23.3. The guest's own code is then about a tenth of the emulation
+Headless runs print vblanks a second and the pictures the game finished
+(`Nv2a::presented`: the 3D flip counter's increments): with idle skipping,
+vblanks alone say little about a game's frame rate. The window's title
+shows the pictures as its fps.
+
+
+The BIOS dashboard from the same save state, three emulated seconds, on a
+6-core laptop (i7-8750H): the JIT presents every frame at 11.5 real fps;
+the hypervisor 17–21 in most runs, though a run can still fall behind for
+a stretch (its GPU work late for the vblank). The guest's own code is then about a tenth of the emulation
 thread; the NV2A's command processing and the renderer are the rest. A
 cold boot to the boot animation runs at about 38 fps.
 

@@ -38,7 +38,10 @@ use crate::xbox::{CPU_HZ, Xbox};
 /// Where the NV2A's framebuffer aperture shows RAM.
 const APERTURE: u64 = 0xF000_0000;
 
-/// Cancels the partition's run at a deadline, from its own thread.
+/// Cancels the partition's run at a deadline, from its own thread. It
+/// spins while the guest runs (sleeps are only as precise as Windows' timer
+/// resolution, which can be 15.6 ms: a late cancel lets the guest run past
+/// several vblanks, which then reach it as one) and parks otherwise.
 struct Alarm {
     /// The deadline in nanoseconds since `base`; 0 for none.
     deadline: Arc<AtomicU64>,
@@ -58,17 +61,16 @@ impl Alarm {
             .spawn(move || {
                 while !s.load(Ordering::Relaxed) {
                     let at = d.load(Ordering::Acquire);
-                    let now = base.elapsed().as_nanos() as u64;
                     if at == 0 {
-                        std::thread::sleep(Duration::from_micros(200));
-                    } else if now >= at {
+                        std::thread::park_timeout(Duration::from_millis(5));
+                        continue;
+                    }
+                    if base.elapsed().as_nanos() as u64 >= at {
                         if d.compare_exchange(at, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
                             partition.cancel();
                         }
-                    } else if at - now > 600_000 {
-                        std::thread::sleep(Duration::from_nanos(at - now - 500_000));
                     } else {
-                        std::thread::yield_now();
+                        std::hint::spin_loop();
                     }
                 }
             })
@@ -80,6 +82,9 @@ impl Alarm {
     fn set(&self, ns: u64) {
         let at = self.base.elapsed().as_nanos() as u64 + ns.max(1);
         self.deadline.store(at, Ordering::Release);
+        if let Some(t) = &self.thread {
+            t.thread().unpark();
+        }
     }
 
     fn clear(&self) {
@@ -91,6 +96,7 @@ impl Drop for Alarm {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
+            t.thread().unpark();
             let _ = t.join();
         }
     }
@@ -110,6 +116,11 @@ pub(crate) struct Hypervisor {
     any_unmapped: bool,
     /// Exits by kind, for statistics.
     pub(crate) exits: [u64; 8],
+    /// Slices found spinning (time skipped to the next event).
+    spins: u64,
+    /// The usual cost of a run that exits at once, in nanoseconds (a
+    /// running average), which is not the guest's time.
+    overhead: u64,
 }
 
 impl Hypervisor {
@@ -122,6 +133,7 @@ impl Hypervisor {
         if !partition.traps_rdtsc() || !partition.traps_cpuid() || !partition.traps_msrs() {
             return Err("the hypervisor cannot trap CPUID, MSRs and RDTSC".into());
         }
+        partition.cache_everything().map_err(|e| e.to_string())?;
         let alarm = Alarm::new(partition.clone());
         Ok(Self {
             partition,
@@ -130,6 +142,8 @@ impl Hypervisor {
             unmapped: Vec::new(),
             any_unmapped: false,
             exits: [0; 8],
+            spins: 0,
+            overhead: 10_000,
         })
     }
 
@@ -159,7 +173,8 @@ impl Hypervisor {
         let [memory, io, cpuid, msr, rdtsc, halt, canceled, other] = self.exits;
         format!(
             "exits: memory {memory}, ports {io}, cpuid {cpuid}, msr {msr}, rdtsc {rdtsc}, \
-             hlt {halt}, timer {canceled}, other {other}"
+             hlt {halt}, timer {canceled}, other {other}; {} waits skipped",
+            self.spins
         )
     }
 }
@@ -425,6 +440,13 @@ impl Xbox {
         let mut halted = arch.halted;
         let (mut if_set, mut shadow) = (arch.eflags & xbox_cpu::eflags::IF != 0, arch.shadow);
         let mut window = false;
+        // An injected interrupt not delivered yet.
+        let mut pending = false;
+        let skip_idle = self.cpu.idle_skip();
+        // The registers after the last slice that ran to its deadline with
+        // no exit, and whether the guest spins (see `Exit::Canceled`).
+        let mut last_slice: Option<[u32; 10]> = None;
+        let mut spinning = false;
         let mut deadline = self.next_deadline();
         let mut result = Ok(());
         while self.cpu.cycles() < end && !self.powered_off {
@@ -432,7 +454,7 @@ impl Xbox {
                 self.fire_events();
                 deadline = self.next_deadline();
             }
-            if self.machine.pic.intr() {
+            if self.machine.pic.intr() && !pending {
                 if halted || (if_set && !shadow) {
                     let vector = self.machine.acknowledge_interrupt();
                     if partition.inject_interrupt(vector).is_err() {
@@ -440,6 +462,7 @@ impl Xbox {
                         break;
                     }
                     halted = false;
+                    pending = true;
                     if window {
                         let _ = partition.want_interrupt_window(false);
                         window = false;
@@ -449,7 +472,7 @@ impl Xbox {
                     window = true;
                 }
             }
-            if halted {
+            if halted || std::mem::take(&mut spinning) {
                 // Nothing to do until the next event.
                 self.cpu.advance_to(deadline.min(end));
                 continue;
@@ -464,7 +487,17 @@ impl Xbox {
             hv.alarm.set(ns_of(budget));
             let start = Instant::now();
             let run = partition.run();
-            let ran = cycles_of(start.elapsed().as_nanos() as u64).max(1);
+            // The guest's time is the run's, less what entering and
+            // leaving the partition costs (10 to 30 µs a round trip, far
+            // more than the access that exited: counted, it made the
+            // kernel's GPU routines, which poll the GPU's registers,
+            // miss vblanks), plus half a microsecond, about a real PCI
+            // register access.
+            let took = start.elapsed().as_nanos() as u64;
+            if took < 100_000 {
+                hv.overhead = (hv.overhead * 63 + took) / 64;
+            }
+            let ran = cycles_of(took.saturating_sub(hv.overhead) + 500).max(1);
             hv.alarm.clear();
             self.cpu.advance_to(self.cpu.cycles() + ran);
             self.machine.now = self.cpu.cycles();
@@ -477,6 +510,7 @@ impl Xbox {
             };
             if_set = cx.rflags() & u64::from(xbox_cpu::eflags::IF) != 0;
             shadow = cx.interrupt_shadow();
+            pending = cx.interruption_pending();
             let next = cx.rip() + cx.instruction_length();
             let kind = match exit {
                 Exit::Memory { .. } => 0,
@@ -541,13 +575,28 @@ impl Xbox {
                     let _ = partition.complete(next, &[(0, tsc & 0xFFFF_FFFF), (2, tsc >> 32)]);
                 }
                 Exit::Halt => halted = true,
-                Exit::InterruptWindow | Exit::Canceled => {}
+                Exit::InterruptWindow => {}
+                Exit::Canceled => {
+                    // A slice that ran to its deadline: if the registers
+                    // are as the last such slice left them (interrupt
+                    // handlers in between come back to them), the guest is
+                    // polling memory for what an interrupt will change
+                    // (the dashboard's wait for the vblank): its time goes
+                    // straight to the next event, as the JIT's idle skip.
+                    if skip_idle {
+                        let now = partition.registers().ok();
+                        spinning = now.is_some() && now == last_slice;
+                        last_slice = now;
+                        if spinning {
+                            hv.spins += 1;
+                        }
+                    }
+                }
                 Exit::TripleFault => {
                     result = Err(CpuError::TripleFault { eip: cx.rip() as u32 });
                     break;
                 }
                 Exit::Exception { .. } | Exit::Other(_) => {
-                    eprintln!("hypervisor: {exit:?} at {:#x}", cx.rip());
                     result = Err(CpuError::Unimplemented {
                         eip: cx.rip() as u32,
                         what: "an exit the hypervisor backend does not handle",
