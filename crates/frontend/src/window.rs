@@ -188,7 +188,7 @@ fn emulate(mut console: Console, cycles: Option<u64>, worker: &Worker) -> Outcom
     let mut result = Ok(());
     while !worker.stop.load(Ordering::Relaxed) {
         match worker.request.swap(request::NONE, Ordering::Relaxed) {
-            request::SAVE => report(save(console.xbox(), &worker.state)),
+            request::SAVE => report(save(console.xbox_mut(), &worker.state)),
             request::LOAD => {
                 report(load(console.xbox_mut(), &worker.state));
                 // The loaded console's time starts now.
@@ -207,12 +207,12 @@ fn emulate(mut console: Console, cycles: Option<u64>, worker: &Worker) -> Outcom
             }
             Console::Debugged(session) => session.tick(),
         }
-        let x = console.xbox();
+        let x = console.xbox_mut();
         if x.frames() == shown {
             continue;
         }
         shown = x.frames();
-        let picture = x.machine.gpu.picture(x.machine.ram()).map(|p| Image {
+        let picture = x.machine.picture().map(|p| Image {
             width: p.width as usize,
             height: p.height as usize,
             pixels: words(&p.rgb),
@@ -236,7 +236,7 @@ fn words(rgb: &[u8]) -> Vec<u32> {
     rgb.chunks_exact(3).map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect()
 }
 
-fn save(x: &Xbox, path: &PathBuf) -> Result<String, String> {
+fn save(x: &mut Xbox, path: &PathBuf) -> Result<String, String> {
     std::fs::write(path, x.save_state())
         .map(|()| format!("saved the console to {}", path.display()))
         .map_err(|e| format!("writing {}: {e}", path.display()))

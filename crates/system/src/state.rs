@@ -36,9 +36,11 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 }
 
 impl Xbox {
-    /// Encodes the whole console.
+    /// Encodes the whole console (with every draw the NV2A's renderer
+    /// still held brought back to RAM first).
     #[must_use]
-    pub fn save_state(&self) -> Vec<u8> {
+    pub fn save_state(&mut self) -> Vec<u8> {
+        self.machine.settle_all();
         let mut w = Writer::new();
         w.bytes(MAGIC);
         VERSION.save(&mut w);
@@ -61,6 +63,8 @@ impl Xbox {
     /// does not fit this console (RAM size, drives) or is corrupt.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), StateError> {
         let body = state_body(bytes)?;
+        // Held draws land before RAM is replaced, not after.
+        self.machine.settle_all();
         // The firmware first: nothing loads with other images.
         Reader::new(body).section("console", |r| {
             let mut saved = (0u64, None::<u64>);

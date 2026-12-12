@@ -709,6 +709,12 @@ impl Ide {
     }
 
     /// Runs a DMA command if the bus master has been started for it.
+    /// Whether [`Ide::service`] would move data to or from RAM now.
+    pub(crate) fn dma_ready(&self) -> bool {
+        self.bm_command & 1 != 0
+            && (self.dma.is_some() || self.atapi_dma && self.transfer == Transfer::AtapiIn)
+    }
+
     pub(crate) fn service(&mut self, ram: &mut [u8]) {
         if self.bm_command & 1 == 0 {
             return;

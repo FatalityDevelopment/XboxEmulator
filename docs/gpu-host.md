@@ -160,8 +160,18 @@ compute shader instead of translating it to graphics pipelines:
    swizzling by bit spreading rather than a loop.
 2. **Startup.** Opening the device still costs the first draw 0.5 to
    1.2 s of waiting, even started early.
-3. **Surfaces kept on the GPU across runs** (G4), instead of reading back
-   at the end of each push buffer run, with page tracking of CPU access.
+3. **Surfaces kept on the GPU across runs** (G4): done. A push buffer run
+   no longer waits for its draws: the renderer keeps their results, and
+   the device goes on drawing while the CPU runs. `Machine` brings them
+   back before anything else touches those pages: CPU accesses through
+   the bus check the page (one flag test while nothing is held), the JIT
+   drops its direct RAM accesses after each run that leaves results
+   (`Bus::ram_epoch`; the block that started the run stops), and DMA, the
+   picture, the debugger and save states settle first. The APU does not
+   (it never shares pages with surfaces). In the 400 ms boot, read-backs
+   went from 77 to 15 and the CPU's waiting from 0.6 to 0.3 s. Results
+   still come back whole when anything is touched; reading back only the
+   pages asked for is next.
 4. **The CPU's share of drawing.** Draws go to the device in batches of
    up to 16, sent early whenever the device is idle: 5,448 draws in about
    730 submissions, and the CPU spends 0.08 s submitting rather than 0.42

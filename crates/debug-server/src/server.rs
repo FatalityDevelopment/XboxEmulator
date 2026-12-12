@@ -246,8 +246,8 @@ impl Server {
             return;
         }
         self.published_frame = Some(frame);
-        let x = &machine.xbox;
-        let (width, height, rgba) = match x.machine.gpu.picture(x.machine.ram()) {
+        let x = &mut machine.xbox;
+        let (width, height, rgba) = match x.machine.picture() {
             Some(p) => {
                 let rgba = p.rgb.chunks_exact(3).flat_map(|c| [c[0], c[1], c[2], 0xFF]).collect();
                 (p.width, p.height, rgba)

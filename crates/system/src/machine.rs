@@ -106,6 +106,13 @@ pub struct Machine {
     /// All of RAM changed behind the CPU's back (a loader, a save state):
     /// compiled code must go.
     ram_replaced: bool,
+    /// The NV2A's renderer may hold results for RAM (`Nv2a::holding`, as
+    /// of its last register write): accesses through the bus check their
+    /// pages, and bring the results back first (see [`Machine::settle`]).
+    gpu_holding: bool,
+    /// The NV2A's hold epoch the JIT last asked for
+    /// ([`Bus::ram_epoch`]).
+    epoch_seen: u64,
 }
 
 impl Machine {
@@ -138,6 +145,8 @@ impl Machine {
             now: 0,
             attention: false,
             ram_replaced: false,
+            gpu_holding: false,
+            epoch_seen: 0,
         }
     }
 
@@ -165,6 +174,9 @@ impl Machine {
     /// After an IDE access: runs a DMA the bus master is ready for, and
     /// raises IRQ 14 if the drive asked.
     fn ide_done(&mut self) {
+        if self.ide.dma_ready() {
+            self.settle_all();
+        }
         self.ide.service(&mut self.ram);
         if self.ide.irq {
             self.ide.irq = false;
@@ -181,7 +193,42 @@ impl Machine {
         self.nv2a_base = NV2A_BASE;
         self.apu = Apu::new();
         self.aci = Aci::new();
+        self.settle_all();
         self.gpu = Nv2a::new(self.ram.len());
+        self.gpu_holding = false;
+    }
+
+    /// Brings `addr..addr + len` of RAM up to date with the NV2A's
+    /// renderer, if it may hold results there. Accesses through the bus
+    /// do this themselves; the APU does not (it reads and writes its own
+    /// structures, never surfaces).
+    #[inline]
+    pub fn settle(&mut self, addr: u32, len: u32) {
+        if self.gpu_holding {
+            self.settle_held(addr, len);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn settle_held(&mut self, addr: u32, len: u32) {
+        if self.gpu.holds(addr, len) {
+            self.settle_all();
+        }
+    }
+
+    /// Brings all of RAM up to date with the NV2A's renderer.
+    pub fn settle_all(&mut self) {
+        if self.gpu_holding {
+            self.gpu.settle(&mut self.ram);
+            self.gpu_holding = false;
+        }
+    }
+
+    /// The scanned-out picture, with every draw in RAM.
+    pub fn picture(&mut self) -> Option<xbox_gpu::Picture> {
+        self.settle_all();
+        self.gpu.picture(&self.ram)
     }
 
     /// The ACPI timer's 24-bit count now.
@@ -190,14 +237,16 @@ impl Machine {
         (ticks & 0xFF_FFFF) as u32
     }
 
-    /// RAM.
+    /// RAM. It may lack draws the NV2A's renderer still holds: see
+    /// [`Machine::settle_all`].
     #[must_use]
     pub fn ram(&self) -> &[u8] {
         &self.ram
     }
 
-    /// RAM, writable (for loaders and tests).
+    /// RAM, writable (for loaders and tests), with every draw in it.
     pub fn ram_mut(&mut self) -> &mut [u8] {
+        self.settle_all();
         self.ram_replaced = true;
         &mut self.ram
     }
@@ -226,6 +275,7 @@ impl Machine {
     /// flash (or the MCPX ROM over it) and the NV2A's registers. `None`
     /// for anything else.
     pub fn peek(&mut self, addr: u32) -> Option<u8> {
+        self.settle(addr, 1);
         if let Some(&b) = self.ram.get(addr as usize) {
             return Some(b);
         }
@@ -239,13 +289,15 @@ impl Machine {
     /// Writes a byte for a debugger: RAM and the aperture only (flash is
     /// read-only, registers have side effects). Returns whether it wrote.
     pub fn poke(&mut self, addr: u32, v: u8) -> bool {
+        self.settle(addr, 1);
         if let Some(b) = self.ram.get_mut(addr as usize) {
             *b = v;
             return true;
         }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
-            let n = self.ram.len();
-            self.ram[(addr - APERTURE_BASE) as usize % n] = v;
+            let at = (addr - APERTURE_BASE) as usize % self.ram.len();
+            self.settle(at as u32, 1);
+            self.ram[at] = v;
             return true;
         }
         false
@@ -281,8 +333,15 @@ impl Machine {
             return false;
         }
         self.gpu.write32(off, v, self.now, &mut self.ram);
-        self.update_gpu_irq();
+        self.gpu_written();
         true
+    }
+
+    /// After a write to the NV2A's registers, which may have run the push
+    /// buffer.
+    fn gpu_written(&mut self) {
+        self.gpu_holding = self.gpu.holding();
+        self.update_gpu_irq();
     }
 
     /// A byte outside RAM.
@@ -301,7 +360,9 @@ impl Machine {
             return self.aci.read8(aci);
         }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
-            return self.ram[(addr - APERTURE_BASE) as usize % self.ram.len()];
+            let at = (addr - APERTURE_BASE) as usize % self.ram.len();
+            self.settle(at as u32, 1);
+            return self.ram[at];
         }
         if addr >= FLASH_BASE {
             if self.mcpx_visible && addr >= MCPX_BASE {
@@ -323,7 +384,7 @@ impl Machine {
         let gpu = addr.wrapping_sub(self.nv2a_base);
         if gpu < REGISTERS_SIZE {
             self.gpu.write8(gpu, v, self.now, &mut self.ram);
-            return self.update_gpu_irq();
+            return self.gpu_written();
         }
         let apu = addr.wrapping_sub(APU_BASE);
         if apu < APU_SIZE {
@@ -335,8 +396,9 @@ impl Machine {
             return self.aci.write8(aci, v);
         }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
-            let n = self.ram.len();
-            self.ram[(addr - APERTURE_BASE) as usize % n] = v;
+            let at = (addr - APERTURE_BASE) as usize % self.ram.len();
+            self.settle(at as u32, 1);
+            self.ram[at] = v;
             return;
         }
         // Flash is written through its command protocol; not modelled yet.
@@ -422,6 +484,7 @@ impl Machine {
 impl Bus for Machine {
     #[inline]
     fn code(&mut self, addr: u32) -> Option<&[u8]> {
+        self.settle(addr & !0xFFF, 0x1000);
         let start = addr as usize;
         self.ram.get(start..(start | 0xFFF) + 1)
     }
@@ -438,7 +501,16 @@ impl Bus for Machine {
     }
 
     fn needs_service(&mut self) -> bool {
-        self.attention
+        self.attention || self.gpu.hold_epoch() != self.epoch_seen
+    }
+
+    fn ram_epoch(&mut self) -> u64 {
+        self.epoch_seen = self.gpu.hold_epoch();
+        self.epoch_seen
+    }
+
+    fn settle(&mut self, addr: u32, len: u32) {
+        Machine::settle(self, addr, len);
     }
 
     fn device_writes(&mut self, f: &mut dyn FnMut(u32, u32)) {
@@ -453,6 +525,7 @@ impl Bus for Machine {
 
     #[inline]
     fn read8(&mut self, addr: u32) -> u8 {
+        self.settle(addr, 1);
         match self.ram.get(addr as usize) {
             Some(&b) => b,
             None => self.slow_read8(addr),
@@ -461,6 +534,7 @@ impl Bus for Machine {
 
     #[inline]
     fn read16(&mut self, addr: u32) -> u16 {
+        self.settle(addr, 2);
         match self.ram_slice(addr, 2) {
             Some(b) => u16::from_le_bytes([b[0], b[1]]),
             None => {
@@ -471,6 +545,7 @@ impl Bus for Machine {
 
     #[inline]
     fn read32(&mut self, addr: u32) -> u32 {
+        self.settle(addr, 4);
         match self.ram_slice(addr, 4) {
             Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
             None => match self.gpu_read32(addr) {
@@ -490,6 +565,7 @@ impl Bus for Machine {
 
     #[inline]
     fn write8(&mut self, addr: u32, value: u8) {
+        self.settle(addr, 1);
         match self.ram.get_mut(addr as usize) {
             Some(b) => *b = value,
             None => self.slow_write8(addr, value),
@@ -505,6 +581,7 @@ impl Bus for Machine {
 
     #[inline]
     fn write32(&mut self, addr: u32, value: u32) {
+        self.settle(addr, 4);
         let a = addr as usize;
         match self.ram.get_mut(a..a.wrapping_add(4)) {
             Some(b) if a < usize::MAX - 4 => b.copy_from_slice(&value.to_le_bytes()),
