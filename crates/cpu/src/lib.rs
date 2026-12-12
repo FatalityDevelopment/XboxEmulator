@@ -24,6 +24,7 @@
 //! (volume 2 for instructions, volume 3 for system programming).
 
 mod alu;
+mod arch;
 mod bus;
 mod cpu;
 mod cpuid;
@@ -43,6 +44,7 @@ mod string;
 mod system;
 mod x87;
 
+pub use arch::{Arch, X87};
 pub use bus::Bus;
 pub use cpu::{Cpu, cr0, cr4, reg};
 pub use disasm::{Disassembly, disassemble};

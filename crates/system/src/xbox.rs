@@ -55,6 +55,9 @@ pub struct Xbox {
     pub(crate) next_apu_frame: u64,
     /// Vblanks so far: video frames.
     pub(crate) frames: u64,
+    /// The hypervisor backend, when on (see `hv.rs`).
+    #[cfg(windows)]
+    pub(crate) hv: Option<Box<crate::hv::Hypervisor>>,
 }
 
 /// The time between vblanks (60 Hz): one video frame.
@@ -75,6 +78,8 @@ impl Xbox {
             next_vblank: VBLANK_CYCLES,
             next_apu_frame: APU_FRAME_CYCLES,
             frames: 0,
+            #[cfg(windows)]
+            hv: None,
         }
     }
 
@@ -107,14 +112,14 @@ impl Xbox {
     }
 
     /// The next device deadline, in CPU cycles.
-    fn next_deadline(&self) -> u64 {
+    pub(crate) fn next_deadline(&self) -> u64 {
         let timer = self.machine.pit.next_irq0(self.timer_seen).map_or(u64::MAX, from_pit);
         timer.min(self.next_vblank).min(self.next_apu_frame)
     }
 
     /// Fires the device events that are due. Missed timer periods collapse
     /// into one edge, as a real PIC would see them.
-    fn fire_events(&mut self) {
+    pub(crate) fn fire_events(&mut self) {
         let now = to_pit(self.cpu.cycles());
         if self.machine.pit.next_irq0(self.timer_seen).is_some_and(|t| t <= now) {
             self.machine.pic.pulse(irq::TIMER);
@@ -138,7 +143,7 @@ impl Xbox {
 
     /// Handles what a device flagged: a reprogrammed timer, an SMC power
     /// request.
-    fn attend(&mut self) {
+    pub(crate) fn attend(&mut self) {
         self.timer_seen = self.timer_seen.max(to_pit(self.machine.now));
         match self.machine.smbus.take_smc_request() {
             Some(SmcRequest::Reset | SmcRequest::PowerCycle) => self.reset(),
@@ -153,6 +158,10 @@ impl Xbox {
     ///
     /// A [`CpuError`]: something the CPU cannot do yet, or a triple fault.
     pub fn run(&mut self, cycles: u64) -> Result<(), CpuError> {
+        #[cfg(windows)]
+        if self.hv.is_some() {
+            return self.run_hypervisor(cycles);
+        }
         if self.cpu.jit_enabled() {
             return self.run_jit(cycles);
         }
@@ -195,6 +204,29 @@ impl Xbox {
             }
         }
         Ok(false)
+    }
+
+    /// [`Xbox::run`] with the hypervisor backend on: the JIT or the
+    /// interpreter until the CPU is where the hypervisor can run it (see
+    /// `hv.rs`), the hypervisor from then on.
+    #[cfg(windows)]
+    fn run_hypervisor(&mut self, cycles: u64) -> Result<(), CpuError> {
+        let end = self.cpu.cycles().saturating_add(cycles);
+        while self.cpu.cycles() < end && !self.powered_off {
+            let left = end - self.cpu.cycles();
+            if crate::hv::can_run(&self.cpu) {
+                self.run_hv(left)?;
+            } else {
+                // A slice at a time, looking again after it.
+                let slice = left.min(FRAME_CYCLES / 16);
+                if self.cpu.jit_enabled() {
+                    self.run_jit(slice)?;
+                } else {
+                    self.run_until(slice, |_| false)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// [`Xbox::run`] with the JIT: the same loop, with compiled blocks

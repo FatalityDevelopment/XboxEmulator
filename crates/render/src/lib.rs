@@ -466,6 +466,10 @@ impl Raster for ComputeRaster {
         !self.pending.is_empty()
     }
 
+    fn held(&self) -> Vec<(u32, u32)> {
+        page_runs(&self.pending_pages)
+    }
+
     fn name(&self) -> String {
         format!("vulkan ({})", self.vulkan.name())
     }
@@ -640,6 +644,13 @@ impl Raster for VulkanRaster {
         }
     }
 
+    fn held(&self) -> Vec<(u32, u32)> {
+        match &self.inner {
+            Inner::Compute(r) => r.held(),
+            Inner::Graphics(r) => r.held(),
+        }
+    }
+
     fn takes_vertices(&self) -> bool {
         !self.failed && matches!(self.inner, Inner::Graphics(_))
     }
@@ -743,6 +754,10 @@ impl Raster for Starting {
         self.raster.as_ref().is_some_and(Raster::holding)
     }
 
+    fn held(&self) -> Vec<(u32, u32)> {
+        self.raster.as_ref().map_or_else(Vec::new, Raster::held)
+    }
+
     // The first draw waits for the renderer: until then, draws come as
     // tiles (which it refuses if it takes vertices, and software draws
     // them) — so ask it whether it takes vertices once it is ready.
@@ -775,6 +790,24 @@ impl Raster for Starting {
     fn stats(&self) -> String {
         self.raster.as_ref().map(Raster::stats).unwrap_or_default()
     }
+}
+
+/// The runs of set bits in a page bitmap, as (address, length) in bytes.
+pub(crate) fn page_runs(pages: &[u64]) -> Vec<(u32, u32)> {
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for (w, &word) in pages.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let b = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            let page = (w * 64 + b) as u32;
+            match runs.last_mut() {
+                Some((a, n)) if *a + *n == page * PAGE as u32 => *n += PAGE as u32,
+                _ => runs.push((page * PAGE as u32, PAGE as u32)),
+            }
+        }
+    }
+    runs
 }
 
 #[cfg(test)]

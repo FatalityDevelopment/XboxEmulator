@@ -69,7 +69,7 @@ pub struct Unhandled {
 
 /// The bus the CPU sees.
 pub struct Machine {
-    ram: Vec<u8>,
+    ram: crate::ram::Ram,
     flash: Vec<u8>,
     mcpx: Option<Vec<u8>>,
     mcpx_visible: bool,
@@ -110,6 +110,9 @@ pub struct Machine {
     /// of its last register write): accesses through the bus check their
     /// pages, and bring the results back first (see [`Machine::settle`]).
     gpu_holding: bool,
+    /// The NV2A's registers were written (its renderer may hold more)
+    /// since [`Machine::held_pages`] last looked.
+    gpu_ran: bool,
     /// The NV2A's hold epoch the JIT last asked for
     /// ([`Bus::ram_epoch`]).
     epoch_seen: u64,
@@ -128,7 +131,7 @@ impl Machine {
         // Status register D: the RTC's RAM is valid.
         cmos[0x0D] = 0x80;
         Self {
-            ram: vec![0; ram_mib << 20],
+            ram: crate::ram::Ram::new(ram_mib << 20),
             flash,
             mcpx_visible: mcpx.is_some(),
             nv2a_base: NV2A_BASE,
@@ -150,6 +153,7 @@ impl Machine {
             attention: false,
             ram_replaced: false,
             gpu_holding: false,
+            gpu_ran: false,
             epoch_seen: 0,
             clear_pages: (Vec::new(), u64::MAX),
         }
@@ -240,6 +244,27 @@ impl Machine {
                 *w |= 1 << (p % 64);
             }
         }
+    }
+
+    /// RAM changed behind the CPU model's back (the hypervisor ran the
+    /// guest): compiled code goes.
+    pub(crate) fn ram_changed(&mut self) {
+        self.ram_replaced = true;
+    }
+
+    /// RAM's host memory, for the hypervisor to map.
+    #[cfg(windows)]
+    pub(crate) fn guest_memory(&self) -> &xbox_hv::GuestMemory {
+        self.ram.guest_memory()
+    }
+
+    /// The RAM the NV2A's renderer may hold results for (page-aligned
+    /// runs): none unless it is holding.
+    pub(crate) fn held_pages(&mut self) -> Option<Vec<(u32, u32)>> {
+        if !std::mem::take(&mut self.gpu_ran) {
+            return None;
+        }
+        Some(if self.gpu_holding { self.gpu.held() } else { Vec::new() })
     }
 
     /// Brings all of RAM up to date with the NV2A's renderer.
@@ -366,6 +391,7 @@ impl Machine {
     /// buffer.
     fn gpu_written(&mut self) {
         self.gpu_holding = self.gpu.holding();
+        self.gpu_ran = true;
         self.update_gpu_irq();
     }
 

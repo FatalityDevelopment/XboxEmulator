@@ -231,6 +231,13 @@ pub trait Raster: Send {
         false
     }
 
+    /// The RAM draws may have changed without RAM having it yet, as
+    /// page-aligned (address, length) runs; by default all of it while
+    /// [holding](Raster::holding).
+    fn held(&self) -> Vec<(u32, u32)> {
+        if self.holding() { vec![(0, !0xFFF)] } else { Vec::new() }
+    }
+
     /// A push buffer run starts: the CPU may have written RAM since the
     /// last one (only pages the renderer holds are brought back first).
     fn begin_run(&mut self) {}

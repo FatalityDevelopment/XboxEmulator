@@ -51,6 +51,11 @@ An original Xbox emulator written in Rust. The crates (see
   Playing voices, the GP/EP DSPs and sound to come.
 - `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.
 - `crates/nic` — `xbox-nic`: the nForce Ethernet controller.
+- `crates/hv` ✱ — `xbox-hv`: the hypervisor backend's host side: the
+  Windows Hypervisor Platform (a partition, guest memory, the processor's
+  state, exits, Windows' instruction emulator). The console runs the
+  kernel's code natively through it where it can (`crates/system/src/hv.rs`,
+  see `docs/hypervisor.md`); the interpreter and the JIT run the boot code.
 - `crates/state` ✱ — `xbox-state`: save state encoding (the `State`
   trait, `fields!`, named sections; ported from Ps2Emulator's
   `ps2-state`). `Xbox::save_state`/`load_state` (in `xbox-system`) save
@@ -72,11 +77,12 @@ An original Xbox emulator written in Rust. The crates (see
   `run --window` shows the picture live (`minifb`, as in Ps2Emulator).
 
 No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide), with
-two exceptions the owner approved, each confined to one module behind a
-safe API, as in Ps2Emulator: `crates/jit` in `src/memory.rs` (executable
-memory, the entry trampoline, the helper callback) and `crates/render` in
-`src/vk.rs` (Vulkan). Any other exception needs the owner's approval and
-is confined the same way.
+exceptions the owner approved, each confined to one module behind a safe
+API, as in Ps2Emulator: `crates/jit` in `src/memory.rs` (executable memory,
+the entry trampoline, the helper callback), `crates/render` in `src/vk.rs`
+(Vulkan) and `crates/hv` in `src/whp.rs` (the Windows Hypervisor
+Platform). The owner approves `unsafe` wherever it buys real speed; keep
+each use confined the same way.
 
 ## Project priorities
 
