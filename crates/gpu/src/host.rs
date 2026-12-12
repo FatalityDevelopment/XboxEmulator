@@ -160,6 +160,13 @@ pub struct RasterJob {
     /// A bit per attribute whose value differs between the vertices (see
     /// [`RasterJob::attributes`]).
     pub varying: u16,
+    /// The vertices are in the vertex arrays, which the renderer reads
+    /// from RAM (in [`RasterJob::reads`]) itself: the indices are into
+    /// them, the attributes hold the sixteen current values, then for each
+    /// attribute its array's RAM address, stride and format (the
+    /// SET_VERTEX_DATA_ARRAY_FORMAT word) and a zero, as float bits; the
+    /// arrays are those in [`RasterJob::varying`].
+    pub arrays: bool,
     /// See [`RasterJob::attributes`].
     pub indices: Vec<u32>,
     /// The vertex program (its instructions from the start slot to the

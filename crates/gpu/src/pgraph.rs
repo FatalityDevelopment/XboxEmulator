@@ -372,6 +372,12 @@ pub(crate) struct Geometry {
     /// renderer transforms them (`gpu`, decided at its start).
     raw: Vec<[[f32; 4]; attr::COUNT]>,
     gpu: bool,
+    /// The current primitive's vertices as indices into the vertex
+    /// arrays, while it has only those (DRAW_ARRAYS and ARRAY_ELEMENT) and
+    /// the host renderer transforms them: the renderer then reads the
+    /// arrays itself (see [`crate::host::RasterJob::arrays`]). Anything
+    /// else a vertex comes from first fetches them as usual.
+    indices: Vec<u32>,
     pub(crate) fragment: Fragment,
     combiners: Combiners,
     program: VertexProgram,
@@ -421,6 +427,7 @@ impl Default for Geometry {
             inline: Vec::new(),
             raw: Vec::new(),
             gpu: false,
+            indices: Vec::new(),
             fragment: Fragment::default(),
             combiners: Combiners::default(),
             program: VertexProgram::default(),
@@ -493,6 +500,15 @@ impl Geometry {
 
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], surface: &Surface) {
         let f = f32::from_bits(v);
+        // A vertex from elsewhere, or attributes or arrays changing, in a
+        // primitive kept as indices: its vertices so far are fetched
+        // first.
+        if !self.indices.is_empty()
+            && matches!(method, 0x1500..=0x1AFC)
+            && !matches!(method, 0x17FC | 0x1800 | 0x1808 | 0x1810)
+        {
+            self.fetch_indexed(ram);
+        }
         if self.fragment.method(method, v)
             || self.program.method(method, v)
             || self.combiners.method(method, v)
@@ -536,14 +552,18 @@ impl Geometry {
             0x1760..=0x179C => self.array_format[((method - 0x1760) / 4) as usize] = v,
             0x17FC => self.begin_end(v, ram, surface),
             0x1800 => {
-                self.fetch(v & 0xFFFF, ram);
-                self.fetch(v >> 16, ram);
+                self.array_vertex(v & 0xFFFF, ram);
+                self.array_vertex(v >> 16, ram);
             }
-            0x1808 => self.fetch(v, ram),
+            0x1808 => self.array_vertex(v, ram),
             0x1810 => {
                 let start = v & 0x00FF_FFFF;
-                for i in 0..=(v >> 24) {
-                    self.fetch(start + i, ram);
+                if self.by_index() {
+                    self.indices.extend(start..=start + (v >> 24));
+                } else {
+                    for i in 0..=(v >> 24) {
+                        self.fetch(start + i, ram);
+                    }
                 }
             }
             0x1818 => self.inline.push(v),
@@ -647,6 +667,35 @@ impl Geometry {
             && !(self.program_mode && self.program.writes_constants())
     }
 
+    /// A draw whose vertices the host renderer reads from the vertex
+    /// arrays: `vertices` are the indices into them, `indices` the
+    /// triangles'.
+    fn arrays_job(
+        &mut self,
+        vertices: &[u32],
+        indices: Vec<u32>,
+        s: &Surface,
+        ram: usize,
+    ) -> crate::host::RasterJob {
+        let mut job = self.transform_job(&[], indices, s, ram);
+        let (lo, hi) = vertices.iter().fold((u32::MAX, 0), |(l, h), &i| (l.min(i), h.max(i)));
+        let mut attributes: Vec<f32> = self.attrs.iter().flatten().copied().collect();
+        let mut descriptors = [0u32; attr::COUNT * 4];
+        let mut mask = 0u16;
+        for (a, base, stride, format) in self.arrays() {
+            mask |= 1 << a;
+            descriptors[a * 4..a * 4 + 3].copy_from_slice(&[base, stride, format]);
+            let start = u64::from(base) + u64::from(lo) * u64::from(stride);
+            let end = u64::from(base) + u64::from(hi) * u64::from(stride) + 16;
+            job.reads.extend(crate::host::clip(start, end - start, ram));
+        }
+        attributes.extend(descriptors.iter().map(|&w| f32::from_bits(w)));
+        job.attributes = attributes;
+        job.varying = mask;
+        job.arrays = true;
+        job
+    }
+
     /// A draw of untransformed vertices for the host renderer.
     fn transform_job(
         &mut self,
@@ -674,6 +723,7 @@ impl Geometry {
             attributes,
             varying,
             indices,
+            arrays: false,
             program: self.program_mode.then(|| self.program.code_shared()),
             constants: Some(self.program.constants_shared()),
         }
@@ -797,6 +847,44 @@ impl Geometry {
             written: c.written.get(),
             ..self.stats.clone()
         }
+    }
+
+    /// Whether the next array vertex may be kept as an index: the host
+    /// renderer transforms this primitive and has had no other vertex.
+    fn by_index(&self) -> bool {
+        self.gpu && self.raw.is_empty() && self.inline.is_empty()
+    }
+
+    /// Vertex `index` of the vertex arrays: kept as an index, or fetched.
+    fn array_vertex(&mut self, index: u32, ram: &mut [u8]) {
+        if self.by_index() {
+            self.indices.push(index);
+        } else {
+            self.fetch(index, ram);
+        }
+    }
+
+    /// Fetches the vertices kept as indices.
+    fn fetch_indexed(&mut self, ram: &mut [u8]) {
+        let indices = std::mem::take(&mut self.indices);
+        for &i in &indices {
+            self.fetch(i, ram);
+        }
+        self.indices = indices;
+        self.indices.clear();
+    }
+
+    /// The vertex arrays in use: (attribute, RAM address, stride, format).
+    fn arrays(&self) -> impl Iterator<Item = (usize, u32, u32, u32)> + '_ {
+        (0..attr::COUNT).filter_map(|a| {
+            let format = self.array_format[a];
+            if (format >> 4) & 0xF == 0 {
+                return None;
+            }
+            let offset = self.array_offset[a];
+            let dma = self.dma_vertex[usize::from(offset & 0x8000_0000 != 0)];
+            Some((a, dma.base.wrapping_add(offset & 0x7FFF_FFFF), format >> 8, format))
+        })
     }
 
     /// Fetches vertex `index` from the vertex arrays and emits it.
@@ -924,6 +1012,27 @@ impl Geometry {
         }
         if !self.inline.is_empty() {
             self.decode_inline();
+        }
+        if self.gpu && !self.indices.is_empty() {
+            let vertices = std::mem::take(&mut self.indices);
+            let tris = triangle_indices(self.primitive, vertices.len());
+            let mut done = tris.is_empty();
+            if !done {
+                let indices = tris.iter().flatten().map(|&i| vertices[i]).collect();
+                let job = self.arrays_job(&vertices, indices, surface, ram.len());
+                let mut raster = self.raster.0.take();
+                done = raster.as_deref_mut().is_some_and(|r| r.draw(&job, ram));
+                self.raster.0 = raster;
+            }
+            self.indices = vertices;
+            if done {
+                self.indices.clear();
+                self.gpu = false;
+                self.primitive = 0;
+                return;
+            }
+            // Refused: fetched and drawn as usual.
+            self.fetch_indexed(ram);
         }
         if std::mem::take(&mut self.gpu) {
             let raw = std::mem::take(&mut self.raw);
@@ -1948,6 +2057,7 @@ xbox_state::fields!(Geometry {
     inline,
     raw,
     gpu,
+    indices,
     fragment,
     combiners,
     program,
@@ -2319,5 +2429,84 @@ mod tests {
         assert_eq!(counts(&log), (2, 0), "small, into what it holds: the renderer's");
         triangle(4.0, &surface(0x2_0000), &mut ram);
         assert_eq!(counts(&log), (2, 0), "small, elsewhere: drawn here, nothing waited for");
+    }
+
+    /// A renderer that transforms, keeping the draws it gets.
+    #[derive(Default)]
+    struct Transforms {
+        jobs: std::sync::Arc<std::sync::Mutex<Vec<crate::host::RasterJob>>>,
+    }
+
+    impl crate::host::Raster for Transforms {
+        fn draw(&mut self, job: &crate::host::RasterJob, _ram: &mut [u8]) -> bool {
+            self.jobs.lock().unwrap().push(job.clone());
+            true
+        }
+
+        fn flush(&mut self, _ram: &mut [u8]) {}
+
+        fn holds(&self, _address: u32, _length: u32) -> bool {
+            false
+        }
+
+        fn takes_vertices(&self) -> bool {
+            true
+        }
+
+        fn takes_transforms(&self) -> bool {
+            true
+        }
+
+        fn name(&self) -> String {
+            "transforms".into()
+        }
+    }
+
+    #[test]
+    fn array_draws_leave_the_arrays_to_the_renderer() {
+        let s = Surface {
+            limit: u32::MAX,
+            pitch: 256,
+            format: 8,
+            x1: 63,
+            y1: 47,
+            ..Surface::default()
+        };
+        let renderer = Transforms::default();
+        let jobs = renderer.jobs.clone();
+        let mut g = Geometry::default();
+        g.raster.0 = Some(Box::new(renderer));
+        let mut ram = vec![0u8; 0x1000];
+        for (k, v) in [0.0f32, 0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 40.0, 0.0].iter().enumerate() {
+            ram[0x100 + 4 * k..0x104 + 4 * k].copy_from_slice(&v.to_le_bytes());
+        }
+        // Positions: three floats, 12 bytes apart, at 0x100.
+        let format = 12 << 8 | 3 << 4 | 2;
+        g.method(0x1720, 0x100, &mut ram, &s);
+        g.method(0x1760, format, &mut ram, &s);
+        // A triangle from DRAW_ARRAYS: indices only.
+        g.method(0x17FC, 5, &mut ram, &s);
+        g.method(0x1810, 2 << 24, &mut ram, &s);
+        g.method(0x17FC, 0, &mut ram, &s);
+        // The same with a colour set after the first vertex: fetched.
+        g.method(0x17FC, 5, &mut ram, &s);
+        g.method(0x1808, 0, &mut ram, &s);
+        g.method(0x156C, 0xFF00_00FF, &mut ram, &s);
+        g.method(0x1800, 1 | 2 << 16, &mut ram, &s);
+        g.method(0x17FC, 0, &mut ram, &s);
+        let jobs = jobs.lock().unwrap();
+        assert_eq!(jobs.len(), 2);
+        let a = &jobs[0];
+        assert!(a.arrays);
+        assert_eq!((a.indices.as_slice(), a.varying), (&[0, 1, 2][..], 1));
+        let word = |k: usize| a.attributes[k].to_bits();
+        assert_eq!([word(64), word(65), word(66)], [0x100, 12, format]);
+        assert!(a.reads.iter().any(|&(at, n)| at <= 0x100 && at + n >= 0x100 + 36));
+        let b = &jobs[1];
+        assert!(!b.arrays);
+        // The first vertex had the old colour, the others blue: position
+        // and colour vary.
+        assert_eq!(b.varying, 1 << super::attr::POSITION | 1 << super::attr::DIFFUSE);
+        assert_eq!(b.attributes[64..68], [0.0, 0.0, 0.0, 1.0]);
     }
 }

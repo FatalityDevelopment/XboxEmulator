@@ -180,3 +180,55 @@ fn the_graphics_pipeline_clears_into_ram() {
     eprintln!("{}", r.stats());
     assert_eq!(&ram[..8], &[0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF]);
 }
+
+#[test]
+fn the_graphics_pipeline_reads_vertex_arrays_from_ram() {
+    let Ok(mut r) = VulkanRaster::new(None) else { return };
+    if !r.is_graphics() {
+        return;
+    }
+    let mut ram = vec![0u8; 1 << 16];
+    // Positions as signed shorts (S32K, two of them, 8 bytes apart) at
+    // 0x8000; colours as D3D colours (4 bytes apart) at 0x9000.
+    for (k, (x, y)) in [(0i16, 0i16), (16, 0), (0, 16)].into_iter().enumerate() {
+        let at = 0x8000 + 8 * k;
+        ram[at..at + 2].copy_from_slice(&x.to_le_bytes());
+        ram[at + 2..at + 4].copy_from_slice(&y.to_le_bytes());
+        ram[0x9000 + 4 * k..0x9004 + 4 * k].copy_from_slice(&0xFF00_FF00u32.to_le_bytes());
+    }
+    let mut words = vertex_job([0.0; 4], false).words;
+    // No culling, the fixed-function transform.
+    words[44..48].copy_from_slice(&[0, 0x405, 0x901, 0]);
+    // The composite matrix: x and y through, w = 1.
+    let mut constants = vec![[0.0f32; 4]; 192];
+    constants[0] = [1.0, 0.0, 0.0, 0.0];
+    constants[1] = [0.0, 1.0, 0.0, 0.0];
+    constants[3] = [0.0, 0.0, 0.0, 1.0];
+    // The current values (white), then position and diffuse arrays.
+    let mut attributes = vec![1.0f32; 64];
+    let mut descriptors = [0u32; 64];
+    descriptors[..3].copy_from_slice(&[0x8000, 8, 8 << 8 | 2 << 4 | 5]);
+    descriptors[12..15].copy_from_slice(&[0x9000, 4, 4 << 8 | 4 << 4]);
+    attributes.extend(descriptors.map(f32::from_bits));
+    let job = RasterJob {
+        words,
+        writes: vec![(0, 1024)],
+        reads: vec![(0x8000, 0x1010)],
+        attributes,
+        varying: 1 | 1 << 3,
+        arrays: true,
+        indices: vec![0, 1, 2],
+        constants: Some(std::sync::Arc::new(constants)),
+        ..RasterJob::default()
+    };
+    assert!(r.draw(&job, &mut ram));
+    r.flush(&mut ram);
+    let at = |x: usize, y: usize| {
+        let o = (y * WIDTH as usize + x) * 4;
+        u32::from_le_bytes(ram[o..o + 4].try_into().unwrap())
+    };
+    // Green from the colour array, where the positions put the triangle.
+    assert_eq!(at(1, 1), 0xFF00_FF00);
+    assert_eq!(at(12, 2), 0xFF00_FF00);
+    assert_eq!(at(14, 14), 0);
+}

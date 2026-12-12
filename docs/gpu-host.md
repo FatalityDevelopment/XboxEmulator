@@ -402,3 +402,18 @@ shared value or the vertex's own). In the BIOS dashboard a draw has about
 instead of 256, which took the renderer's share of the emulation thread
 from 19.5% to 12.5%.
 
+### Vertex arrays on the GPU
+
+DRAW_ARRAYS and ARRAY_ELEMENT vertices of a primitive the host renderer
+transforms are kept as indices (`Geometry::indices`): nothing is fetched
+on the CPU. The draw (`RasterJob::arrays`) carries the sixteen current
+attribute values and, for each vertex array, its RAM address, stride and
+format; its reads cover the arrays' ranges, so the pages go to the GPU's
+copy of RAM like a texture's, and the vertex shader reads and converts
+each attribute itself (floats, signed shorts, D3D and OpenGL colours,
+packed normals), as the CPU fetch does. Anything else in the middle of
+such a primitive (a vertex from another source, an attribute written, an
+array changed) fetches the vertices kept so far first, and the primitive
+goes on the usual way; so does one the renderer refuses. In the BIOS
+dashboard (about 122 vertices a draw) this took 8.2 fps to 10.6.
+

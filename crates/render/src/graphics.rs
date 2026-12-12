@@ -905,7 +905,7 @@ impl GraphicsRaster {
             (aw as f32).to_bits(),
             (ah as f32).to_bits(),
             (1.0 / zmax).to_bits(),
-            u32::from(job.varying),
+            u32::from(job.varying) | u32::from(job.arrays) << 16,
         ]
         .into_iter()
         .enumerate()
