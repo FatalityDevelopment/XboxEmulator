@@ -35,6 +35,10 @@ use xbox_hv::{Devices, Exit, FpState, Partition, SegmentReg, VcpuState};
 use crate::machine::Machine;
 use crate::xbox::{CPU_HZ, Xbox};
 
+/// Device accesses in a row from one instruction to one register that make
+/// a poll (see the run loop's `Exit::Memory`).
+const POLLS: u32 = 16;
+
 /// Where the NV2A's framebuffer aperture shows RAM.
 const APERTURE: u64 = 0xF000_0000;
 
@@ -446,6 +450,9 @@ impl Xbox {
         // The registers after the last slice that ran to its deadline with
         // no exit, and whether the guest spins (see `Exit::Canceled`).
         let mut last_slice: Option<[u32; 10]> = None;
+        // The last device access that exited (EIP, address) and how many
+        // times in a row since.
+        let mut last_poll = ((0u64, 0u64), 0u32);
         let mut spinning = false;
         let mut deadline = self.next_deadline();
         let mut result = Ok(());
@@ -534,6 +541,30 @@ impl Xbox {
                     }
                 }
                 Exit::Memory { .. } | Exit::Io { .. } => {
+                    // The same instruction at the same device register
+                    // over and over, nothing else between: the guest polls
+                    // the device (the APU's FIFO space, which only grows at
+                    // its frames). Each poll is a costly exit that moves
+                    // time on barely at all, so its time goes straight to
+                    // the next event, as the JIT's idle skip does.
+                    if skip_idle {
+                        let at = match exit {
+                            Exit::Memory { gpa, .. } => gpa,
+                            Exit::Io { port } => u64::from(port) | 1 << 63,
+                            _ => 0,
+                        };
+                        let key = (cx.rip(), at);
+                        if last_poll.0 == key {
+                            last_poll.1 += 1;
+                            if last_poll.1 == POLLS {
+                                spinning = true;
+                                hv.spins += 1;
+                                last_poll.1 = 0;
+                            }
+                        } else {
+                            last_poll = (key, 0);
+                        }
+                    }
                     let ok = partition
                         .emulate(&cx, &mut MachineDevices(&mut self.machine))
                         .unwrap_or(false);
