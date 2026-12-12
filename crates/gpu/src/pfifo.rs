@@ -49,6 +49,21 @@ pub(crate) mod reg {
 /// The most command words one PUT write runs.
 const BUDGET: u32 = 1 << 20;
 
+/// What the pusher hands PGRAPH.
+pub(crate) enum Delivery<'a> {
+    /// One method.
+    One(Method),
+    /// Parameters of Kelvin's ARRAY_ELEMENT16, in order.
+    Elements16(&'a [u32]),
+}
+
+/// Kelvin's ARRAY_ELEMENT16 method: two vertex indices.
+const ARRAY_ELEMENT16: u32 = 0x1800;
+
+/// The most ARRAY_ELEMENT16 parameters handed over at once (the most a
+/// method header can carry is 2047).
+const ELEMENTS: usize = 256;
+
 /// A DMA object: a window of memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DmaObject {
@@ -150,12 +165,14 @@ impl Pfifo {
 
     /// Runs the push buffer from GET to PUT, delivering methods, until
     /// `deliver` asks to stop (PGRAPH stalled: a trap, a flip): GET then
-    /// points after the method that stalled it.
+    /// points after the method that stalled it. Runs of Kelvin's
+    /// ARRAY_ELEMENT16 (most of a game's methods) are delivered whole, up
+    /// to [`ELEMENTS`] parameters at a time; they never stall.
     pub(crate) fn run(
         &mut self,
         ram: &mut [u8],
         pramin: &[u8],
-        mut deliver: impl FnMut(&mut Self, &mut [u8], Method) -> bool,
+        mut deliver: impl FnMut(&mut Self, &mut [u8], Delivery<'_>) -> bool,
     ) {
         if !self.enabled() {
             return;
@@ -168,6 +185,30 @@ impl Pfifo {
                 break;
             }
             let at = dma.base.wrapping_add(self.get) as usize;
+            if let Some((sub, ARRAY_ELEMENT16, left, false)) = self.run
+                && self.bound[usize::from(sub)].1 == crate::KELVIN
+                && self.put > self.get
+            {
+                // As many as the run, the buffer, the DMA limit and the
+                // budget allow.
+                let n = (left as usize)
+                    .min(((self.put - self.get) / 4) as usize)
+                    .min(((dma.limit - self.get) / 4 + 1) as usize)
+                    .min(budget as usize + 1)
+                    .min(ELEMENTS);
+                if let Some(bytes) = ram.get(at..at + 4 * n) {
+                    let mut words = [0u32; ELEMENTS];
+                    for (w, b) in words.iter_mut().zip(bytes.chunks_exact(4)) {
+                        *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    }
+                    self.get = self.get.wrapping_add(4 * n as u32);
+                    budget -= n as u32 - 1;
+                    self.run =
+                        (left as usize > n).then(|| (sub, ARRAY_ELEMENT16, left - n as u32, false));
+                    deliver(self, ram, Delivery::Elements16(&words[..n]));
+                    continue;
+                }
+            }
             let Some(b) = ram.get(at..at + 4) else { break };
             let word = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
             self.get = self.get.wrapping_add(4);
@@ -175,7 +216,8 @@ impl Pfifo {
                 self.run =
                     (left > 1).then(|| (sub, if inc { method + 4 } else { method }, left - 1, inc));
                 let class = self.bound[usize::from(sub)].1;
-                if deliver(self, ram, Method { subchannel: sub, class, method, param: word }) {
+                let m = Method { subchannel: sub, class, method, param: word };
+                if deliver(self, ram, Delivery::One(m)) {
                     return;
                 }
                 continue;
@@ -219,3 +261,84 @@ xbox_state::fields!(Pfifo {
     bound,
     run,
 });
+
+#[cfg(test)]
+mod tests {
+    use super::{Delivery, ELEMENTS, Pfifo};
+
+    /// What a run delivered: single methods, and ARRAY_ELEMENT16 batches.
+    #[derive(Debug, PartialEq)]
+    enum Got {
+        One(u32, u32),
+        Batch(Vec<u32>),
+    }
+
+    /// A pusher with a DMA object at PRAMIN 0 covering RAM from 0, Kelvin
+    /// bound on subchannel 0, and `words` in the push buffer at 0.
+    fn setup(words: &[u32]) -> (Pfifo, Vec<u8>, Vec<u8>) {
+        let mut pramin = vec![0u8; 0x100];
+        pramin[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // limit
+        let mut ram = vec![0u8; 0x1_0000];
+        for (i, w) in words.iter().enumerate() {
+            ram[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut fifo = Pfifo { push0: 1, dma_push: 1, ..Pfifo::default() };
+        fifo.bound[0] = (0x1234, crate::KELVIN, 0);
+        fifo.put = 4 * words.len() as u32;
+        (fifo, ram, pramin)
+    }
+
+    fn run(fifo: &mut Pfifo, ram: &mut [u8], pramin: &[u8]) -> Vec<Got> {
+        let mut got = Vec::new();
+        fifo.run(ram, pramin, |_, _, d| {
+            got.push(match d {
+                Delivery::One(m) => Got::One(m.method, m.param),
+                Delivery::Elements16(w) => Got::Batch(w.to_vec()),
+            });
+            false
+        });
+        got
+    }
+
+    /// A non-incrementing ARRAY_ELEMENT16 header for `count` parameters.
+    fn elements16(count: u32) -> u32 {
+        0x4000_0000 | count << 18 | 0x1800
+    }
+
+    #[test]
+    fn array_element16_runs_are_delivered_whole_and_in_order() {
+        let n = ELEMENTS as u32 + 3;
+        let mut words = vec![elements16(n)];
+        words.extend(1..=n);
+        words.extend([1 << 18 | 0x17FC, 0]); // BEGIN_END(0)
+        let (mut fifo, mut ram, pramin) = setup(&words);
+        let got = run(&mut fifo, &mut ram, &pramin);
+        let expected = vec![
+            Got::Batch((1..=ELEMENTS as u32).collect()),
+            Got::Batch((ELEMENTS as u32 + 1..=n).collect()),
+            Got::One(0x17FC, 0),
+        ];
+        assert_eq!(got, expected);
+        assert_eq!(fifo.get, fifo.put);
+    }
+
+    #[test]
+    fn a_run_cut_by_put_goes_on_when_put_moves() {
+        let mut words = vec![elements16(4)];
+        words.extend([1, 2, 3, 4]);
+        let (mut fifo, mut ram, pramin) = setup(&words);
+        fifo.put = 4 * 3; // the header and two parameters so far
+        assert_eq!(run(&mut fifo, &mut ram, &pramin), [Got::Batch(vec![1, 2])]);
+        fifo.put = 4 * 5;
+        assert_eq!(run(&mut fifo, &mut ram, &pramin), [Got::Batch(vec![3, 4])]);
+        assert_eq!(fifo.run, None, "the run is over");
+    }
+
+    #[test]
+    fn other_classes_get_array_element16_one_at_a_time() {
+        let (mut fifo, mut ram, pramin) = setup(&[elements16(2), 7, 8]);
+        fifo.bound[0].1 = 0x62;
+        let got = run(&mut fifo, &mut ram, &pramin);
+        assert_eq!(got, [Got::One(0x1800, 7), Got::One(0x1800, 8)]);
+    }
+}

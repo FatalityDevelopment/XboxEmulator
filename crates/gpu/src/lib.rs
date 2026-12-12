@@ -738,7 +738,18 @@ impl Nv2a {
             ..
         } = self;
         let pramin = &pramin[..];
-        pfifo.run(ram, pramin, |fifo, ram, m| {
+        pfifo.run(ram, pramin, |fifo, ram, delivery| {
+            let m = match delivery {
+                pfifo::Delivery::One(m) => m,
+                // ARRAY_ELEMENT16, most of a game's methods (two vertex
+                // indices each): straight to the geometry, past the method
+                // log and the generic dispatch.
+                pfifo::Delivery::Elements16(words) => {
+                    *method_count += words.len() as u64;
+                    kelvin.array_elements16(words, ram);
+                    return false;
+                }
+            };
             let sub = usize::from(m.subchannel);
             match m.method {
                 // Bind an object to the subchannel.
@@ -769,13 +780,6 @@ impl Nv2a {
                 0x012C if fifo.bound[sub].1 == KELVIN => {
                     traps.flips += 1;
                     traps.advance(20);
-                }
-                // ARRAY_ELEMENT16, most of a game's methods (two vertex
-                // indices each): straight to the geometry, past the method
-                // log and the generic dispatch.
-                0x1800 if fifo.bound[sub].1 == KELVIN => {
-                    *method_count += 1;
-                    kelvin.array_element16(m.param, ram);
                 }
                 // FLIP_STALL: wait until the read counter moves on.
                 0x0130 if fifo.bound[sub].1 == KELVIN => {
