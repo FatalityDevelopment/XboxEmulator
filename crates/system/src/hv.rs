@@ -478,8 +478,11 @@ impl Xbox {
         let mut halted = arch.halted;
         let (mut if_set, mut shadow) = (arch.eflags & xbox_cpu::eflags::IF != 0, arch.shadow);
         let mut window = false;
-        // An injected interrupt not delivered yet.
-        let mut pending = false;
+        // An injected interrupt not delivered yet: one the last call left
+        // waiting is still in the processor (the debug server's short
+        // slices leave often; injecting over it lost it, and the PIC kept
+        // its line in service for ever).
+        let mut pending = partition.injection_pending().unwrap_or(false);
         let skip_idle = self.cpu.idle_skip();
         // The registers after the last slice that ran to its deadline with
         // no exit, and whether the guest spins (see `Exit::Canceled`).

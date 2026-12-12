@@ -740,6 +740,20 @@ impl Partition {
         self.set_raw(&[hv::WHvRegisterPendingInterruption], &[v])
     }
 
+    /// Whether an interrupt [`Partition::inject_interrupt`] gave the
+    /// processor is still waiting to be taken. It stays in the processor
+    /// from one [`Partition::run`] to the next.
+    ///
+    /// # Errors
+    ///
+    /// If WHPX refuses.
+    pub fn injection_pending(&self) -> Result<bool, Error> {
+        let mut v = [hv::WHV_REGISTER_VALUE::default()];
+        self.get_raw(&[hv::WHvRegisterPendingInterruption], &mut v)?;
+        // SAFETY: the value of the register asked for.
+        Ok(unsafe { v[0].PendingInterruption.AsUINT64 } & 1 != 0)
+    }
+
     /// Asks for an exit when the processor can take an interrupt (or
     /// stops asking).
     ///
