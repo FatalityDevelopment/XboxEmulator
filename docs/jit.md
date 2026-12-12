@@ -322,8 +322,16 @@ Most of the remaining boot time is not in compiled code:
   skip ahead to the next event. That gives up bit-identical instruction
   counts against the interpreter, so it needs the owner's decision. It is
   the largest win left for the boot.
-- **REP string instructions** in blocks (EXEC with a resumable count, or
-  inline MOVS/STOS).
+- **REP string instructions** in blocks: done (2026-12-12). String
+  instructions (but INS and OUTS) run through `EXEC`; a REP one runs one
+  slice of its loop (4096 iterations at most, as an interpreter step
+  does), and while it is not done the helper says so (`REPEAT`) and the
+  block leaves at it, counted as run. In one second of the boot animation
+  the dispatch loop handed instructions to the interpreter 2.57 million
+  times, nearly all MOVSD and REP MOVSD (Direct3D copying vertex data
+  into the push buffer); now 10,000 times. The run is 3 to 8% faster:
+  the hand-backs were cheaper than they looked, and the copies are still
+  done an element at a time.
 - **STI/CLI and PUSHF/POPF** inline, with STI's interrupt shadow ending
   the block after the next instruction.
 - **Cross-page dispatch from generated code**, through a lookup table like

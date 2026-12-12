@@ -1048,3 +1048,40 @@ fn an_idle_loop_waits_for_the_interrupt_in_one_skip() {
     assert!(m.cpu.is_halted(), "the interrupt ended the wait");
     assert_eq!(m.bus.ram[DATA as usize], 1);
 }
+
+#[test]
+fn string_instructions_run_in_blocks() {
+    // A copy of 10 000 dwords (REP MOVSD: three slices), a REP STOSB of 7,
+    // a single MOVSW and STOSD, then the same backwards; repeated.
+    let mut code = vec![0xFC]; // cld
+    let top = code.len();
+    code.extend([0xBE]); // mov esi, DATA
+    code.extend(DATA.to_le_bytes());
+    code.extend([0xBF]); // mov edi, DATA + 0x10000
+    code.extend((DATA + 0x10000).to_le_bytes());
+    code.extend([0xB9, 0x10, 0x27, 0, 0]); // mov ecx, 10000
+    code.extend([0xF3, 0xA5]); // rep movsd
+    code.extend([0xB9, 7, 0, 0, 0]); // mov ecx, 7
+    code.extend([0xB0, 0x5A]); // mov al, 0x5A
+    code.extend([0xF3, 0xAA]); // rep stosb
+    code.extend([0x66, 0xA5]); // movsw
+    code.extend([0xAB]); // stosd
+    code.extend([0xFD]); // std
+    code.extend([0xA5, 0xAA]); // movsd; stosb
+    code.extend([0xFC]); // cld
+    code.extend([0x4D]); // dec ebp
+    let back = top as i32 - (code.len() as i32 + 2);
+    code.extend([0x75, back as u8]); // jnz top
+    code.push(0xF4);
+    let mut pair = Pair::new(&[&code], |cpu, bus| {
+        for i in 0..40_000u32 {
+            bus.ram[(DATA + i) as usize] = (i * 7) as u8;
+        }
+        cpu.set_reg(reg::EBP, 4);
+    });
+    pair.run(200, 37);
+    pair.run(4_000, 1_000);
+    assert!(pair.jit.cpu.is_halted());
+    let stats = pair.jit.cpu.jit_stats().unwrap();
+    assert!(stats.uncompiled < 10, "string instructions stay in blocks: {stats:?}");
+}
