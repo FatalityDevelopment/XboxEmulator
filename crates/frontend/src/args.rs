@@ -44,7 +44,8 @@ usage:
            [--hdd <disk.img|disk.qcow2> | --hdd-writable <disk.img>] [--dvd <game.iso>]
            [--ram 64|128] [--ms N] [--screenshot out.png]
            [--load-state in.xst] [--save-state out.xst] [--jit | --no-jit]
-           [--no-idle-skip] [--hv | --no-hv] [--window] [--renderer software|vulkan|auto]
+           [--no-idle-skip] [--hv | --no-hv] [--no-gpu-thread] [--window]
+           [--renderer software|vulkan|auto]
            [--debug-server [ADDR:]PORT [--port-file PATH] [--paused]]
                     boot from the reset vector for N ms (default 100, with
                     --window until the window closes) and print the CPU
@@ -71,7 +72,9 @@ usage:
                     on the host CPU through Windows Hypervisor Platform
                     where it can (protected mode with paging; the JIT or
                     the interpreter before that, and under breakpoints):
-                    --hv insists on it, --no-hv turns it off
+                    --hv insists on it, --no-hv turns it off; the NV2A
+                    runs its push buffer on a thread of its own while the
+                    CPU runs on, unless --no-gpu-thread
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
                     disassemble an XBE from its entry point, or a raw binary
                     loaded at --base (default 0)
@@ -117,6 +120,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 jit: false,
                 idle_skip: true,
                 hv: None,
+                gpu_thread: true,
                 window: false,
                 renderer: crate::run::Renderer::Auto,
             };
@@ -140,6 +144,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                     "--no-jit" => jit = Some(false),
                     "--hv" => o.hv = Some(true),
                     "--no-hv" => o.hv = Some(false),
+                    "--no-gpu-thread" => o.gpu_thread = false,
                     "--no-idle-skip" => o.idle_skip = false,
                     "--window" => o.window = true,
                     "--renderer" => {

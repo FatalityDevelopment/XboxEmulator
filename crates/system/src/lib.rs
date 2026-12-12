@@ -12,6 +12,7 @@
 
 pub mod atapi;
 pub mod disk;
+mod gpu_thread;
 #[cfg(windows)]
 mod hv;
 pub mod ide;
@@ -24,6 +25,7 @@ pub mod smbus;
 mod state;
 mod xbox;
 
+pub use gpu_thread::GpuSlot;
 pub use machine::{
     ACI_BASE, ACPI_TIMER_HZ, APERTURE_BASE, APU_BASE, FLASH_BASE, MCPX_BASE, MCPX_SIZE, Machine,
     NV2A_BASE, Unhandled,

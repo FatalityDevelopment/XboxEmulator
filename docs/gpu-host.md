@@ -432,3 +432,26 @@ thread finishes everything and sends back what draws wrote. With the
 hypervisor running the guest, the BIOS dashboard went from 21-22 to 25-27
 fps; with the JIT, from 11.5 to 14.
 
+### The NV2A on its own thread
+
+The push buffer runs on a thread of its own (`crates/system/src/
+gpu_thread.rs`), and the chip is handed over rather than shared: a
+register write that would run the push buffer (PUT, a trap acknowledged,
+a flip counter moved on) only notes it (`Nv2a::set_deferred`,
+`push_pending`), and the console sends the whole `Nv2a` to the thread,
+which runs it and sends it back. The CPU runs on meanwhile; anything that
+needs the chip (a register access, the vblank, a save state, a picture)
+waits for it first (`GpuSlot::get`, `GpuSlot::with`). The run loops take
+it back as soon as it is done, and on the hypervisor the thread stops the
+processor so its interrupt is seen at once. Only RAM is shared, as on the
+console, where the GPU and the CPU race over it the same way: that is
+the module's `unsafe`.
+
+While the chip is away, the guest's waits are not skipped (on the
+hypervisor): they take their real time and overlap the GPU's work, where
+skipping them would make the GPU look instant and the next vblank wait
+for it. The BIOS dashboard on the hypervisor: about 34 real fps (26-30
+without the thread), a few frames in a hundred slipping a vblank when the
+GPU's work for a frame outlasts it; a cold boot reaches the Xbox logo at
+33 fps. `--no-gpu-thread` turns it off.
+

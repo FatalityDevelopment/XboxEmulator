@@ -90,7 +90,8 @@ pub struct Machine {
     /// The IDE channel and its drives.
     pub ide: Ide,
     /// The NV2A.
-    pub gpu: Nv2a,
+    /// The NV2A, here or on its thread (see `gpu_thread.rs`).
+    pub gpu: crate::gpu_thread::GpuSlot,
     cmos: [u8; 128],
     cmos_index: u8,
     port_b: u8,
@@ -145,7 +146,7 @@ impl Machine {
             pci: Pci::new(),
             smbus: SmBus::new(None),
             ide: Ide::new(None, None),
-            gpu: Nv2a::new(ram_mib << 20),
+            gpu: crate::gpu_thread::GpuSlot::new(Nv2a::new(ram_mib << 20)),
             cmos,
             cmos_index: 0,
             port_b: 0,
@@ -206,7 +207,9 @@ impl Machine {
         self.apu = Apu::new();
         self.aci = Aci::new();
         self.settle_all();
-        self.gpu = Nv2a::new(self.ram.len());
+        let threaded = self.gpu.threaded();
+        *self.gpu.get() = Nv2a::new(self.ram.len());
+        self.gpu.get().set_deferred(threaded);
         self.gpu_holding = false;
     }
 
@@ -224,7 +227,7 @@ impl Machine {
     #[cold]
     #[inline(never)]
     fn settle_held(&mut self, addr: u32, len: u32) {
-        let epoch = self.gpu.hold_epoch();
+        let epoch = self.gpu.get().hold_epoch();
         let (clear, seen) = &mut self.clear_pages;
         if *seen != epoch {
             clear.clear();
@@ -238,7 +241,7 @@ impl Machine {
         if known {
             return;
         }
-        if self.gpu.holds(addr, len) {
+        if self.gpu.get().holds(addr, len) {
             self.settle_all();
             return;
         }
@@ -267,13 +270,13 @@ impl Machine {
         if !std::mem::take(&mut self.gpu_ran) {
             return None;
         }
-        Some(if self.gpu_holding { self.gpu.held() } else { Vec::new() })
+        Some(if self.gpu_holding { self.gpu.get().held() } else { Vec::new() })
     }
 
     /// Brings all of RAM up to date with the NV2A's renderer.
     pub fn settle_all(&mut self) {
         if self.gpu_holding {
-            self.gpu.settle(&mut self.ram);
+            self.gpu.get().settle(&mut self.ram);
             self.gpu_holding = false;
         }
     }
@@ -281,7 +284,7 @@ impl Machine {
     /// The scanned-out picture, with every draw in RAM.
     pub fn picture(&mut self) -> Option<xbox_gpu::Picture> {
         self.settle_all();
-        self.gpu.picture(&self.ram)
+        self.gpu.get().picture(&self.ram)
     }
 
     /// The ACPI timer's 24-bit count now.
@@ -370,14 +373,19 @@ impl Machine {
 
     /// Re-drives IRQ 3 from the NV2A's interrupt line.
     pub(crate) fn update_gpu_irq(&mut self) {
-        let level = self.gpu.irq();
+        if self.gpu.away() {
+            // Looked at when it comes back.
+            return;
+        }
+        let level = self.gpu.get().irq();
         self.pic.set_irq(irq::GPU, level);
     }
 
     /// A 32-bit access to the NV2A, if `addr` is in its registers.
     fn gpu_read32(&mut self, addr: u32) -> Option<u32> {
         let off = addr.wrapping_sub(self.nv2a_base);
-        (off < REGISTERS_SIZE && addr & 3 == 0).then(|| self.gpu.read32(off, self.now, &self.ram))
+        (off < REGISTERS_SIZE && addr & 3 == 0)
+            .then(|| self.gpu.get().read32(off, self.now, &self.ram))
     }
 
     fn gpu_write32(&mut self, addr: u32, v: u32) -> bool {
@@ -385,7 +393,7 @@ impl Machine {
         if off >= REGISTERS_SIZE || addr & 3 != 0 {
             return false;
         }
-        self.gpu.write32(off, v, self.now, &mut self.ram);
+        self.gpu.get().write32(off, v, self.now, &mut self.ram);
         self.gpu_written();
         true
     }
@@ -393,11 +401,41 @@ impl Machine {
     /// After a write to the NV2A's registers, which may have run the push
     /// buffer.
     fn gpu_written(&mut self) {
-        let holding = self.gpu.holding();
+        // With the NV2A on its thread, a push buffer run goes there; what
+        // it holds and its interrupt are looked at when it comes back.
+        self.gpu.kick(&mut self.ram);
+        if !self.gpu.away() {
+            self.gpu_synced();
+        }
+    }
+
+    /// Takes the NV2A back if its thread is done, and looks at what it
+    /// holds and its interrupt (the run loops call it often).
+    pub(crate) fn poll_gpu(&mut self) {
+        if self.gpu.take_returned() {
+            self.gpu_synced();
+        }
+    }
+
+    /// Runs the NV2A's push buffer on a thread of its own (see
+    /// `gpu_thread.rs`), or within the register writes again.
+    pub fn set_gpu_thread(&mut self, on: bool) {
+        self.gpu.set_threaded(on);
+    }
+
+    /// What the NV2A's thread calls when it is done (the hypervisor stops
+    /// the CPU, so the run loop sees it at once).
+    pub(crate) fn set_gpu_notify(&mut self, f: Option<crate::gpu_thread::Notify>) {
+        self.gpu.set_notify(f);
+    }
+
+    /// What the NV2A holds and its interrupt, after it ran.
+    fn gpu_synced(&mut self) {
+        let holding = self.gpu.get().holding();
         // Only a push buffer run that left results (a new hold epoch), or
         // results brought back, changes what the renderer holds.
-        if holding != self.gpu_holding || self.gpu.hold_epoch() != self.held_seen {
-            self.held_seen = self.gpu.hold_epoch();
+        if holding != self.gpu_holding || self.gpu.get().hold_epoch() != self.held_seen {
+            self.held_seen = self.gpu.get().hold_epoch();
             self.gpu_ran = true;
         }
         self.gpu_holding = holding;
@@ -409,7 +447,7 @@ impl Machine {
     fn slow_read8(&mut self, addr: u32) -> u8 {
         let gpu = addr.wrapping_sub(self.nv2a_base);
         if gpu < REGISTERS_SIZE {
-            return self.gpu.read8(gpu, self.now, &self.ram);
+            return self.gpu.get().read8(gpu, self.now, &self.ram);
         }
         let apu = addr.wrapping_sub(APU_BASE);
         if apu < APU_SIZE {
@@ -443,7 +481,7 @@ impl Machine {
     fn slow_write8(&mut self, addr: u32, v: u8) {
         let gpu = addr.wrapping_sub(self.nv2a_base);
         if gpu < REGISTERS_SIZE {
-            self.gpu.write8(gpu, v, self.now, &mut self.ram);
+            self.gpu.get().write8(gpu, v, self.now, &mut self.ram);
             return self.gpu_written();
         }
         let apu = addr.wrapping_sub(APU_BASE);
@@ -561,11 +599,11 @@ impl Bus for Machine {
     }
 
     fn needs_service(&mut self) -> bool {
-        self.attention || self.gpu.hold_epoch() != self.epoch_seen
+        self.attention || self.gpu.done() || self.gpu.get().hold_epoch() != self.epoch_seen
     }
 
     fn ram_epoch(&mut self) -> u64 {
-        self.epoch_seen = self.gpu.hold_epoch();
+        self.epoch_seen = self.gpu.get().hold_epoch();
         self.epoch_seen
     }
 
@@ -764,7 +802,7 @@ impl Machine {
             self.apu.save(w);
             self.aci.save(w);
         });
-        w.section("nv2a", |w| self.gpu.save(w));
+        w.section("nv2a", |w| self.gpu.with(|g| g.save(w)));
     }
 
     pub(crate) fn load_state(
@@ -803,6 +841,13 @@ impl Machine {
             self.apu.load(r)?;
             self.aci.load(r)
         })?;
-        r.section("nv2a", |r| self.gpu.load(r))
+        r.section("nv2a", |r| self.gpu.get().load(r))
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        // The NV2A's thread uses RAM: it must be done before RAM goes.
+        self.gpu.get();
     }
 }

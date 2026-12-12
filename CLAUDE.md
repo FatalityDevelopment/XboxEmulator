@@ -80,8 +80,9 @@ No crate may use `unsafe` (`unsafe_code = "forbid"` workspace-wide), with
 exceptions the owner approved, each confined to one module behind a safe
 API, as in Ps2Emulator: `crates/jit` in `src/memory.rs` (executable memory,
 the entry trampoline, the helper callback), `crates/render` in `src/vk.rs`
-(Vulkan) and `crates/hv` in `src/whp.rs` (the Windows Hypervisor
-Platform). The owner approves `unsafe` wherever it buys real speed; keep
+(Vulkan), `crates/hv` in `src/whp.rs` (the Windows Hypervisor
+Platform) and `crates/system` in `src/gpu_thread.rs` (RAM shared with the
+NV2A's thread). The owner approves `unsafe` wherever it buys real speed; keep
 each use confined the same way.
 
 ## Project priorities

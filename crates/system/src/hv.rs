@@ -381,6 +381,12 @@ impl Xbox {
     /// If the host has no usable hypervisor.
     pub fn set_hypervisor(&mut self, on: bool) -> Result<(), String> {
         self.hv = if on { Some(Box::new(Hypervisor::new()?)) } else { None };
+        let notify = self.hv.as_ref().map(|h| {
+            let p = h.partition.clone();
+            let f: crate::gpu_thread::Notify = Arc::new(move || p.cancel());
+            f
+        });
+        self.machine.set_gpu_notify(notify);
         Ok(())
     }
 
@@ -487,6 +493,8 @@ impl Xbox {
         let mut deadline = self.next_deadline();
         let mut result = Ok(());
         while self.cpu.cycles() < end && !self.powered_off {
+            // The NV2A's thread may be done (it stopped the CPU to say so).
+            self.machine.poll_gpu();
             if self.cpu.cycles() >= deadline {
                 self.fire_events();
                 deadline = self.next_deadline();
@@ -509,9 +517,18 @@ impl Xbox {
                     window = true;
                 }
             }
-            if halted || std::mem::take(&mut spinning) {
+            // While the NV2A's thread works, the guest's waits take their
+            // real time (they overlap the GPU's work; skipping them would
+            // make the GPU look instant and the next vblank wait for it).
+            let gpu_busy = self.machine.gpu.away();
+            if std::mem::take(&mut spinning) && !gpu_busy || halted && !gpu_busy {
                 // Nothing to do until the next event.
                 self.cpu.advance_to(deadline.min(end));
+                continue;
+            }
+            if halted {
+                // Halted while the GPU works: wait for it.
+                self.machine.gpu.get();
                 continue;
             }
             // The guest must not see RAM the renderer holds results for:
@@ -521,7 +538,7 @@ impl Xbox {
                 break;
             }
             let mut budget = deadline.min(end).saturating_sub(self.cpu.cycles()).max(1);
-            if idle {
+            if idle && !gpu_busy {
                 // Idling, as far as the last slices showed: a short look
                 // whether it still is, not the whole way to the deadline.
                 budget = budget.min(IDLE_PEEK);
