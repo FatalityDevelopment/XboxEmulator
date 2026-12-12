@@ -417,3 +417,18 @@ array changed) fetches the vertices kept so far first, and the primitive
 goes on the usual way; so does one the renderer refuses. In the BIOS
 dashboard (about 122 vertices a draw) this took 8.2 fps to 10.6.
 
+### The render thread
+
+The graphics renderer runs on a thread of its own (`front.rs`). The
+console's side, the front, keeps track of RAM: a shadow of what the GPU's
+copy holds, which pages it compared since RAM could last change, and what
+draws wrote that RAM does not have yet (what it holds, answered there).
+Each draw or clear goes over with the pages it needs that changed; the
+thread builds it, its shaders and Vulkan's commands, and submits. Draws
+and clears go in batches (128, or at the start of the next push buffer
+run, or a flush): sending each one woke the thread 77,000 times a second,
+which cost more than the thread saved. A flush is the one wait: the
+thread finishes everything and sends back what draws wrote. With the
+hypervisor running the guest, the BIOS dashboard went from 21-22 to 25-27
+fps; with the JIT, from 11.5 to 14.
+

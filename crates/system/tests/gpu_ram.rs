@@ -16,7 +16,7 @@ struct Held {
 }
 
 impl Raster for Held {
-    fn draw(&mut self, _job: &RasterJob, _ram: &mut [u8]) -> bool {
+    fn draw(&mut self, _job: RasterJob, _ram: &mut [u8]) -> bool {
         false
     }
 

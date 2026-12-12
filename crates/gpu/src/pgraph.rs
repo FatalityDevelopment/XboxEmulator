@@ -1021,7 +1021,7 @@ impl Geometry {
                 let indices = tris.iter().flatten().map(|&i| vertices[i]).collect();
                 let job = self.arrays_job(&vertices, indices, surface, ram.len());
                 let mut raster = self.raster.0.take();
-                done = raster.as_deref_mut().is_some_and(|r| r.draw(&job, ram));
+                done = raster.as_deref_mut().is_some_and(|r| r.draw(job, ram));
                 self.raster.0 = raster;
             }
             self.indices = vertices;
@@ -1041,7 +1041,7 @@ impl Geometry {
                 let indices = tris.iter().flatten().map(|&i| i as u32).collect();
                 let job = self.transform_job(&raw, indices, surface, ram.len());
                 let mut raster = self.raster.0.take();
-                let done = raster.as_deref_mut().is_some_and(|r| r.draw(&job, ram));
+                let done = raster.as_deref_mut().is_some_and(|r| r.draw(job, ram));
                 self.raster.0 = raster;
                 if !done {
                     // Refused: transformed and drawn here after all.
@@ -1349,7 +1349,7 @@ impl Geometry {
             );
             if raster.takes_vertices() && self.watch.is_none() {
                 let touched = self.touches(bounds, s, ram.len());
-                if raster.draw(&self.vertex_job(&set, s, touched), ram) {
+                if raster.draw(self.vertex_job(&set, s, touched), ram) {
                     return;
                 }
             }
@@ -1359,7 +1359,7 @@ impl Geometry {
             let held = reads.iter().chain(&writes).any(|&(a, n)| raster.holds(a, n));
             if (pixels >= self.parallel_pixels || held)
                 && self.watch.is_none()
-                && raster.draw(&self.raster_job(&set, bounds, s, (reads, writes)), ram)
+                && raster.draw(self.raster_job(&set, bounds, s, (reads, writes)), ram)
             {
                 return;
             }
@@ -2356,7 +2356,7 @@ mod tests {
     }
 
     impl crate::host::Raster for Recorder {
-        fn draw(&mut self, job: &crate::host::RasterJob, _ram: &mut [u8]) -> bool {
+        fn draw(&mut self, job: crate::host::RasterJob, _ram: &mut [u8]) -> bool {
             let mut log = self.log.lock().unwrap();
             log.0 += 1;
             log.2.extend(&job.writes);
@@ -2438,8 +2438,8 @@ mod tests {
     }
 
     impl crate::host::Raster for Transforms {
-        fn draw(&mut self, job: &crate::host::RasterJob, _ram: &mut [u8]) -> bool {
-            self.jobs.lock().unwrap().push(job.clone());
+        fn draw(&mut self, job: crate::host::RasterJob, _ram: &mut [u8]) -> bool {
+            self.jobs.lock().unwrap().push(job);
             true
         }
 

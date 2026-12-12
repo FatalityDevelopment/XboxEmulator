@@ -49,6 +49,8 @@ const APERTURE: u64 = 0xF000_0000;
 struct Alarm {
     /// The deadline in nanoseconds since `base`; 0 for none.
     deadline: Arc<AtomicU64>,
+    /// The thread is parked (waking it costs a system call: only then).
+    parked: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     base: Instant,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -59,14 +61,29 @@ impl Alarm {
         let deadline = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let base = Instant::now();
-        let (d, s) = (deadline.clone(), stop.clone());
+        let parked = Arc::new(AtomicBool::new(false));
+        let (d, s, p) = (deadline.clone(), stop.clone(), parked.clone());
         let thread = std::thread::Builder::new()
             .name("xbox-hv-alarm".into())
             .spawn(move || {
                 while !s.load(Ordering::Relaxed) {
                     let at = d.load(Ordering::Acquire);
                     if at == 0 {
-                        std::thread::park_timeout(Duration::from_millis(5));
+                        // Spin a little first: the next run usually comes
+                        // within microseconds.
+                        for _ in 0..2000 {
+                            if d.load(Ordering::Acquire) != 0 {
+                                break;
+                            }
+                            std::hint::spin_loop();
+                        }
+                        if d.load(Ordering::Acquire) == 0 {
+                            p.store(true, Ordering::Release);
+                            if d.load(Ordering::Acquire) == 0 {
+                                std::thread::park_timeout(Duration::from_millis(5));
+                            }
+                            p.store(false, Ordering::Release);
+                        }
                         continue;
                     }
                     if base.elapsed().as_nanos() as u64 >= at {
@@ -79,14 +96,16 @@ impl Alarm {
                 }
             })
             .expect("the alarm thread starts");
-        Self { deadline, stop, base, thread: Some(thread) }
+        Self { deadline, parked, stop, base, thread: Some(thread) }
     }
 
     /// Cancels the run `ns` nanoseconds from now.
     fn set(&self, ns: u64) {
         let at = self.base.elapsed().as_nanos() as u64 + ns.max(1);
         self.deadline.store(at, Ordering::Release);
-        if let Some(t) = &self.thread {
+        if self.parked.load(Ordering::Acquire)
+            && let Some(t) = &self.thread
+        {
             t.thread().unpark();
         }
     }

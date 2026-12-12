@@ -215,7 +215,7 @@ pub struct ClearJob {
 pub trait Raster: Send {
     /// Draws `job` into `ram` (reading and writing only its ranges); false
     /// if it cannot, and the software renderer draws it instead.
-    fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool;
+    fn draw(&mut self, job: RasterJob, ram: &mut [u8]) -> bool;
 
     /// Brings `ram` up to date with every draw so far.
     fn flush(&mut self, _ram: &mut [u8]) {}

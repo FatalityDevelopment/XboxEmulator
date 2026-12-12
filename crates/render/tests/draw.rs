@@ -72,7 +72,7 @@ fn a_triangle_lands_where_the_software_renderer_puts_it() {
         return;
     };
     let mut ram = vec![0x11u8; 64 << 10];
-    assert!(r.draw(&job([1.0, 0.0, 0.5, 1.0]), &mut ram));
+    assert!(r.draw(job([1.0, 0.0, 0.5, 1.0]), &mut ram));
     // A draw's results come back on a flush (the NV2A's, at the end of a
     // push buffer run).
     assert!(r.holds(0, 1024));
@@ -144,7 +144,7 @@ fn the_graphics_pipeline_puts_pixels_where_software_does() {
     }
     for swizzled in [false, true] {
         let mut ram = vec![0u8; 1 << 16];
-        assert!(r.draw(&vertex_job([1.0, 0.0, 0.0, 1.0], swizzled), &mut ram));
+        assert!(r.draw(vertex_job([1.0, 0.0, 0.0, 1.0], swizzled), &mut ram));
         r.flush(&mut ram);
         eprintln!("{}", r.stats());
         eprintln!("first bytes {:02x?}", &ram[..16]);
@@ -221,7 +221,7 @@ fn the_graphics_pipeline_reads_vertex_arrays_from_ram() {
         constants: Some(std::sync::Arc::new(constants)),
         ..RasterJob::default()
     };
-    assert!(r.draw(&job, &mut ram));
+    assert!(r.draw(job, &mut ram));
     r.flush(&mut ram);
     let at = |x: usize, y: usize| {
         let o = (y * WIDTH as usize + x) * 4;
