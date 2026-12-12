@@ -342,6 +342,13 @@ impl Assembler {
         self.code.extend([0xf2, 0x0f, opcode, 0xc0 | ((destination & 7) << 3) | (source & 7)]);
     }
 
+    /// A scalar single operation `xmm destination = destination op
+    /// source` (`F3 0F opcode`; 5A converts the source to double
+    /// precision).
+    pub(crate) fn scalar_single(&mut self, opcode: u8, destination: u8, source: u8) {
+        self.code.extend([0xf3, 0x0f, opcode, 0xc0 | ((destination & 7) << 3) | (source & 7)]);
+    }
+
     /// Resolves the jumps and returns the code.
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, AsmError> {
         if self.duplicate {

@@ -204,6 +204,9 @@ pub enum Op {
     /// `temp` = the bits of the single nearest to the double whose bits it
     /// holds (zero-extended), as Rust's `as f32`.
     DoubleToSingle(Temp),
+    /// `temp` = the bits of the double equal to the single in its low 32
+    /// bits, as Rust's `as f64` (a signalling NaN comes out quiet).
+    SingleToDouble(Temp),
     /// Writes the low `width` bytes of `value` to memory `region`, at an
     /// offset formed as for [`Op::LoadMemory`].
     StoreMemory {
@@ -397,6 +400,8 @@ const MISS_STUB: usize = 16;
 struct Entry {
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     offset: usize,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    len: usize,
     layout: Layout,
 }
 
@@ -516,7 +521,7 @@ impl Arena {
                 self.links[self.link_slots.len()] = stub;
                 self.link_slots.push(LinkSlot { stub, layout });
             }
-            self.blocks.push(Entry { offset, layout });
+            self.blocks.push(Entry { offset, len: bytes.len(), layout });
             Ok(BlockId { index, epoch: self.epoch })
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -605,6 +610,19 @@ impl Arena {
         let index = u32::try_from(result >> 44).ok()?.checked_sub(1)?;
         let exists = (index as usize) < self.link_slots.len();
         exists.then_some(LinkId { index, epoch: self.epoch })
+    }
+
+    /// Where block `id`'s host code is: its address and length in bytes
+    /// (for profilers).
+    ///
+    /// # Panics
+    ///
+    /// If `id` is not a block of this arena since its last clear.
+    #[cfg(target_arch = "x86_64")]
+    #[must_use]
+    pub fn code_range(&self, id: BlockId) -> (u64, usize) {
+        let e = self.entry(id);
+        (self.code.address(e.offset), e.len)
     }
 
     /// What block `id` works on.
@@ -936,6 +954,12 @@ fn emit(ops: &[Op], layout: Layout, links: Links, dispatch: u64) -> Result<Emitt
                 assembler.scalar_double(0x5a, 0, 0);
                 assembler.movd_from_xmm(temp, 0);
             }
+            Op::SingleToDouble(temp) => {
+                let temp = register(temp)?;
+                assembler.movq_to_xmm(0, temp);
+                assembler.scalar_single(0x5a, 0, 0);
+                assembler.movq_from_xmm(temp, 0);
+            }
             Op::Label(label) => {
                 let label = target(&mut assembler, label);
                 assembler.bind(label);
@@ -1253,6 +1277,18 @@ mod tests {
                     Op::DoubleToSingle(Temp(9)),
                     Op::Return(Temp(9)),
                 ];
+                let single = (x as f32).to_bits();
+                let back = [
+                    Op::Const(Temp(9), u64::from(single) | 0xDEAD_0000_0000_0000),
+                    Op::SingleToDouble(Temp(9)),
+                    Op::Return(Temp(9)),
+                ];
+                let wide = f64::from_bits(result(&back));
+                let want = f64::from(f32::from_bits(single));
+                assert!(
+                    wide.to_bits() == want.to_bits() || (wide.is_nan() && want.is_nan()),
+                    "{x} as f32 as f64"
+                );
                 let got = result(&ops);
                 assert!(got >> 32 == 0, "zero-extended");
                 let want = x as f32;

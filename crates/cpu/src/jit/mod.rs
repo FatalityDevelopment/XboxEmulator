@@ -98,8 +98,18 @@ pub(crate) mod slot {
     pub(crate) const FPU_FDS: usize = 51;
     /// Marks a selector slot as naming a segment register.
     pub(crate) const FPU_SEG: u64 = 1 << 32;
+    /// The physical registers as doubles, which inline x87 instructions
+    /// work on (see `lower/x87.rs`).
+    pub(crate) const FPU_D: usize = 52;
+    /// A bit per physical register whose double is newer than its 80-bit
+    /// form, which the CPU then takes.
+    pub(crate) const FPU_D_DIRTY: usize = 60;
+    /// Non-zero when inline x87 instructions may take their fast path:
+    /// x87 instructions may run, no exception is pending and every one is
+    /// masked.
+    pub(crate) const FPU_FAST: usize = 61;
     /// How many there are.
-    pub(crate) const COUNT: usize = 52;
+    pub(crate) const COUNT: usize = 62;
 }
 
 /// The helpers blocks call. Each takes three arguments, the last the
@@ -649,7 +659,20 @@ impl Jit {
             let lowered = lower::lower(&list, limit, unchained);
             let layout = Layout { slots: slot::COUNT, memory: self.ram_len, second: FAST_BYTES };
             match self.arena.add(&lowered.ops, layout) {
-                Ok(id) => Some(id),
+                Ok(id) => {
+                    map_block(&self.arena, id, eip, list.len(), || {
+                        list.iter()
+                            .map(|c| {
+                                let at = (c.insn.eip - page_eip) as usize;
+                                let d = crate::disassemble(&page[at..], c.insn.eip, true);
+                                let how = if c.exec.is_some() { "*" } else { " " };
+                                format!("    {:08x}{how} {}", c.insn.eip, d.text)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    });
+                    Some(id)
+                }
                 Err(xbox_jit::Error::Full) => {
                     // Start again with an empty arena (the EXEC entries
                     // went with it: compile anew).
@@ -1194,6 +1217,30 @@ impl<B: Bus> Ctx<'_, B> {
     }
 }
 
+/// With `XBOX_JIT_MAP` set to a file name, notes each compiled block in
+/// it, a line each: its host code's address and length (hex), the guest
+/// EIP and the instruction count (with `XBOX_JIT_MAP_CODE` set too, then
+/// its instructions, indented, `*` marking those with an `EXEC` path); for
+/// mapping a profile's samples in generated code back to guest code.
+fn map_block(arena: &Arena, id: BlockId, eip: u32, count: usize, text: impl FnOnce() -> String) {
+    use std::io::Write;
+    static MAP: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> =
+        std::sync::OnceLock::new();
+    let map = MAP.get_or_init(|| {
+        let path = std::env::var_os("XBOX_JIT_MAP")?;
+        std::fs::File::create(path).ok().map(std::sync::Mutex::new)
+    });
+    if let Some(file) = map {
+        let (address, len) = arena.code_range(id);
+        if let Ok(mut f) = file.lock() {
+            let _ = writeln!(f, "{address:x} {len:x} {eip:08x} {count}");
+            if std::env::var_os("XBOX_JIT_MAP_CODE").is_some() {
+                let _ = writeln!(f, "{}", text());
+            }
+        }
+    }
+}
+
 /// Copies the CPU's x87 state to the slots, which then hold it (not
 /// dirty).
 fn fpu_to_slots(cpu: &Cpu, state: &mut [u64]) {
@@ -1202,10 +1249,16 @@ fn fpu_to_slots(cpu: &Cpu, state: &mut [u64]) {
         state[slot::FPU_M + i] = r.m;
         state[slot::FPU_SE + i] = u64::from(r.se);
     }
+    for (i, r) in f.regs.iter().enumerate() {
+        state[slot::FPU_D + i] = r.to_f64().to_bits();
+    }
+    state[slot::FPU_D_DIRTY] = 0;
     state[slot::FPU_TOP] = u64::from(f.top);
     state[slot::FPU_EMPTY] = u64::from(f.empty);
     state[slot::FPU_SW] = u64::from(f.sw);
-    state[slot::FPU_OK] = u64::from(cpu.fpu_available().is_ok());
+    let ok = cpu.fpu_available().is_ok();
+    state[slot::FPU_OK] = u64::from(ok);
+    state[slot::FPU_FAST] = u64::from(ok && f.sw & crate::x87::sw::ES == 0 && f.cw & 0x3F == 0x3F);
     state[slot::FPU_DIRTY] = 0;
     state[slot::FPU_FIP] = u64::from(f.fip);
     state[slot::FPU_FOP] = u64::from(f.fop);
@@ -1220,6 +1273,7 @@ fn fpu_from_slots(cpu: &mut Cpu, state: &mut [u64]) {
         return;
     }
     state[slot::FPU_DIRTY] = 0;
+    let doubles = std::mem::take(&mut state[slot::FPU_D_DIRTY]);
     let selector = |cpu: &Cpu, v: u64| {
         if v & slot::FPU_SEG != 0 { cpu.segs[(v & 7) as usize].selector } else { v as u16 }
     };
@@ -1228,6 +1282,11 @@ fn fpu_from_slots(cpu: &mut Cpu, state: &mut [u64]) {
     for (i, r) in f.regs.iter_mut().enumerate() {
         r.m = state[slot::FPU_M + i];
         r.se = state[slot::FPU_SE + i] as u16;
+    }
+    for (i, r) in f.regs.iter_mut().enumerate() {
+        if doubles >> i & 1 != 0 {
+            *r = crate::x87::f80::F80::from_f64(f64::from_bits(state[slot::FPU_D + i]));
+        }
     }
     f.top = state[slot::FPU_TOP] as u8 & 7;
     f.empty = state[slot::FPU_EMPTY] as u8;
