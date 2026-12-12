@@ -32,6 +32,7 @@ fn main() -> ExitCode {
         Command::Bench { millions, jit } => bench::bench(millions, jit),
         Command::Disasm(o) => disasm::disasm(&o),
         Command::Run(o) => run::run(&o),
+        Command::Mkiso { folder, out } => mkiso(&folder, &out),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -40,6 +41,41 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `xbox mkiso`: a folder of game files packed into an XISO.
+fn mkiso(folder: &str, out: &str) -> Result<(), String> {
+    let source = std::path::Path::new(folder);
+    if !source.join("default.xbe").is_file() {
+        return Err(format!("{folder} has no default.xbe: not a game folder"));
+    }
+    let target = std::path::Path::new(out);
+    if let (Ok(s), Some(Ok(t))) =
+        (source.canonicalize(), target.parent().map(std::path::Path::canonicalize))
+        && t.starts_with(&s)
+    {
+        return Err(format!("{out} is inside {folder}: write the image somewhere else"));
+    }
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|e| format!("creating {out}: {e}"))?;
+    let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+    let started = std::time::Instant::now();
+    let written = xbox_disc::write_folder(source, &mut writer).map_err(|e| {
+        let _ = std::fs::remove_file(target);
+        e.to_string()
+    })?;
+    std::io::Write::flush(&mut writer).map_err(|e| format!("writing {out}: {e}"))?;
+    println!(
+        "{out}: {} files in {} folders, {:.1} MiB, in {:.1} s",
+        written.files,
+        written.directories,
+        written.bytes as f64 / f64::from(1 << 20),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 /// `xbox info`: an XBE's headers, or a disc's volume, files and XBE.

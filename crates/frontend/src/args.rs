@@ -17,6 +17,13 @@ pub(crate) enum Command {
     Run(Box<crate::run::Options>),
     /// Disassemble an XBE or a raw binary.
     Disasm(crate::disasm::Options),
+    /// Pack a folder (a game's files) into a disc image.
+    Mkiso {
+        /// The folder.
+        folder: String,
+        /// The image to write (must not exist yet).
+        out: String,
+    },
     /// Measure the CPU's speed.
     Bench {
         /// Millions of instructions to run.
@@ -76,6 +83,10 @@ usage:
                     runs the NV2A's push buffer on a thread of its own
                     while the CPU runs on (faster where the host has cores
                     to spare; a few frames may slip a vblank)
+  xbox mkiso <folder> <game.iso>
+                    pack a folder of game files (default.xbe and the rest,
+                    as installed to a console's hard disk) into an XISO
+                    disc image for --dvd; the image must not exist yet
   xbox disasm <file> [--base ADDR] [--start ADDR] [--count N] [--16] [--plain]
                     disassemble an XBE from its entry point, or a raw binary
                     loaded at --base (default 0)
@@ -227,6 +238,18 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             }
             Ok(Command::Disasm(o))
         }
+        "mkiso" => {
+            let mut paths = Vec::new();
+            for arg in args {
+                if arg.starts_with("--") {
+                    return Err(format!("unknown option {arg}"));
+                }
+                paths.push(arg);
+            }
+            let [folder, out]: [String; 2] =
+                paths.try_into().map_err(|_| "mkiso needs a folder and an image to write")?;
+            Ok(Command::Mkiso { folder, out })
+        }
         "bench" => {
             let mut millions = 100;
             let mut jit = false;
@@ -256,6 +279,17 @@ mod tests {
 
     fn parse_str(s: &str) -> Result<Command, String> {
         parse(s.split_whitespace().map(String::from))
+    }
+
+    #[test]
+    fn parses_mkiso() {
+        assert_eq!(
+            parse_str("mkiso games/halo halo.iso"),
+            Ok(Command::Mkiso { folder: "games/halo".into(), out: "halo.iso".into() })
+        );
+        assert!(parse_str("mkiso games/halo").is_err());
+        assert!(parse_str("mkiso a b c").is_err());
+        assert!(parse_str("mkiso a b --force").is_err());
     }
 
     #[test]

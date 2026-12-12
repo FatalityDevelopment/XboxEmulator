@@ -7,7 +7,8 @@ An original Xbox emulator written in Rust. The crates (see
   certificate, sections, library versions, the entry point and kernel
   thunk (retail/debug/Chihiro XOR keys), the kernel import table.
 - `crates/disc` ✱ — `xbox-disc`: game disc images, the XDVDFS file system
-  (XISO and full redump images with their video partition).
+  (XISO and full redump images with their video partition), and writing
+  an XISO from a folder of game files.
 - `crates/cpu` ✱ — `xbox-cpu`: the x86 core (Pentium III Coppermine):
   the integer interpreter in real and protected mode, segmentation,
   paging with a software TLB, exceptions and interrupts, the system
@@ -138,6 +139,7 @@ cargo run --release -p xbox -- info game.iso [--files]     # disc volume (and XD
 cargo run --release -p xbox -- run --flash flash.bin [--mcpx mcpx.bin] [--eeprom e.bin] [--hdd disk.img] [--dvd game.iso] [--ms N] [--screenshot out.png]   # boot headless (--hdd: raw or qcow2; --hdd-writable lets a raw image be written)
 cargo run --release -p xbox -- run --flash flash.bin ... --ms 900 --save-state boot.xst   # boot once, keep the moment
 cargo run --release -p xbox -- run --flash flash.bin ... --load-state boot.xst --ms 50 --screenshot s.png   # come back to it in a fraction of a second
+cargo run --release -p xbox -- mkiso <game folder> game.iso   # pack an installed game's files into an XISO for --dvd
 cargo run --release -p xbox -- disasm default.xbe [--start A] [--count N]  # or a raw binary: --base A [--16]
 cargo run --release -p xbox -- bench [--millions N] [--jit] # CPU speed in MIPS (--jit: compiled blocks)
 cargo run --release -p xbox -- run --flash flash.bin ... --jit   # the same boot with the JIT (spin loops skip time)

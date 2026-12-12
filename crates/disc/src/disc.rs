@@ -22,7 +22,7 @@ pub const VOLUME_MAGIC: &[u8; 20] = b"MICROSOFT*XBOX*MEDIA";
 pub const PARTITION_OFFSETS: [u64; 4] = [0, 0x1830_0000, 0x0FD9_0000, 0x0208_0000];
 
 /// Where the second copy of the magic is in the volume descriptor.
-const MAGIC_TAIL: usize = 0x7EC;
+pub(crate) const MAGIC_TAIL: usize = 0x7EC;
 
 /// Directory tables larger than this are malformed (real ones are a few
 /// sectors).
