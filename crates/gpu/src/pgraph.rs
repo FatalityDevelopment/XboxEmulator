@@ -676,7 +676,8 @@ impl Geometry {
     ) -> crate::host::RasterJob {
         let mut job = self.transform_job(&[], indices, s, ram);
         let (lo, hi) = vertices.iter().fold((u32::MAX, 0), |(l, h), &i| (l.min(i), h.max(i)));
-        let mut attributes: Vec<f32> = self.attrs.iter().flatten().copied().collect();
+        let mut attributes: Vec<f32> = Vec::with_capacity(attr::COUNT * 8);
+        attributes.extend(self.attrs.iter().flatten());
         let mut descriptors = [0u32; attr::COUNT * 4];
         let mut mask = 0u16;
         for (a, base, stride, format) in self.arrays() {
@@ -854,11 +855,21 @@ impl Geometry {
 
     /// ARRAY_ELEMENT16 (0x1800): vertices `v & 0xFFFF` and `v >> 16`.
     pub(crate) fn array_element16(&mut self, v: u32, ram: &mut [u8]) {
+        self.array_elements16(&[v], ram);
+    }
+
+    /// A run of ARRAY_ELEMENT16 parameters.
+    pub(crate) fn array_elements16(&mut self, words: &[u32], ram: &mut [u8]) {
         if self.by_index() {
-            self.indices.extend([v & 0xFFFF, v >> 16]);
+            self.indices.reserve(2 * words.len());
+            for &v in words {
+                self.indices.extend([v & 0xFFFF, v >> 16]);
+            }
         } else {
-            self.fetch(v & 0xFFFF, ram);
-            self.fetch(v >> 16, ram);
+            for &v in words {
+                self.fetch(v & 0xFFFF, ram);
+                self.fetch(v >> 16, ram);
+            }
         }
     }
 
@@ -1022,10 +1033,9 @@ impl Geometry {
         }
         if self.gpu && !self.indices.is_empty() {
             let vertices = std::mem::take(&mut self.indices);
-            let tris = triangle_indices(self.primitive, vertices.len());
-            let mut done = tris.is_empty();
+            let mut done = triangle_count(self.primitive, vertices.len()) == 0;
             if !done {
-                let indices = tris.iter().flatten().map(|&i| vertices[i]).collect();
+                let indices = triangle_list(self.primitive, vertices.len(), |i| vertices[i]);
                 let job = self.arrays_job(&vertices, indices, surface, ram.len());
                 let mut raster = self.raster.0.take();
                 done = raster.as_deref_mut().is_some_and(|r| r.draw(job, ram));
@@ -1043,15 +1053,15 @@ impl Geometry {
         }
         if std::mem::take(&mut self.gpu) {
             let raw = std::mem::take(&mut self.raw);
-            let tris = triangle_indices(self.primitive, raw.len());
-            if !tris.is_empty() {
-                let indices = tris.iter().flatten().map(|&i| i as u32).collect();
+            if triangle_count(self.primitive, raw.len()) > 0 {
+                let indices = triangle_list(self.primitive, raw.len(), |i| i as u32);
                 let job = self.transform_job(&raw, indices, surface, ram.len());
                 let mut raster = self.raster.0.take();
                 let done = raster.as_deref_mut().is_some_and(|r| r.draw(job, ram));
                 self.raster.0 = raster;
                 if !done {
                     // Refused: transformed and drawn here after all.
+                    let tris = triangle_indices(self.primitive, raw.len());
                     let vs: Vec<Vertex> = raw.iter().map(|a| self.transform(a)).collect();
                     let mut raster = self.raster.0.take();
                     self.triangles(&vs, &tris, ram, surface, raster.as_deref_mut());
@@ -1102,25 +1112,66 @@ impl Geometry {
     }
 }
 
+/// How many triangles a primitive of `n` vertices makes.
+fn triangle_count(primitive: u32, n: usize) -> usize {
+    match primitive {
+        prim::TRIANGLES => n / 3,
+        prim::TRIANGLE_STRIP | prim::TRIANGLE_FAN | prim::POLYGON => n.saturating_sub(2),
+        prim::QUADS => n / 4 * 2,
+        prim::QUAD_STRIP => n.saturating_sub(2) / 2 * 2,
+        _ => 0,
+    }
+}
+
+/// Calls `f` with each triangle (vertex indices) of a primitive of `n`
+/// vertices, in order.
+fn for_each_triangle(primitive: u32, n: usize, mut f: impl FnMut([usize; 3])) {
+    match primitive {
+        prim::TRIANGLES => {
+            for t in 0..n / 3 {
+                f([3 * t, 3 * t + 1, 3 * t + 2]);
+            }
+        }
+        prim::TRIANGLE_STRIP => {
+            for i in 2..n {
+                f(if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] });
+            }
+        }
+        prim::TRIANGLE_FAN | prim::POLYGON => {
+            for i in 2..n {
+                f([0, i - 1, i]);
+            }
+        }
+        prim::QUADS => {
+            for q in 0..n / 4 {
+                f([4 * q, 4 * q + 1, 4 * q + 2]);
+                f([4 * q, 4 * q + 2, 4 * q + 3]);
+            }
+        }
+        prim::QUAD_STRIP => {
+            for q in 0..n.saturating_sub(2) / 2 {
+                let b = 2 * q;
+                f([b, b + 1, b + 3]);
+                f([b, b + 3, b + 2]);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The triangles (vertex indices) of a primitive of `n` vertices.
 fn triangle_indices(primitive: u32, n: usize) -> Vec<[usize; 3]> {
-    match primitive {
-        prim::TRIANGLES => (0..n / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
-        prim::TRIANGLE_STRIP => {
-            (2..n).map(|i| if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] }).collect()
-        }
-        prim::TRIANGLE_FAN | prim::POLYGON => (2..n).map(|i| [0, i - 1, i]).collect(),
-        prim::QUADS => (0..n / 4)
-            .flat_map(|q| [[4 * q, 4 * q + 1, 4 * q + 2], [4 * q, 4 * q + 2, 4 * q + 3]])
-            .collect(),
-        prim::QUAD_STRIP => (0..n.saturating_sub(2) / 2)
-            .flat_map(|q| {
-                let b = 2 * q;
-                [[b, b + 1, b + 3], [b, b + 3, b + 2]]
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
+    let mut out = Vec::with_capacity(triangle_count(primitive, n));
+    for_each_triangle(primitive, n, |t| out.push(t));
+    out
+}
+
+/// The triangles of a primitive of `n` vertices as a flat index list,
+/// each vertex index mapped through `map`, allocated once.
+fn triangle_list(primitive: u32, n: usize, map: impl Fn(usize) -> u32) -> Vec<u32> {
+    let mut out = Vec::with_capacity(triangle_count(primitive, n) * 3);
+    for_each_triangle(primitive, n, |t| out.extend(t.map(&map)));
+    out
 }
 
 /// A fragment's interpolated values.

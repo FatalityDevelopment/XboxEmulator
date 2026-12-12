@@ -372,7 +372,7 @@ impl Front {
 fn spans(writes: &[(u32, u32)]) -> Vec<(u32, u32)> {
     let mut sorted = writes.to_vec();
     sorted.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::new();
+    let mut out: Vec<(u32, u32)> = Vec::with_capacity(4);
     for (a, n) in sorted {
         let end = a.saturating_add(n);
         match out.last_mut() {
