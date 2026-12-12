@@ -606,10 +606,10 @@ impl Jit {
                     // instruction running into the next page may have its
                     // opcode there.)
                     let pure = cross.is_none()
-                        && !matches!(d.kind, Kind::X87(_))
+                        && !matches!(d.kind, Kind::X87(_) | Kind::MovQ(_))
                         && (!raw || !matches!(opcode, Some(0xD8..=0xDF | 0x9B | 0x0F)));
                     let fpu = cross.is_some()
-                        || matches!(d.kind, Kind::X87(_))
+                        || matches!(d.kind, Kind::X87(_) | Kind::MovQ(_))
                         || (raw && touches_fpu(opcode_bytes(page, page_eip, at)));
                     self.execs.push(Exec { insn, raw, pure, fpu, cross });
                     Some(self.execs.len() as u32 - 1)
@@ -1137,7 +1137,7 @@ impl<B: Bus> Ctx<'_, B> {
             );
             result
         } else {
-            // An x87 access to flat memory: its page goes in the fast TLB
+            // An x87 or MMX access to flat memory: its page goes in the fast TLB
             // after it, as a block's own loads and stores put theirs, so
             // the inline path finds it next time (pages only x87
             // instructions touch would miss it for ever).
@@ -1147,6 +1147,11 @@ impl<B: Bus> Ctx<'_, B> {
                 {
                     let store = matches!(op, 0xD9 | 0xDD) && matches!(insn.d.reg, 2 | 3);
                     Some((cpu.effective(&m), store))
+                }
+                (Kind::MovQ(op), crate::decode::Form::Mem(m))
+                    if m.addr32 && matches!(m.seg, Seg::Ds | Seg::Es | Seg::Ss) =>
+                {
+                    Some((cpu.effective(&m), op != 0x6F))
                 }
                 _ => None,
             };

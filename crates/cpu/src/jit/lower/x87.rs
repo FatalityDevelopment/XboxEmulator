@@ -330,6 +330,71 @@ impl Lower {
         self.push(Op::Label(done));
     }
 
+    /// MOVQ or MOVNTQ (opcode `op`): the fast path, and `EXEC` entry `id`
+    /// when it does not apply. The fast path needs CR0.EM and TS clear
+    /// and no x87 exception pending, and memory in RAM through the fast
+    /// TLB; it moves the 64 bits, sets the written register's exponent
+    /// and sign to all ones, then TOP to 0 and every tag valid, as the CPU
+    /// does (MMX instructions leave the x87 pointers alone).
+    pub(super) fn mmx_move(&mut self, op: u8, insn: &Insn, id: u32) {
+        let d = &insn.d;
+        let (bail, done) = (self.label(), self.label());
+        self.stores = true;
+        self.push(Op::Const(X, 1));
+        self.push(Op::Store(slot::WROTE, X));
+        self.push(Op::Load(X, slot::FPU_OK));
+        self.push(Op::JumpIfZero(X, bail));
+        self.push(Op::Load(X, slot::FPU_SW));
+        self.push(Op::AndConst(X, i32::from(sw::ES)));
+        self.push(Op::JumpIfNotZero(X, bail));
+        let ones = |l: &mut Self, r: u8| {
+            l.push(Op::Const(X, 0xFFFF));
+            l.push(Op::Store(slot::FPU_SE + usize::from(r), X));
+        };
+        match (op, d.rm) {
+            (0x6F, Form::Mem(m)) => {
+                self.address(&m);
+                self.lookup_bytes(8, false, bail);
+                self.push(Op::LoadChecked {
+                    temp: R,
+                    address: PHYS,
+                    width: Width::Double,
+                    region: Region::Main,
+                    outside: bail,
+                });
+                self.push(Op::Store(slot::FPU_M + usize::from(d.reg), R));
+                ones(self, d.reg);
+            }
+            (_, Form::Mem(m)) => {
+                self.address(&m);
+                self.push(Op::Load(R, slot::FPU_M + usize::from(d.reg)));
+                self.lookup_bytes(8, true, bail);
+                self.push(Op::StoreChecked {
+                    address: PHYS,
+                    value: R,
+                    width: Width::Double,
+                    region: Region::Main,
+                    outside: bail,
+                });
+            }
+            (_, Form::Reg(r)) => {
+                let (from, to) = if op == 0x6F { (r, d.reg) } else { (d.reg, r) };
+                self.push(Op::Load(R, slot::FPU_M + usize::from(from)));
+                self.push(Op::Store(slot::FPU_M + usize::from(to), R));
+                ones(self, to);
+            }
+        }
+        self.push(Op::Const(X, 0));
+        self.push(Op::Store(slot::FPU_TOP, X));
+        self.push(Op::Store(slot::FPU_EMPTY, X));
+        self.push(Op::Const(X, 1));
+        self.push(Op::Store(slot::FPU_DIRTY, X));
+        self.push(Op::Jump(done));
+        self.push(Op::Label(bail));
+        self.x87_fallback(id, insn.eip);
+        self.push(Op::Label(done));
+    }
+
     /// Runs the instruction through `EXEC`, keeping the flags as they are
     /// in the block's mode (x87 instructions of the fast path do not
     /// change them, and `EXEC` would leave them in explicit form, which

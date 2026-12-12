@@ -89,7 +89,7 @@ impl Cpu {
 
     /// MMX instructions: #UD with CR0.EM, #NM with CR0.TS, then a pending
     /// x87 exception.
-    fn mmx_available(&mut self) -> Result<()> {
+    pub(crate) fn mmx_available(&mut self) -> Result<()> {
         if self.cr0 & cr0::EM != 0 {
             return ud();
         }
