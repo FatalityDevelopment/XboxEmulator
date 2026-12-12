@@ -77,12 +77,16 @@ impl Alarm {
                             }
                             std::hint::spin_loop();
                         }
-                        if d.load(Ordering::Acquire) == 0 {
-                            p.store(true, Ordering::Release);
-                            if d.load(Ordering::Acquire) == 0 {
+                        // Parked, then the deadline looked at again; `set`
+                        // stores the deadline, then looks whether to unpark:
+                        // sequentially consistent, so one of the two sees
+                        // the other (else a cancel could be 5 ms late).
+                        if d.load(Ordering::SeqCst) == 0 {
+                            p.store(true, Ordering::SeqCst);
+                            if d.load(Ordering::SeqCst) == 0 {
                                 std::thread::park_timeout(Duration::from_millis(5));
                             }
-                            p.store(false, Ordering::Release);
+                            p.store(false, Ordering::SeqCst);
                         }
                         continue;
                     }
@@ -102,8 +106,8 @@ impl Alarm {
     /// Cancels the run `ns` nanoseconds from now.
     fn set(&self, ns: u64) {
         let at = self.base.elapsed().as_nanos() as u64 + ns.max(1);
-        self.deadline.store(at, Ordering::Release);
-        if self.parked.load(Ordering::Acquire)
+        self.deadline.store(at, Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst)
             && let Some(t) = &self.thread
         {
             t.thread().unpark();
@@ -523,7 +527,16 @@ impl Xbox {
             if took < 100_000 {
                 hv.overhead = (hv.overhead * 63 + took) / 64;
             }
-            let ran = cycles_of(took.saturating_sub(hv.overhead) + 500).max(1);
+            // A run the alarm ended ran its slice; one an exit ended is
+            // charged at most 20 µs, so the host's noise (another thread
+            // on the core, the laptop's clock) cannot make the guest's
+            // interrupt work late for the vblank.
+            let canceled = matches!(run, Ok((Exit::Canceled, _)));
+            let ran = if canceled {
+                budget
+            } else {
+                cycles_of(took.saturating_sub(hv.overhead).min(20_000) + 500).max(1)
+            };
             hv.alarm.clear();
             self.cpu.advance_to(self.cpu.cycles() + ran);
             self.machine.now = self.cpu.cycles();

@@ -23,7 +23,7 @@ use crate::Xbox;
 /// Identifies a save state file.
 pub const MAGIC: &[u8; 8] = b"XBOXSTAT";
 /// Format version, raised whenever a component's state changes shape.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 /// A save state that cannot be loaded; the console is left as it was.
 pub type StateError = Error;

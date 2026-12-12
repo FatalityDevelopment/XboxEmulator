@@ -46,6 +46,8 @@ pub struct Apu {
     pub writes: std::collections::VecDeque<(u32, u32)>,
     /// Idle voices the front end has yet to be told about.
     idle: std::collections::VecDeque<u32>,
+    /// Voices turned off, reported at the next frame.
+    stopping: std::collections::VecDeque<u32>,
 }
 
 /// How many writes [`Apu::writes`] keeps.
@@ -71,6 +73,7 @@ impl Apu {
             regs: vec![0; (APU_SIZE / 4) as usize],
             writes: std::collections::VecDeque::new(),
             idle: std::collections::VecDeque::new(),
+            stopping: std::collections::VecDeque::new(),
         }
     }
 
@@ -95,10 +98,18 @@ impl Apu {
     }
 
     /// Runs an audio frame: the voice processor reports an idle voice to
-    /// the front end, if one is waiting and the front end runs.
+    /// the front end, if one is waiting and the front end runs, then the
+    /// voices turned off since the last frame.
     pub fn frame(&mut self, ram: &mut [u8]) {
-        if !self.idle.is_empty() {
-            FrontEnd { regs: &mut self.regs, ram, idle: &mut self.idle }.trap_idle_voice();
+        if !self.idle.is_empty() || !self.stopping.is_empty() {
+            let mut fe = FrontEnd {
+                regs: &mut self.regs,
+                ram,
+                idle: &mut self.idle,
+                stopping: &mut self.stopping,
+            };
+            fe.trap_idle_voice();
+            fe.finish_stops();
         }
     }
 
@@ -128,8 +139,13 @@ impl Apu {
             }
             o if VP_PIO.contains(&o) => {
                 self.regs[(o / 4) as usize] = value;
-                FrontEnd { regs: &mut self.regs, ram, idle: &mut self.idle }
-                    .method(o - VP_PIO.start, value);
+                FrontEnd {
+                    regs: &mut self.regs,
+                    ram,
+                    idle: &mut self.idle,
+                    stopping: &mut self.stopping,
+                }
+                .method(o - VP_PIO.start, value);
             }
 
             _ => self.regs[(offset / 4) as usize] = value,
@@ -151,7 +167,7 @@ impl Apu {
 }
 
 // The write log is for debuggers: a load keeps it.
-xbox_state::fields!(Apu { regs, idle });
+xbox_state::fields!(Apu { regs, idle, stopping });
 
 #[cfg(test)]
 mod tests {
@@ -179,8 +195,9 @@ mod tests {
         apu.write32(0x2_0124, 2, &mut ram);
         assert!(!apu.irq());
         apu.write32(0x2_0128, 2, &mut ram);
-        assert!(apu.irq());
+        assert!(!apu.irq(), "not during the method: at the next frame");
         apu.frame(&mut ram);
+        assert!(apu.irq());
         assert_eq!(apu.read32(0x1000) & 0x41, 0x41, "voice event, and the summary bit");
         apu.write32(0x1000, 0xFFFF_FFFF, &mut ram);
         assert!(!apu.irq(), "acknowledged");
