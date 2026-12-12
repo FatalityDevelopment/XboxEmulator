@@ -113,6 +113,8 @@ pub struct Machine {
     /// The NV2A's registers were written (its renderer may hold more)
     /// since [`Machine::held_pages`] last looked.
     gpu_ran: bool,
+    /// The renderer's hold epoch when `gpu_ran` was last set.
+    held_seen: u64,
     /// The NV2A's hold epoch the JIT last asked for
     /// ([`Bus::ram_epoch`]).
     epoch_seen: u64,
@@ -154,6 +156,7 @@ impl Machine {
             ram_replaced: false,
             gpu_holding: false,
             gpu_ran: false,
+            held_seen: 0,
             epoch_seen: 0,
             clear_pages: (Vec::new(), u64::MAX),
         }
@@ -390,8 +393,14 @@ impl Machine {
     /// After a write to the NV2A's registers, which may have run the push
     /// buffer.
     fn gpu_written(&mut self) {
-        self.gpu_holding = self.gpu.holding();
-        self.gpu_ran = true;
+        let holding = self.gpu.holding();
+        // Only a push buffer run that left results (a new hold epoch), or
+        // results brought back, changes what the renderer holds.
+        if holding != self.gpu_holding || self.gpu.hold_epoch() != self.held_seen {
+            self.held_seen = self.gpu.hold_epoch();
+            self.gpu_ran = true;
+        }
+        self.gpu_holding = holding;
         self.update_gpu_irq();
     }
 

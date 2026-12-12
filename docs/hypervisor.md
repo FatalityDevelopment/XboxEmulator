@@ -48,7 +48,13 @@ uses the interpreter). It is on by default where the host offers it
   what its vblank interrupt will change. A run that reaches its deadline
   with the registers as the last such run left them is such a wait, and
   the time goes straight to the next event, as the JIT's idle skip does
-  (`--no-idle-skip` turns it off).
+  (`--no-idle-skip` turns it off). So does a device poll: the same
+  instruction reading the same register 16 times in a row with nothing
+  between. The dashboard's DirectSound code waits for space in the APU's
+  FIFO, which only grows at its 0.67 ms frames; each poll is an exit
+  costing 10 to 30 µs of the host's time and half a microsecond of the
+  guest's, so one frame's wait took over a thousand exits, and runs lost
+  stretches of frames.
 - **Interrupts** from the PIC are injected when the guest can take them
   (IF set, no interrupt shadow, or halted) and no injected one is still
   waiting (overwriting it would lose it, with the PIC keeping it in
@@ -86,8 +92,7 @@ shows the pictures as its fps.
 
 The BIOS dashboard from the same save state, three emulated seconds, on a
 6-core laptop (i7-8750H): the JIT presents every frame at 11.5 real fps;
-the hypervisor 17–21 in most runs, though a run can still fall behind for
-a stretch (its GPU work late for the vblank). The guest's own code is then about a tenth of the emulation
+the hypervisor presents every frame too, at 21–22 real fps. The guest's own code is then about a tenth of the emulation
 thread; the NV2A's command processing and the renderer are the rest. A
 cold boot to the boot animation runs at about 38 fps.
 
