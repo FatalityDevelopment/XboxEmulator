@@ -36,6 +36,8 @@ use std::{
 
 use ash::vk;
 
+const _: () = assert!(cfg!(target_endian = "little"), "words are copied as they are");
+
 /// Why the GPU could not be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub(crate) String);
@@ -161,6 +163,29 @@ impl Buffer {
         // are waited for), and `bytes` cannot overlap it.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.as_ptr().add(offset), bytes.len());
+        }
+    }
+
+    /// Copies `words` (little-endian, as the device reads them) to
+    /// `offset` of a host buffer.
+    ///
+    /// # Panics
+    ///
+    /// As [`Buffer::write`].
+    pub(crate) fn write_words(&mut self, offset: usize, words: &[u32]) {
+        let mapped = self.mapped.expect("a host buffer");
+        assert!(!self.is_busy(), "a buffer the GPU is using");
+        let bytes = std::mem::size_of_val(words);
+        let end = offset.checked_add(bytes).expect("no overflow");
+        assert!(end as u64 <= self.size, "{end} bytes in a {}-byte buffer", self.size);
+        // SAFETY: as in `write`; x86 and ARM hosts are little-endian, as
+        // Vulkan devices read these words (checked at compile time below).
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                words.as_ptr().cast::<u8>(),
+                mapped.as_ptr().add(offset),
+                bytes,
+            );
         }
     }
 
@@ -323,6 +348,9 @@ pub(crate) struct FixedState {
     /// The stencil test, if on: compare op, fail, depth fail and pass ops;
     /// the compare mask, write mask and reference.
     pub(crate) stencil: Option<(vk::CompareOp, [vk::StencilOp; 3], u32, u32, u32)>,
+    /// Which faces are culled, and which winding is the front.
+    pub(crate) cull: vk::CullModeFlags,
+    pub(crate) front: vk::FrontFace,
 }
 
 /// One command of a [`Step::Render`].
@@ -487,7 +515,7 @@ struct Candidate {
 /// Storage buffers of the graphics pipelines' shared layout.
 pub(crate) const GRAPHICS_BUFFERS: u32 = 2;
 /// Push constant bytes of the graphics pipelines' shared layout.
-pub(crate) const GRAPHICS_IMMEDIATES: u32 = 16;
+pub(crate) const GRAPHICS_IMMEDIATES: u32 = 32;
 
 /// Whether `physical` can run the graphics pipeline: Vulkan 1.3 (dynamic
 /// rendering and dynamic depth and stencil state), the dynamic blend
@@ -1210,6 +1238,8 @@ impl Vulkan {
             vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
             vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
             vk::DynamicState::COLOR_WRITE_MASK_EXT,
+            vk::DynamicState::CULL_MODE,
+            vk::DynamicState::FRONT_FACE,
         ];
         let formats = [vk::Format::R8G8B8A8_UNORM];
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
@@ -1911,6 +1941,8 @@ impl Vulkan {
                         );
                         graphics.eds3.cmd_set_color_blend_equation(commands, 0, &[equation]);
                         graphics.eds3.cmd_set_color_write_mask(commands, 0, &[state.write_mask]);
+                        device.cmd_set_cull_mode(commands, state.cull);
+                        device.cmd_set_front_face(commands, state.front);
                         device.cmd_set_depth_test_enable(commands, state.depth_test.is_some());
                         device.cmd_set_depth_write_enable(commands, state.depth_write);
                         device.cmd_set_depth_compare_op(

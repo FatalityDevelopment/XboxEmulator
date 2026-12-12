@@ -61,7 +61,7 @@ fn job(color: [f32; 4]) -> RasterJob {
         invocations: 4 * 64,
         reads: Vec::new(),
         writes: vec![(0, 1024)],
-        vertices: Vec::new(),
+        ..RasterJob::default()
     }
 }
 
@@ -129,7 +129,7 @@ fn vertex_job(color: [f32; 4], swizzled: bool) -> RasterJob {
         vertices.extend_from_slice(&color);
         vertices.extend_from_slice(&[0.0; 24]);
     }
-    RasterJob { words: w, invocations: 0, reads: Vec::new(), writes: vec![(0, 1024)], vertices }
+    RasterJob { words: w, writes: vec![(0, 1024)], vertices, ..RasterJob::default() }
 }
 
 #[test]

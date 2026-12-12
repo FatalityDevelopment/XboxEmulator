@@ -42,8 +42,8 @@ mod vsh;
 
 pub use display::{Mode, Picture};
 pub use host::{
-    ClearJob, RASTER_SPIRV, RASTER_WORKGROUP, Raster, RasterJob, SHADER_COMMON, SHADER_SHADING,
-    VERTEX_FLOATS, spirv,
+    ATTRIBUTES, ClearJob, RASTER_SPIRV, RASTER_WORKGROUP, Raster, RasterJob, SHADER_COMMON,
+    SHADER_SHADING, VERTEX_FLOATS, spirv,
 };
 pub use kelvin::KELVIN;
 pub use pfifo::{DmaObject, Method, dma_object};

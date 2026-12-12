@@ -184,9 +184,13 @@ const HEADER: &str = "
 
 struct Immediates {
     state: u32,
+    constants: u32,
+    attributes: u32,
+    indices: u32,
     width: f32,
     height: f32,
     depth_scale: f32,
+    unused: u32,
 }
 
 var<immediate> imm: Immediates;
