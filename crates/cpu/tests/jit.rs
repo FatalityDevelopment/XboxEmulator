@@ -654,6 +654,67 @@ fn x87_programs_match_the_interpreter() {
 }
 
 #[test]
+fn leave_and_hint_nops_run_in_blocks() {
+    let mut code = Vec::new();
+    code.push(0x55); // push ebp
+    code.extend([0x89, 0xE5]); // mov ebp, esp
+    code.extend([0x83, 0xEC, 0x10]); // sub esp, 16
+    code.extend([0x89, 0x4D, 0xFC]); // mov [ebp - 4], ecx
+    code.extend([0x0F, 0x18, 0x06]); // prefetchnta [esi]
+    code.extend([0x0F, 0x1F, 0x40, 0x00]); // nop dword [eax + 0]
+    code.extend([0x03, 0x5D, 0xFC]); // add ebx, [ebp - 4]
+    code.push(0xC9); // leave
+    code.push(0x49); // dec ecx
+    let back = -(code.len() as i32 + 2);
+    code.extend([0x75, back as u8]); // jnz CODE
+    code.push(0xF4);
+    let mut pair = Pair::new(&[&code], |cpu, _| {
+        cpu.set_reg(reg::ECX, 40);
+        cpu.set_reg(reg::EBX, 0);
+        cpu.set_reg(reg::EBP, 0x1234);
+        cpu.set_reg(reg::ESI, ESI);
+    });
+    pair.run(1000, 1000);
+    assert!(pair.jit.cpu.is_halted());
+    assert_eq!(pair.jit.cpu.reg(reg::EBX), (1..=40).sum::<u32>());
+    assert_eq!(pair.jit.cpu.reg(reg::EBP), 0x1234);
+}
+
+#[test]
+fn mmx_moves_run_in_blocks() {
+    let mut code = Vec::new();
+    code.extend([0x0F, 0x6F, 0x06]); // movq mm0, [esi]
+    code.extend([0x0F, 0x6F, 0x4E, 0x08]); // movq mm1, [esi + 8]
+    code.extend([0x0F, 0x6F, 0xD1]); // movq mm2, mm1
+    code.extend([0x0F, 0x7F, 0xC3]); // movq mm3, mm0 (the 7F form)
+    code.extend([0x0F, 0xE7, 0x17]); // movntq [edi], mm2
+    code.extend([0x0F, 0x7F, 0x5F, 0x08]); // movq [edi + 8], mm3
+    code.extend([0x83, 0xC6, 0x10]); // add esi, 16
+    code.extend([0x83, 0xC7, 0x10]); // add edi, 16
+    code.push(0x49); // dec ecx
+    let back = -(code.len() as i32 + 2);
+    code.extend([0x75, back as u8]); // jnz CODE
+    code.extend([0x0F, 0x77]); // emms
+    code.extend([0xD9, 0xE8]); // fld1
+    code.extend([0xD9, 0x1F]); // fstp dword [edi]
+    code.push(0xF4);
+    let mut pair = Pair::new(&[&code], |cpu, bus| {
+        cpu.set_reg(reg::ECX, 12);
+        cpu.set_reg(reg::ESI, DATA);
+        cpu.set_reg(reg::EDI, DATA + 0x400);
+        for (i, b) in bus.ram[DATA as usize..DATA as usize + 0x100].iter_mut().enumerate() {
+            *b = (i * 7 + 3) as u8;
+        }
+    });
+    pair.run(1000, 1000);
+    assert!(pair.jit.cpu.is_halted());
+    let d = DATA as usize;
+    let ram = &pair.jit.bus.ram;
+    assert_eq!(ram[d + 0x400..d + 0x408], ram[d + 8..d + 16]);
+    assert_eq!(ram[d + 0x408..d + 0x410], ram[d..d + 8]);
+}
+
+#[test]
 fn self_modifying_code_in_the_running_block() {
     // patch: mov eax, imm32 — its immediate is incremented each round by
     // the block itself, before it reaches it.

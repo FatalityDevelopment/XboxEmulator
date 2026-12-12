@@ -5,7 +5,7 @@
 //! Reference: Intel SDM volume 2, each instruction.
 
 use crate::cpu::reg;
-use crate::decode::{Operand, Size};
+use crate::decode::{ModRm, Operand, Size};
 use crate::error::{Result, ud};
 use crate::segment::Seg;
 use crate::{Bus, Cpu};
@@ -169,6 +169,24 @@ fn binary(op: u8, a: u64, b: u64) -> Option<u64> {
 }
 
 impl Cpu {
+    /// MOVQ (`6F`, `7F`) and MOVNTQ (`E7`). Availability has been checked.
+    pub(crate) fn mmx_move<B: Bus>(&mut self, bus: &mut B, op: u8, m: ModRm) -> Result<()> {
+        if op == 0x6F {
+            let v = self.mm_source(bus, m)?;
+            self.fpu.mmx_enter();
+            self.fpu.set_mm(m.reg, v);
+            return Ok(());
+        }
+        let v = self.fpu.mm(m.reg);
+        match m.op {
+            Operand::Reg(r) if op == 0x7F => self.fpu.set_mm(r, v),
+            Operand::Mem(seg, off) => self.write_mem64(bus, seg, off, v)?,
+            Operand::Reg(_) => return ud(),
+        }
+        self.fpu.mmx_enter();
+        Ok(())
+    }
+
     /// The MMX opcodes. Availability has been checked.
     pub(super) fn mmx<B: Bus>(&mut self, bus: &mut B, op: u8) -> Result<()> {
         if op == 0x77 {
@@ -187,20 +205,7 @@ impl Cpu {
                 self.write_op(bus, Size::Dword, m.op, v)?;
                 self.fpu.mmx_enter();
             }
-            0x6F => {
-                let v = self.mm_source(bus, m)?;
-                self.fpu.mmx_enter();
-                self.fpu.set_mm(m.reg, v);
-            }
-            0x7F | 0xE7 => {
-                let v = self.fpu.mm(m.reg);
-                match m.op {
-                    Operand::Reg(r) if op == 0x7F => self.fpu.set_mm(r, v),
-                    Operand::Mem(seg, off) => self.write_mem64(bus, seg, off, v)?,
-                    Operand::Reg(_) => return ud(),
-                }
-                self.fpu.mmx_enter();
-            }
+            0x6F | 0x7F | 0xE7 => self.mmx_move(bus, op, m)?,
             0x70 => {
                 let src = self.mm_source(bus, m)?;
                 let imm = u32::from(self.fetch8(bus)?);

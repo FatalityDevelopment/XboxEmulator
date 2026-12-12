@@ -16,7 +16,7 @@
 //! limit) are cached, and an entry also records the code segment's default
 //! size, which decoding depends on.
 
-use crate::decode::{Form, Mem, NO_REG, Prefixes, Size};
+use crate::decode::{Form, Mem, NO_REG, Prefixes, Rep, Size};
 use crate::error::{Result, ud};
 use crate::segment::Seg;
 use crate::{Bus, Cpu, reg};
@@ -82,8 +82,14 @@ pub(crate) enum Kind {
     Imul3,
     /// An x87 instruction, opcode D8 to DF (the ModRM byte in `imm`).
     X87(u8),
-    /// NOP.
+    /// NOP, PREFETCHh and the hint NOPs (`0F 18`–`1F`, whose operand is
+    /// never touched).
     Nop,
+    /// LEAVE.
+    Leave,
+    /// MOVQ mm, mm/m64 (`6F`), MOVQ mm/m64, mm (`7F`) or MOVNTQ m64, mm
+    /// (`E7`).
+    MovQ(u8),
     /// An encoding of one of these opcodes that raises #UD.
     Ud,
 }
@@ -219,6 +225,19 @@ impl Cpu {
                     (d.reg, d.rm) = self.modrm_form(bus)?;
                     d.kind = Kind::Imul2;
                 }
+                0x18..=0x1F => {
+                    (d.reg, d.rm) = self.modrm_form(bus)?;
+                    d.kind = Kind::Nop;
+                }
+                // MMX takes no 66, F2 or F3.
+                0x6F | 0x7F | 0xE7 if !self.p.has66 && self.p.rep == Rep::None => {
+                    (d.reg, d.rm) = self.modrm_form(bus)?;
+                    d.kind = if op == 0xE7 && matches!(d.rm, Form::Reg(_)) {
+                        Kind::Ud
+                    } else {
+                        Kind::MovQ(op)
+                    };
+                }
                 0xB6 | 0xB7 | 0xBE | 0xBF => {
                     (d.reg, d.rm) = self.modrm_form(bus)?;
                     let from = if op & 1 == 0 { Size::Byte } else { Size::Word };
@@ -341,6 +360,7 @@ impl Cpu {
                     d.imm = u32::from(self.last_modrm);
                     d.kind = Kind::X87(op);
                 }
+                0xC9 => d.kind = Kind::Leave,
                 0xC2 | 0xC3 => {
                     if op == 0xC2 {
                         d.imm = u32::from(self.fetch16(bus)?);
@@ -466,6 +486,13 @@ impl Cpu {
                 let v = self.pop(bus, size)?;
                 self.set(size, d.reg, v);
             }
+            Kind::Leave => {
+                let bp = self.regs[reg::EBP];
+                let sp = if self.segs[Seg::Ss as usize].big { bp } else { bp & 0xFFFF };
+                let v = self.read(bus, Seg::Ss, sp, size)?;
+                self.set_sp(sp.wrapping_add(size.bytes()));
+                self.set(size, reg::EBP as u8, v);
+            }
             Kind::Jcc(cc) => {
                 if self.flags.cond(cc) {
                     self.jump_relative(d.imm)?;
@@ -544,6 +571,10 @@ impl Cpu {
             Kind::X87(op) => {
                 self.fpu_available()?;
                 self.x87_decoded(bus, op, d.reg, rm, d.imm as u8)?;
+            }
+            Kind::MovQ(op) => {
+                self.mmx_available()?;
+                self.mmx_move(bus, op, crate::decode::ModRm { reg: d.reg, op: rm })?;
             }
             Kind::Nop => {}
             Kind::Ud => return ud(),

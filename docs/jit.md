@@ -73,6 +73,10 @@ three ways:
   popping forms), FCOM/FCOMP of m32, m64 and ST(i), FCOMPP, FCHS, FABS,
   FLD1, FLDZ and FNSTSW AX, each with `EXEC` behind it for the cases it
   does not handle.
+  MOVQ and MOVNTQ, the MMX moves, likewise: their fast path needs CR0.EM
+  and TS clear, no x87 exception pending and RAM through the fast TLB.
+  LEAVE, and PREFETCHh and the hint NOPs (`0F 18`–`1F`, which touch
+  nothing), are plain inline instructions.
 - **Through the `EXEC` helper**, which runs the instruction on the CPU
   inside the block. This covers the other decoded-path instructions (MUL,
   DIV, rotates, shifts by CL, x87, accesses through FS or with 16-bit

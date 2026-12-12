@@ -132,9 +132,10 @@ pub(super) fn how(d: &Decoded) -> How {
     }
     match d.kind {
         Kind::Shift if !matches!(d.reg, 4..=7) => How::Exec,
-        Kind::ShiftCl | Kind::X87(_) => How::Exec,
+        Kind::ShiftCl | Kind::X87(_) | Kind::MovQ(_) => How::Exec,
         Kind::Group3 if d.reg > 3 => How::Exec,
         Kind::Push | Kind::PushImm | Kind::Pop if d.size == Size::Byte => How::Not,
+        Kind::Leave if d.size != Size::Dword => How::Exec,
         _ => How::Inline,
     }
 }
@@ -1051,6 +1052,9 @@ impl Lower {
             {
                 return self.x87(op, form, &insn, id);
             }
+            if let Kind::MovQ(op) = insn.d.kind {
+                return self.mmx_move(op, &insn, id);
+            }
             return self.exec(id, insn.eip, redo, repeat);
         }
         let d = &insn.d;
@@ -1142,6 +1146,16 @@ impl Lower {
                 self.push_address(size);
                 self.store(size, R, eip);
                 self.push(Op::Store(slot::REGS + crate::reg::ESP, LIN));
+            }
+            Kind::Leave => {
+                // ESP = EBP, then POP EBP (SS is flat and 32-bit here).
+                self.push(Op::Load(LIN, slot::REGS + crate::reg::EBP));
+                self.load(R, Size::Dword, eip);
+                self.push(Op::Load(A, slot::REGS + crate::reg::EBP));
+                self.push(Op::AddConst(A, 4));
+                self.push(Op::ZeroExtend32(A));
+                self.push(Op::Store(slot::REGS + crate::reg::ESP, A));
+                self.write_reg(Size::Dword, crate::reg::EBP as u8, R);
             }
             Kind::Pop => {
                 self.push(Op::Load(LIN, slot::REGS + crate::reg::ESP));
@@ -1272,7 +1286,9 @@ impl Lower {
                 self.set_flags(lazy::STORED, size, false, Some(B));
             }
             Kind::Nop => {}
-            Kind::Ud | Kind::ShiftCl | Kind::X87(_) => unreachable!("not compiled inline"),
+            Kind::Ud | Kind::ShiftCl | Kind::X87(_) | Kind::MovQ(_) => {
+                unreachable!("not compiled inline")
+            }
         }
     }
 
