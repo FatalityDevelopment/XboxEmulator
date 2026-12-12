@@ -33,6 +33,9 @@ const BATCH: usize = 128;
 /// Requests queued at most before the console waits for the renderer.
 const QUEUE: usize = 32;
 
+/// A draw's write spans and its surfaces' RAM.
+type Targets = (Vec<(u32, u32)>, [(u64, u64); 2]);
+
 /// What the render thread is asked to do.
 enum Request {
     /// Draws and clears, in order (sent together: waking the thread for
@@ -71,6 +74,10 @@ pub(crate) struct Front {
     pending_pages: Vec<u64>,
     /// Draws and clears not sent yet (see [`Request::Batch`]).
     queued: Vec<Request>,
+    /// The last draw's write spans and surfaces, already checked and
+    /// pending in this run: a draw to the same ones skips them (most draws
+    /// are).
+    last_targets: Option<Targets>,
     pub(crate) draws: u64,
 }
 
@@ -100,6 +107,7 @@ impl Front {
             pending: Vec::new(),
             pending_pages: Vec::new(),
             queued: Vec::new(),
+            last_targets: None,
             draws: 0,
         }
     }
@@ -165,6 +173,7 @@ impl Front {
     /// draws do not hold.
     pub(crate) fn begin_run(&mut self) {
         self.checked.fill(0);
+        self.last_targets = None;
         // The last run's draws go to the thread now.
         self.send_queued();
     }
@@ -178,6 +187,7 @@ impl Front {
             self.valid = vec![false; len.div_ceil(PAGE)];
             let words = len.div_ceil(PAGE).div_ceil(64);
             self.checked = vec![0; words];
+            self.last_targets = None;
             self.pending_pages = vec![0; words];
         }
     }
@@ -259,14 +269,17 @@ impl Front {
         self.track(ram);
         let surfaces = surface_ranges(&job.words);
         let writes = spans(&job.writes);
-        let ranges = job
-            .reads
-            .iter()
-            .chain(&writes)
-            .map(|&(a, n)| (u64::from(a), u64::from(n)))
-            .chain(surfaces);
-        let uploads = self.changed(ranges, ram);
-        self.note_writes(&writes);
+        let same = self.last_targets.as_ref().is_some_and(|(w, s)| *w == writes && *s == surfaces);
+        let reads = job.reads.iter().map(|&(a, n)| (u64::from(a), u64::from(n)));
+        let uploads = if same {
+            self.changed(reads, ram)
+        } else {
+            let targets = writes.iter().map(|&(a, n)| (u64::from(a), u64::from(n)));
+            let uploads = self.changed(reads.chain(targets).chain(surfaces), ram);
+            self.note_writes(&writes);
+            self.last_targets = Some((writes, surfaces));
+            uploads
+        };
         self.draws += 1;
         let len = ram.len();
         self.queue(Request::Draw(job, uploads, len))
@@ -306,6 +319,7 @@ impl Front {
     fn flush_where(&mut self, ram: &mut [u8], wanted: impl Fn((u32, u32)) -> bool) {
         // Whoever asked may write RAM next.
         self.checked.fill(0);
+        self.last_targets = None;
         if self.pending.is_empty() {
             return;
         }

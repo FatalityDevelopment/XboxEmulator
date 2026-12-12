@@ -551,10 +551,7 @@ impl Geometry {
             0x1720..=0x175C => self.array_offset[((method - 0x1720) / 4) as usize] = v,
             0x1760..=0x179C => self.array_format[((method - 0x1760) / 4) as usize] = v,
             0x17FC => self.begin_end(v, ram, surface),
-            0x1800 => {
-                self.array_vertex(v & 0xFFFF, ram);
-                self.array_vertex(v >> 16, ram);
-            }
+            0x1800 => self.array_element16(v, ram),
             0x1808 => self.array_vertex(v, ram),
             0x1810 => {
                 let start = v & 0x00FF_FFFF;
@@ -853,6 +850,16 @@ impl Geometry {
     /// renderer transforms this primitive and has had no other vertex.
     fn by_index(&self) -> bool {
         self.gpu && self.raw.is_empty() && self.inline.is_empty()
+    }
+
+    /// ARRAY_ELEMENT16 (0x1800): vertices `v & 0xFFFF` and `v >> 16`.
+    pub(crate) fn array_element16(&mut self, v: u32, ram: &mut [u8]) {
+        if self.by_index() {
+            self.indices.extend([v & 0xFFFF, v >> 16]);
+        } else {
+            self.fetch(v & 0xFFFF, ram);
+            self.fetch(v >> 16, ram);
+        }
     }
 
     /// Vertex `index` of the vertex arrays: kept as an index, or fetched.

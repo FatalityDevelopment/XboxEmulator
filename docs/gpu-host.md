@@ -461,3 +461,14 @@ Pictures (the window's, a screenshot) bring back only the scanned-out
 surface's draws (`Raster::flush_range`), not everything the renderer
 holds: reading it all back each frame cost the window 2.4 GB in 8 s.
 
+### Per-draw costs
+
+ARRAY_ELEMENT16 (0x1800, two vertex indices) is most of a game's methods
+(62% in the BIOS dashboard, 2.5 million a second): the push buffer loop
+hands it straight to the geometry, past the method log, the state record
+and Kelvin's generic dispatch (which builds the surface description). The
+render front remembers the last draw's write spans and surfaces: a draw
+to the same ones in the same run skips checking and marking them again
+(about 300 pages a draw). Together, the dashboard went from about 30 to
+33 real fps.
+

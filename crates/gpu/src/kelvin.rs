@@ -55,6 +55,12 @@ pub(crate) struct Kelvin {
 
 impl Kelvin {
     /// A method with its (translated) parameter.
+    /// ARRAY_ELEMENT16: two vertices from the vertex arrays (see
+    /// `Nv2a::push_methods`, which calls it directly).
+    pub(crate) fn array_element16(&mut self, v: u32, ram: &mut [u8]) {
+        self.geometry.array_element16(v, ram);
+    }
+
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], pramin: &[u8]) {
         match method {
             0x0194 => self.dma_color = dma_object(pramin, v),
