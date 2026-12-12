@@ -175,7 +175,8 @@ struct Immediates {
     width: f32,
     height: f32,
     depth_scale: f32,
-    unused: u32,
+    // A bit per attribute the vertices do not share (see RasterJob).
+    per_vertex: u32,
 }
 
 var<immediate> imm: Immediates;
@@ -197,9 +198,16 @@ fn v4(b: u32) -> vec4<f32> {
     return vec4<f32>(data[b], data[b + 1u], data[b + 2u], data[b + 3u]);
 }
 
-// Input register `i` of the vertex.
+// Input register `i` of the vertex: its own value if the vertices'
+// values differ, else the one they share (at the start).
 fn input_register(i: u32) -> vec4<f32> {
-    return v4(imm.attributes + vertex * 64u + i * 4u);
+    let bit = 1u << i;
+    if (imm.per_vertex & bit) == 0u {
+        return v4(imm.attributes + i * 4u);
+    }
+    let stride = countOneBits(imm.per_vertex) * 4u;
+    let at = countOneBits(imm.per_vertex & (bit - 1u)) * 4u;
+    return v4(imm.attributes + 64u + vertex * stride + at);
 }
 
 // Constant `i`, clamped to the 192 there are.

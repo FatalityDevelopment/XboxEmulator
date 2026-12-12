@@ -391,3 +391,14 @@ one readback per frame (about 1.2 MB at 640×480), not by drawing.
   loading, naga at build time) and its frontend's `--window`: the
   structure to copy.
 - The Vulkan specification; `ash` documentation.
+
+### Attributes the vertices share
+
+A draw of untransformed vertices sends each attribute once if every
+vertex has the same value, and per vertex only those that differ
+(`RasterJob::varying`, a bit per attribute; the vertex shader reads the
+shared value or the vertex's own). In the BIOS dashboard a draw has about
+122 vertices and only the position varies in most: 16 bytes a vertex
+instead of 256, which took the renderer's share of the emulation thread
+from 19.5% to 12.5%.
+

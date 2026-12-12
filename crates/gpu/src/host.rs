@@ -148,12 +148,18 @@ pub struct RasterJob {
     /// only the state (up to the triangles), with no triangle or bin.
     pub vertices: Vec<f32>,
     /// For a renderer that [transforms](Raster::takes_transforms): the
-    /// vertices untransformed, [`ATTRIBUTES`] four-float attributes each
-    /// (as the vertex program sees its inputs), and the triangles as
-    /// indices into them, three a triangle. The state words then also say
-    /// at `SHADER + 12..16` whether culling is on, the cull face, the
-    /// front face (the GL enums) and whether a vertex program runs.
+    /// vertices untransformed, as the vertex program sees its
+    /// [`ATTRIBUTES`] four-float inputs, and the triangles as indices into
+    /// them, three a triangle. The attributes the vertices share come
+    /// first, all [`ATTRIBUTES`] of the first vertex; then each vertex's
+    /// own values of those in [`RasterJob::varying`], in order. The state
+    /// words then also say at `SHADER + 12..16` whether culling is on,
+    /// the cull face, the front face (the GL enums) and whether a vertex
+    /// program runs.
     pub attributes: Vec<f32>,
+    /// A bit per attribute whose value differs between the vertices (see
+    /// [`RasterJob::attributes`]).
+    pub varying: u16,
     /// See [`RasterJob::attributes`].
     pub indices: Vec<u32>,
     /// The vertex program (its instructions from the start slot to the
