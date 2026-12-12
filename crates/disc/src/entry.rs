@@ -64,7 +64,7 @@ pub(crate) struct RawEntry {
 }
 
 /// The fixed part of an entry, before the name.
-const FIXED: usize = 14;
+pub(crate) const FIXED: usize = 14;
 
 impl RawEntry {
     /// Reads the entry at `offset` in a directory table. `None` when it is

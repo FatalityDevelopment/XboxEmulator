@@ -9,14 +9,17 @@
 //!
 //! Images are several gigabytes, so the disc is read through any
 //! [`Read`](std::io::Read) + [`Seek`](std::io::Seek) source on demand,
-//! never loaded whole.
+//! never loaded whole. [`write_folder`] makes an XISO from a folder (a
+//! game installed to a console's hard disk, say), streaming its files.
 //!
 //! Reference: xboxdevwiki "XDVDFS", "Xbox Game Disc".
 
 mod disc;
 mod entry;
 mod error;
+mod write;
 
 pub use disc::{Disc, PARTITION_OFFSETS, SECTOR_SIZE, VOLUME_MAGIC, VOLUME_SECTOR};
 pub use entry::{Entry, attributes};
 pub use error::DiscError;
+pub use write::{WriteError, Written, write_folder};
