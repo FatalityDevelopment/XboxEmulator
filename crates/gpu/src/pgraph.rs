@@ -664,13 +664,15 @@ impl Geometry {
             u32::from(self.program_mode),
         ]);
         let (reads, writes) = self.touches((s.x0, s.x1, s.y0, s.y1), s, ram);
+        let (attributes, varying) = pack_attributes(raw);
         crate::host::RasterJob {
             words,
             invocations: 0,
             reads,
             writes,
             vertices: Vec::new(),
-            attributes: raw.iter().flatten().flatten().copied().collect(),
+            attributes,
+            varying,
             indices,
             program: self.program_mode.then(|| self.program.code_shared()),
             constants: Some(self.program.constants_shared()),
@@ -1964,8 +1966,58 @@ xbox_state::fields!(Geometry {
     clip_max,
 });
 
+/// The vertices' attributes as a [`RasterJob`](crate::host::RasterJob)
+/// holds them: the first vertex's, then each vertex's values of those that
+/// differ between them (most draws vary only a few of the sixteen); and
+/// the mask of those.
+fn pack_attributes(raw: &[[[f32; 4]; attr::COUNT]]) -> (Vec<f32>, u16) {
+    let Some(first) = raw.first() else { return (Vec::new(), 0) };
+    let bits = |v: &[f32; 4]| v.map(f32::to_bits);
+    let mut varying = 0u16;
+    for v in &raw[1..] {
+        for (i, (a, b)) in v.iter().zip(first).enumerate() {
+            if bits(a) != bits(b) {
+                varying |= 1 << i;
+            }
+        }
+        if varying == u16::MAX {
+            break;
+        }
+    }
+    let n = varying.count_ones() as usize;
+    let mut out = Vec::with_capacity(attr::COUNT * 4 + raw.len() * n * 4);
+    out.extend(first.iter().flatten());
+    if n > 0 {
+        for v in raw {
+            for (i, a) in v.iter().enumerate() {
+                if varying & (1 << i) != 0 {
+                    out.extend_from_slice(a);
+                }
+            }
+        }
+    }
+    (out, varying)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn attributes_are_packed_by_what_varies() {
+        use super::{attr, pack_attributes};
+        let mut a = [[[0.5f32; 4]; attr::COUNT]; 3];
+        for (k, v) in a.iter_mut().enumerate() {
+            v[0] = [k as f32, 1.0, 2.0, 1.0];
+            v[9] = [0.0, k as f32 * 0.5, 0.0, 0.0];
+        }
+        let (packed, varying) = pack_attributes(&a);
+        assert_eq!(varying, 1 << 0 | 1 << 9);
+        // The first vertex's sixteen, then two attributes a vertex.
+        assert_eq!(packed.len(), attr::COUNT * 4 + 3 * 2 * 4);
+        assert_eq!(packed[..attr::COUNT * 4], *a[0].as_flattened());
+        assert_eq!(packed[64 + 8..64 + 16], [1.0, 1.0, 2.0, 1.0, 0.0, 0.5, 0.0, 0.0]);
+        assert_eq!(pack_attributes(&a[..1]), (a[0].as_flattened().to_vec(), 0));
+    }
+
     /// A vertex at screen (`x`, `y`) with depth `w`, its colour's red `r`.
     fn at_w(x: f32, y: f32, w: f32, r: f32) -> super::Vertex {
         super::Vertex {
