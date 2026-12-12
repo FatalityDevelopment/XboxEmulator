@@ -15,6 +15,6 @@ fn the_demo_flash_sets_up_the_display_and_draws() {
     // Frame 0, pixel (10, 1): blue x = 10, green y = 1, red x ^ y = 11.
     let at = 0x1_0000 + 2560 + 10 * 4;
     assert_eq!(&x.machine.ram()[at..at + 4], &[10, 1, 11, 0]);
-    let picture = x.machine.gpu.picture(x.machine.ram()).unwrap();
+    let picture = x.machine.picture().unwrap();
     assert_eq!(&picture.rgb[(640 + 10) * 3..][..3], &[11, 1, 10]);
 }

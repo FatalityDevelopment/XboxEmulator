@@ -245,6 +245,9 @@ pub struct Nv2a {
     kelvin: Kelvin,
     methods: VecDeque<Method>,
     method_count: u64,
+    /// Push buffer runs that left results on the renderer (see
+    /// [`Nv2a::hold_epoch`]); the host's, not saved.
+    held_runs: u64,
 }
 
 impl Nv2a {
@@ -281,6 +284,7 @@ impl Nv2a {
             kelvin: Kelvin::default(),
             methods: VecDeque::new(),
             method_count: 0,
+            held_runs: 0,
         }
     }
 
@@ -595,13 +599,42 @@ impl Nv2a {
         self.kelvin.draw_stats()
     }
 
-    /// Runs the push buffer up to PUT and hands the methods out; RAM is up
-    /// to date with every draw when it returns.
+    /// Runs the push buffer up to PUT and hands the methods out. The
+    /// renderer may still hold its draws' results when it returns: they
+    /// stay on the host GPU, which goes on drawing while the CPU runs, until
+    /// something else needs those bytes of RAM (see [`Nv2a::holds`]).
     fn push(&mut self, ram: &mut [u8]) {
         self.push_methods(ram);
+        if self.holding() {
+            self.held_runs += 1;
+        }
+    }
+
+    /// Whether the renderer holds results that RAM does not have yet.
+    pub fn holding(&mut self) -> bool {
+        self.kelvin.raster().as_deref().is_some_and(Raster::holding)
+    }
+
+    /// Whether the renderer may hold results for `addr..addr + len` that
+    /// RAM does not have yet: anything else reading or writing those bytes
+    /// must [`Nv2a::settle`] first.
+    pub fn holds(&mut self, addr: u32, len: u32) -> bool {
+        self.kelvin.raster().as_ref().is_some_and(|r| r.holding() && r.holds(addr, len))
+    }
+
+    /// Brings RAM up to date with every draw (waiting for the renderer).
+    pub fn settle(&mut self, ram: &mut [u8]) {
         if let Some(r) = self.kelvin.raster() {
             r.flush(ram);
         }
+    }
+
+    /// A count that grows with each push buffer run that leaves results
+    /// on the renderer: RAM accesses that bypass the bus must stop then
+    /// (see `xbox_cpu::Bus::ram_epoch`).
+    #[must_use]
+    pub fn hold_epoch(&self) -> u64 {
+        self.held_runs
     }
 
     fn push_methods(&mut self, ram: &mut [u8]) {

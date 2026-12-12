@@ -40,6 +40,26 @@ const STAGING_MIN: usize = 1 << 20;
 /// soon as it is full, the device is idle, or something needs its results.
 const BATCH: usize = 16;
 
+/// Ranges of results held at which they are merged.
+const PENDING_MERGE: usize = 256;
+
+/// Sorts `ranges` (address, length) and merges those that overlap or
+/// touch.
+fn merge(ranges: &mut Vec<(u32, u32)>) {
+    ranges.sort_unstable();
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for &(a, n) in ranges.iter() {
+        let end = u64::from(a) + u64::from(n);
+        match merged.last_mut() {
+            Some((b, m)) if u64::from(a) <= u64::from(*b) + u64::from(*m) => {
+                *m = (end.max(u64::from(*b) + u64::from(*m)) - u64::from(*b)) as u32;
+            }
+            _ => merged.push((a, n)),
+        }
+    }
+    *ranges = merged;
+}
+
 /// Draws staged but not yet submitted: they share one staging buffer.
 #[derive(Default)]
 struct Batch {
@@ -285,6 +305,11 @@ impl VulkanRaster {
             self.submit_batch()?;
         }
 
+        if self.pending.len() >= PENDING_MERGE {
+            // Results may stay here across many push buffer runs: the same
+            // surfaces, over and over.
+            merge(&mut self.pending);
+        }
         for &(a, n) in &job.writes {
             self.pending.push((a, n));
             for p in (a as usize / PAGE)..(a as usize + n as usize).div_ceil(PAGE) {
@@ -447,6 +472,10 @@ impl Raster for VulkanRaster {
         }
     }
 
+    fn holding(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     fn name(&self) -> String {
         format!("vulkan ({})", self.vulkan.name())
     }
@@ -534,6 +563,10 @@ impl Raster for Starting {
 
     fn holds(&self, address: u32, length: u32) -> bool {
         self.raster.as_ref().is_some_and(|r| r.holds(address, length))
+    }
+
+    fn holding(&self) -> bool {
+        self.raster.as_ref().is_some_and(Raster::holding)
     }
 
     fn name(&self) -> String {

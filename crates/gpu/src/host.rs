@@ -122,8 +122,9 @@ pub struct RasterJob {
 /// changed) on the device: RAM has them after [`Raster::flush`]. The NV2A
 /// flushes before anything else reads or writes bytes a renderer
 /// [holds](Raster::holds) (its software drawing, clears, vertex fetch, a
-/// semaphore release), and at the end of each push buffer run, before RAM
-/// goes back to the CPU: then a run's draws are waited for once.
+/// semaphore release); after a push buffer run the console does, before
+/// the CPU, a DMA, the display or a save state touches them (see
+/// `Nv2a::holds`). Meanwhile the device draws while the CPU runs.
 pub trait Raster: Send {
     /// Draws `job` into `ram` (reading and writing only its ranges); false
     /// if it cannot, and the software renderer draws it instead.
@@ -135,6 +136,11 @@ pub trait Raster: Send {
     /// Whether draws may have changed `address..address + length` without
     /// RAM having it yet.
     fn holds(&self, _address: u32, _length: u32) -> bool {
+        false
+    }
+
+    /// Whether draws may have changed any of RAM without RAM having it yet.
+    fn holding(&self) -> bool {
         false
     }
 

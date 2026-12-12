@@ -330,6 +330,8 @@ pub(crate) struct Jit {
     /// The dispatch loop left an address to the interpreter: it runs up
     /// to a block's worth of instructions there.
     cold: bool,
+    /// The bus's [`Bus::ram_epoch`] the fast entries were made in.
+    ram_epoch: u64,
 }
 
 /// What a block found in the dispatch table relies on beyond what blocks
@@ -411,6 +413,7 @@ impl Jit {
             dispatch_key: None,
             visits: HashMap::new(),
             cold: false,
+            ram_epoch: 0,
         })
     }
 
@@ -789,6 +792,12 @@ impl Bus for DynBus<'_> {
     fn device_writes(&mut self, f: &mut dyn FnMut(u32, u32)) {
         self.0.device_writes(f);
     }
+    fn ram_epoch(&mut self) -> u64 {
+        self.0.ram_epoch()
+    }
+    fn settle(&mut self, addr: u32, len: u32) {
+        self.0.settle(addr, len);
+    }
     fn io_read8(&mut self, port: u16) -> u8 {
         self.0.io_read8(port)
     }
@@ -927,6 +936,12 @@ impl<B: Bus> Bus for Watch<'_, B> {
     }
     fn device_writes(&mut self, f: &mut dyn FnMut(u32, u32)) {
         self.bus.device_writes(f);
+    }
+    fn ram_epoch(&mut self) -> u64 {
+        self.bus.ram_epoch()
+    }
+    fn settle(&mut self, addr: u32, len: u32) {
+        self.bus.settle(addr, len);
     }
     fn needs_service(&mut self) -> bool {
         self.bus.needs_service()
@@ -1412,6 +1427,12 @@ impl Cpu {
         }
         bus.device_writes(&mut |addr, len| jit.note_range(addr, len));
         jit.apply_stale();
+        let epoch = bus.ram_epoch();
+        if jit.ram_epoch != epoch {
+            // A device holds pages now: accesses go through the bus again.
+            jit.ram_epoch = epoch;
+            self.tlb.drop_all_fast();
+        }
         let key = DispatchKey {
             tlb: self.tlb.generation,
             cs: self.segs[Seg::Cs as usize],
@@ -1453,6 +1474,9 @@ impl Cpu {
                         break;
                     }
                     jit.visits.remove(&(phys, eip));
+                    // The code's page and the next, which an instruction
+                    // may run into.
+                    bus.settle(phys & !0xFFF, 0x2000);
                     let ram = bus.ram().expect("checked above");
                     jit.compile(self, ram, phys, eip)
                 }

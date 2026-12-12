@@ -748,7 +748,7 @@ impl Media for Cdp {
         let frame = self
             .host
             .call(move |m| {
-                let picture = m.xbox.machine.gpu.picture(m.xbox.machine.ram())?;
+                let picture = m.xbox.machine.picture()?;
                 let data = if format == cdp::ImageFormat::Png {
                     picture.to_png()
                 } else {

@@ -120,6 +120,14 @@ impl Tlb {
         }
     }
 
+    /// Drops every fast entry.
+    pub(crate) fn drop_all_fast(&mut self) {
+        if self.fast_used {
+            self.fast.fill(0);
+            self.fast_used = false;
+        }
+    }
+
     /// Drops the fast write entries that map physical page `page`.
     pub(crate) fn drop_fast_writes(&mut self, page: u32) {
         if !self.fast_used {

@@ -151,7 +151,7 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
         eprintln!("renderer: {s}");
     }
     if let Some(path) = &o.screenshot {
-        match x.machine.gpu.picture(x.machine.ram()) {
+        match x.machine.picture() {
             Some(p) => {
                 std::fs::write(path, p.to_png()).map_err(|e| format!("writing {path}: {e}"))?;
             }

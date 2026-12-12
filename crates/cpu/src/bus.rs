@@ -61,6 +61,24 @@ pub trait Bus {
         self.needs_service() || (interrupts && self.intr())
     }
 
+    /// A count that changes when a device starts holding results for
+    /// pages of RAM it has not written there yet (the host GPU renderer):
+    /// the JIT then drops its direct accesses to RAM, so the next access
+    /// to each page goes through the bus, which brings them back first.
+    /// The device access that starts it makes [`Bus::needs_service`] true
+    /// until this is asked.
+    #[inline]
+    fn ram_epoch(&mut self) -> u64 {
+        0
+    }
+
+    /// Brings `addr..addr + len` of RAM up to date, for a reader that
+    /// does not go through the bus (the JIT reading code to compile).
+    #[inline]
+    fn settle(&mut self, addr: u32, len: u32) {
+        let _ = (addr, len);
+    }
+
     /// Hands `f` each range of RAM (address, length) that devices wrote
     /// since the last call (DMA), so code there is compiled again.
     #[inline]
