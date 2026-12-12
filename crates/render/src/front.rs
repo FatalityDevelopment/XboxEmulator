@@ -290,13 +290,33 @@ impl Front {
 
     /// Waits for every draw and puts what they wrote in RAM.
     pub(crate) fn flush(&mut self, ram: &mut [u8]) {
+        self.flush_where(ram, |_| true);
+    }
+
+    /// Waits for every draw and puts what they wrote in
+    /// `address..address + length` in RAM; the rest stays held.
+    pub(crate) fn flush_range(&mut self, ram: &mut [u8], address: u32, length: u32) {
+        let end = u64::from(address) + u64::from(length);
+        self.flush_where(ram, |(a, n)| {
+            u64::from(a) < end && u64::from(address) < u64::from(a) + u64::from(n)
+        });
+    }
+
+    /// Reads back the pending writes `wanted` picks (merged first).
+    fn flush_where(&mut self, ram: &mut [u8], wanted: impl Fn((u32, u32)) -> bool) {
         // Whoever asked may write RAM next.
         self.checked.fill(0);
         if self.pending.is_empty() {
             return;
         }
-        let mut ranges = std::mem::take(&mut self.pending);
+        let mut all = std::mem::take(&mut self.pending);
+        merge(&mut all);
+        let (mut ranges, kept): (Vec<_>, Vec<_>) = all.into_iter().partition(|&r| wanted(r));
         self.pending_pages.fill(0);
+        self.note_writes(&kept);
+        if ranges.is_empty() {
+            return;
+        }
         merge(&mut ranges);
         let ranges: Vec<(u32, u32)> =
             ranges.into_iter().filter_map(|(a, n)| xbox_gpu_clip(a, n, ram.len())).collect();

@@ -220,6 +220,12 @@ pub trait Raster: Send {
     /// Brings `ram` up to date with every draw so far.
     fn flush(&mut self, _ram: &mut [u8]) {}
 
+    /// Brings back into RAM what draws wrote in `address..address +
+    /// length` (at least: by default, everything), leaving the rest held.
+    fn flush_range(&mut self, ram: &mut [u8], _address: u32, _length: u32) {
+        self.flush(ram);
+    }
+
     /// Whether draws may have changed `address..address + length` without
     /// RAM having it yet.
     fn holds(&self, _address: u32, _length: u32) -> bool {
