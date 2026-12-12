@@ -40,6 +40,9 @@ pub(crate) struct Options {
     pub(crate) jit: bool,
     /// With the JIT, skip time in spin loops.
     pub(crate) idle_skip: bool,
+    /// Run the NV2A's push buffer on a thread of its own (`--no-gpu-thread`
+    /// turns it off).
+    pub(crate) gpu_thread: bool,
     /// Run the kernel on the hypervisor: `--hv` (or fail), `--no-hv`, or
     /// where the host offers one (`None`).
     pub(crate) hv: Option<bool>,
@@ -71,13 +74,13 @@ fn set_renderer(x: &mut Xbox, renderer: Renderer) -> Result<(), String> {
             Ok(r) => eprintln!("renderer: vulkan on {}", r.device()),
             Err(e) => eprintln!("renderer: software (no Vulkan: {e})"),
         });
-        x.machine.gpu.set_raster(Some(Box::new(starting)));
+        x.machine.gpu.get().set_raster(Some(Box::new(starting)));
         return Ok(());
     }
     match xbox_render::VulkanRaster::new(None) {
         Ok(r) => {
             eprintln!("renderer: vulkan on {}", r.device());
-            x.machine.gpu.set_raster(Some(Box::new(r)));
+            x.machine.gpu.get().set_raster(Some(Box::new(r)));
             Ok(())
         }
         Err(e) => Err(format!("the Vulkan renderer: {e}")),
@@ -120,6 +123,7 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     machine = machine.with_dvd(disc);
     let mut x = Xbox::new(machine);
     x.cpu.set_jit(o.jit);
+    x.machine.set_gpu_thread(o.gpu_thread);
     match o.hv {
         Some(false) => {}
         #[cfg(windows)]
@@ -161,12 +165,12 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
         (*x, out.result)
     } else {
         let (start, frames, shown) =
-            (std::time::Instant::now(), x.frames(), x.machine.gpu.presented());
+            (std::time::Instant::now(), x.frames(), x.machine.gpu.get().presented());
         let result = x.run(o.ms.unwrap_or(100) * (CPU_HZ / 1000)).map_err(|e| e.to_string());
         // The speed: vblanks per second of ours (a real console has 60),
         // and the pictures the game finished in that time (its fps).
         let took = start.elapsed().as_secs_f64();
-        let (vblanks, shown) = (x.frames() - frames, x.machine.gpu.presented() - shown);
+        let (vblanks, shown) = (x.frames() - frames, x.machine.gpu.get().presented() - shown);
         eprintln!(
             "speed: {vblanks} vblanks in {took:.2} s ({:.1} a second), {shown} pictures \
              presented ({:.1} fps)",
@@ -183,7 +187,7 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     if let Some(s) = x.cpu.jit_stats() {
         println!("jit {s:?}");
     }
-    if let Some(s) = x.machine.gpu.raster_stats() {
+    if let Some(s) = x.machine.gpu.get().raster_stats() {
         eprintln!("renderer: {s}");
     }
     if let Some(path) = &o.screenshot {
@@ -234,18 +238,18 @@ fn report(x: &mut Xbox) {
     let codes: Vec<String> = x.machine.post_codes.iter().map(|c| format!("{c:02x}")).collect();
     println!("post codes [{}]", codes.join(" "));
     println!("mcpx rom {}", if x.machine.mcpx_visible() { "visible" } else { "hidden" });
-    match x.machine.gpu.mode() {
+    match x.machine.gpu.get().mode() {
         Some(m) => println!(
             "display {}x{} {} bpp, pitch {}, at {:#010x}",
             m.width,
             m.height,
             m.depth,
             m.pitch,
-            x.machine.gpu.framebuffer()
+            x.machine.gpu.get().framebuffer()
         ),
         None => println!("display off"),
     }
-    let (methods, count) = x.machine.gpu.methods();
+    let (methods, count) = x.machine.gpu.get().methods();
     if count > 0 {
         let mut classes: Vec<u32> = methods.iter().map(|m| m.class).collect();
         classes.sort_unstable();

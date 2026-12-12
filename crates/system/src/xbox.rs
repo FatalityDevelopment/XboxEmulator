@@ -120,6 +120,7 @@ impl Xbox {
     /// Fires the device events that are due. Missed timer periods collapse
     /// into one edge, as a real PIC would see them.
     pub(crate) fn fire_events(&mut self) {
+        self.machine.poll_gpu();
         let now = to_pit(self.cpu.cycles());
         if self.machine.pit.next_irq0(self.timer_seen).is_some_and(|t| t <= now) {
             self.machine.pic.pulse(irq::TIMER);
@@ -127,7 +128,7 @@ impl Xbox {
         }
         let cycles = self.cpu.cycles();
         if cycles >= self.next_vblank {
-            self.machine.gpu.vblank();
+            self.machine.gpu.get().vblank();
             self.frames += 1;
             self.next_vblank += VBLANK_CYCLES * ((cycles - self.next_vblank) / VBLANK_CYCLES + 1);
         }
@@ -137,7 +138,9 @@ impl Xbox {
                 APU_FRAME_CYCLES * ((cycles - self.next_apu_frame) / APU_FRAME_CYCLES + 1);
         }
         // The PTIMER alarm is checked at event granularity.
-        self.machine.gpu.check_alarm(cycles);
+        if !self.machine.gpu.away() {
+            self.machine.gpu.get().check_alarm(cycles);
+        }
         self.machine.update_gpu_irq();
     }
 
@@ -248,6 +251,7 @@ impl Xbox {
             self.machine.now = self.cpu.cycles();
             let budget = deadline.min(end).saturating_sub(self.cpu.cycles());
             self.cpu.run_jit(&mut self.machine, budget.max(1))?;
+            self.machine.poll_gpu();
             if self.machine.attention {
                 self.machine.attention = false;
                 self.attend();

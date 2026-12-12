@@ -227,7 +227,7 @@ fn emulate(mut console: Console, cycles: Option<u64>, worker: &Worker) -> Outcom
         let update = Update {
             picture,
             frames: shown,
-            presented: x.machine.gpu.presented(),
+            presented: x.machine.gpu.get().presented(),
             eip: x.cpu.eip(),
         };
         // A full channel means the window has not shown the last picture

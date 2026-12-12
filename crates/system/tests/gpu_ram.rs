@@ -43,7 +43,7 @@ impl Raster for Held {
 fn holding(at: u32) -> (Machine, Arc<AtomicBool>) {
     let mut m = Machine::new(1, vec![0xFF; 0x1000], None);
     let flushed = Arc::new(AtomicBool::new(false));
-    m.gpu.set_raster(Some(Box::new(Held { at, flushed: flushed.clone() })));
+    m.gpu.get().set_raster(Some(Box::new(Held { at, flushed: flushed.clone() })));
     // A register write, as at the end of a push buffer run: the machine
     // sees that the renderer holds results.
     m.write32(NV2A_BASE + 0x140, 0);

@@ -259,6 +259,11 @@ pub struct Nv2a {
     /// Push buffer runs that left results on the renderer (see
     /// [`Nv2a::hold_epoch`]); the host's, not saved.
     held_runs: u64,
+    /// The console runs the push buffer on a thread of its own: register
+    /// writes that would run it only note that it should run
+    /// ([`Nv2a::push_pending`]). The host's setting, not saved.
+    defer: bool,
+    push_wanted: bool,
 }
 
 impl Nv2a {
@@ -298,6 +303,8 @@ impl Nv2a {
             methods: VecDeque::new(),
             method_count: 0,
             held_runs: 0,
+            defer: false,
+            push_wanted: false,
         }
     }
 
@@ -480,7 +487,7 @@ impl Nv2a {
                 // Acknowledging the trap lets the FIFO go on.
                 if self.traps.waiting_for_nop && self.pgraph_intr & PGRAPH_INTR_ERROR == 0 {
                     self.traps.waiting_for_nop = false;
-                    self.push(ram);
+                    self.request_push(ram);
                 }
             }
             reg::PGRAPH_SURFACE => self.traps.surface = v,
@@ -493,11 +500,11 @@ impl Nv2a {
                         self.traps.waiting_for_flip = false;
                     }
                 }
-                self.push(ram);
+                self.request_push(ram);
             }
             reg::PGRAPH_FIFO => {
                 self.traps.fifo_access = v;
-                self.push(ram);
+                self.request_push(ram);
             }
             reg::PGRAPH_INTR_EN => self.pgraph_intr_en = v,
             reg::PCRTC_INTR_0 => self.pcrtc_intr &= !v,
@@ -514,7 +521,7 @@ impl Nv2a {
             pfifo::reg::CACHE1_DMA_INSTANCE => self.pfifo.dma_instance = (v & 0xFFFF) << 4,
             pfifo::reg::CACHE1_DMA_PUT | pfifo::reg::USER_PUT => {
                 self.pfifo.put = v & !3;
-                self.push(ram);
+                self.request_push(ram);
             }
             pfifo::reg::CACHE1_DMA_GET => self.pfifo.get = v & !3,
             pfifo::reg::CACHE1_REF => self.pfifo.reference = v,
@@ -635,6 +642,35 @@ impl Nv2a {
         self.push_methods(ram);
         if self.holding() {
             self.held_runs += 1;
+        }
+    }
+
+    /// Runs the push buffer now, or (deferring) notes that it should run.
+    fn request_push(&mut self, ram: &mut [u8]) {
+        if self.defer {
+            self.push_wanted = true;
+        } else {
+            self.push(ram);
+        }
+    }
+
+    /// Defers push buffer runs to the caller (see [`Nv2a::run_pending`]),
+    /// or runs them within the register writes again.
+    pub fn set_deferred(&mut self, on: bool) {
+        self.defer = on;
+    }
+
+    /// Whether a register write asked for a push buffer run that has not
+    /// happened yet.
+    #[must_use]
+    pub fn push_pending(&self) -> bool {
+        self.push_wanted
+    }
+
+    /// Runs the push buffer if a register write asked for it.
+    pub fn run_pending(&mut self, ram: &mut [u8]) {
+        if std::mem::take(&mut self.push_wanted) {
+            self.push(ram);
         }
     }
 
