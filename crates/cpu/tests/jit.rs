@@ -563,7 +563,7 @@ fn random_programs_in_one_go() {
 /// One random x87 instruction of the forms blocks compile inline (and
 /// some they do not): loads, stores and arithmetic on `[esi + disp8]`
 /// (some accesses cross the page end), the register forms on any ST(i),
-/// and the odd FNINIT, FLDZ, FLD1 or FNSTSW AX.
+/// and the odd FNINIT, FLDZ, FLD1, FCHS, FABS or FNSTSW AX.
 fn random_x87(rng: &mut Rng) -> Vec<u8> {
     let disp = |rng: &mut Rng| {
         let d = rng.below(0x40) as u8;
@@ -572,7 +572,7 @@ fn random_x87(rng: &mut Rng) -> Vec<u8> {
     };
     let i = |rng: &mut Rng| rng.below(8) as u8;
     let arith = |rng: &mut Rng| [0, 1, 4, 5, 6, 7, 2, 3][rng.below(8) as usize];
-    match rng.below(14) {
+    match rng.below(15) {
         // FLD m32/m64, FST(P) m32/m64.
         0 | 1 => vec![[0xD9, 0xDD][rng.below(2) as usize], 0x46, disp(rng)],
         2 | 3 => {
@@ -595,6 +595,8 @@ fn random_x87(rng: &mut Rng) -> Vec<u8> {
         11 => vec![0xD9, [0xEE, 0xE8][rng.below(2) as usize]],
         // FNSTSW AX, then something that uses it.
         12 => vec![0xDF, 0xE0, 0x01, 0xC3],
+        // FCHS, FABS.
+        13 => vec![0xD9, [0xE0, 0xE1][rng.below(2) as usize]],
         _ => {
             if rng.below(4) == 0 {
                 vec![0xDB, 0xE3] // FNINIT

@@ -70,8 +70,9 @@ three ways:
   CALL, RET, and indirect CALL/JMP. And the common x87 instructions
   (see "x87" below): FLD and FST/FSTP of m32, m64 and ST(i), FXCH,
   FADD/FSUB/FSUBR/FMUL/FDIV/FDIVR of m32, m64 and the registers (with the
-  popping forms), each with `EXEC` behind it for the cases it does not
-  handle.
+  popping forms), FCOM/FCOMP of m32, m64 and ST(i), FCOMPP, FCHS, FABS,
+  FLD1, FLDZ and FNSTSW AX, each with `EXEC` behind it for the cases it
+  does not handle.
 - **Through the `EXEC` helper**, which runs the instruction on the CPU
   inside the block. This covers the other decoded-path instructions (MUL,
   DIV, rotates, shifts by CL, x87, accesses through FS or with 16-bit
@@ -113,12 +114,21 @@ convert exactly between the 80-bit format and doubles, results normal or
 zero, memory in RAM through the fast TLB. That is the case where the
 interpreter, which computes in doubles rounded to nearest, raises nothing
 and changes only the stack, C1 and the pointers, which is what the fast
-path writes after all its checks. The arithmetic runs on the host's SSE2
+path writes after all its checks. Compares order the two doubles as integers (sign and magnitude turned
+into two's complement, so both zeros are equal), which needs no host
+float compare. The arithmetic runs on the host's SSE2
 (`Op::Float`, `Op::DoubleToSingle`), the stack through `Op::LoadIndexed`
 and `Op::StoreIndexed` (one of eight slots). Anything else jumps to
 `EXEC`, which runs the instruction from scratch; that path saves and
 restores the flag slots around the call, since x87 instructions leave
-EFLAGS alone and the block's flag mode must not change. The differential
+EFLAGS alone and the block's flag mode must not change. An x87 instruction that went through `EXEC` puts
+its operand's page in the fast TLB after it, as the `LOAD` and `STORE`
+helpers do for the block's other accesses: a page only x87 instructions
+read (a table of constants) otherwise never got there, and every access
+to it took the slow path. In the BIOS dashboard that was 5.7 million
+instructions a second; with that and the compares, FABS, FCHS, FLD1,
+FLDZ and FNSTSW AX inline, `EXEC` calls went from 22.9 to 9.6 million a
+second and a second of it from 14.3 s to 11.7 s. The differential
 tests compare the whole saved CPU state, the x87 included, and a random
 x87 test drives every form through both paths.
 
