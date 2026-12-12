@@ -56,12 +56,18 @@ fn job(color: [f32; 4]) -> RasterJob {
     }
     // The bins: each of the four tiles lists the triangle.
     w.extend_from_slice(&[0, 1, 2, 3, 4, 0, 0, 0, 0]);
-    RasterJob { words: w, invocations: 4 * 64, reads: Vec::new(), writes: vec![(0, 1024)] }
+    RasterJob {
+        words: w,
+        invocations: 4 * 64,
+        reads: Vec::new(),
+        writes: vec![(0, 1024)],
+        vertices: Vec::new(),
+    }
 }
 
 #[test]
 fn a_triangle_lands_where_the_software_renderer_puts_it() {
-    let Ok(mut r) = VulkanRaster::new(None) else {
+    let Ok(mut r) = VulkanRaster::compute(None) else {
         eprintln!("no Vulkan device: skipped");
         return;
     };
@@ -87,4 +93,90 @@ fn a_triangle_lands_where_the_software_renderer_puts_it() {
     // or left edge: the hypotenuse is neither, so (7, 8)'s centre (on it)
     // stays out.
     assert_eq!(pixel(7, 8), 0x1111_1111);
+}
+
+/// The bit-interleaved offset of (x, y) in a `w` × `h` swizzled surface.
+fn swizzle(x: u32, y: u32, w: u32, h: u32) -> u32 {
+    let (mut offset, mut bit, mut mask) = (0, 0, 1);
+    while mask < w || mask < h {
+        if mask < w {
+            offset |= u32::from(x & mask != 0) << bit;
+            bit += 1;
+        }
+        if mask < h {
+            offset |= u32::from(y & mask != 0) << bit;
+            bit += 1;
+        }
+        mask <<= 1;
+    }
+    offset
+}
+
+/// The graphics renderer's job for the triangle (0, 0), (16, 0), (0, 16)
+/// in `color`, over a 16×16 A8R8G8B8 surface at 0, swizzled or not.
+fn vertex_job(color: [f32; 4], swizzled: bool) -> RasterJob {
+    let mut w = job(color).words;
+    w.truncate(384);
+    if swizzled {
+        // SET_SURFACE_FORMAT: swizzled, 16 × 16.
+        w[20] = 8 | 2 << 8 | 4 << 16 | 4 << 24;
+        w[30] = WIDTH;
+        w[31] = WIDTH;
+    }
+    let mut vertices = Vec::new();
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (0.0, 16.0)] {
+        vertices.extend_from_slice(&[x, y, 0.0, 1.0]);
+        vertices.extend_from_slice(&color);
+        vertices.extend_from_slice(&[0.0; 24]);
+    }
+    RasterJob { words: w, invocations: 0, reads: Vec::new(), writes: vec![(0, 1024)], vertices }
+}
+
+#[test]
+fn the_graphics_pipeline_puts_pixels_where_software_does() {
+    let Ok(mut r) = VulkanRaster::new(None) else {
+        eprintln!("no usable Vulkan device: skipped");
+        return;
+    };
+    if !r.is_graphics() {
+        eprintln!("no graphics pipeline on this device: skipped");
+        return;
+    }
+    for swizzled in [false, true] {
+        let mut ram = vec![0u8; 1 << 16];
+        assert!(r.draw(&vertex_job([1.0, 0.0, 0.0, 1.0], swizzled), &mut ram));
+        r.flush(&mut ram);
+        eprintln!("{}", r.stats());
+        eprintln!("first bytes {:02x?}", &ram[..16]);
+        let at = |x: u32, y: u32| {
+            let o = if swizzled { swizzle(x, y, WIDTH, WIDTH) } else { y * WIDTH + x } * 4;
+            u32::from_le_bytes(ram[o as usize..o as usize + 4].try_into().unwrap())
+        };
+        // Inside (top-left) red; outside (bottom-right) untouched.
+        assert_eq!(at(1, 1), 0xFFFF_0000, "swizzled {swizzled}: top left");
+        assert_eq!(at(2, 12), 0xFFFF_0000, "swizzled {swizzled}: left, low");
+        assert_eq!(at(14, 14), 0, "swizzled {swizzled}: bottom right");
+        assert_eq!(at(12, 2), 0xFFFF_0000, "swizzled {swizzled}: right, high");
+    }
+}
+
+#[test]
+fn the_graphics_pipeline_clears_into_ram() {
+    let Ok(mut r) = VulkanRaster::new(None) else { return };
+    if !r.is_graphics() {
+        return;
+    }
+    let mut ram = vec![0u8; 1 << 16];
+    let job = xbox_gpu::ClearJob {
+        words: vertex_job([0.0; 4], false).words,
+        rect: (0, 0, 15, 15),
+        flags: 0xF0,
+        color: 0xFFFF_0000,
+        zeta: 0,
+        writes: vec![(0, 1024)],
+    };
+    assert!(r.clear(&job, &mut ram));
+    r.flush(&mut ram);
+    eprintln!("{}", r.stats());
+    assert_eq!(&ram[..8], &[0, 0, 0xFF, 0xFF, 0, 0, 0xFF, 0xFF]);
 }

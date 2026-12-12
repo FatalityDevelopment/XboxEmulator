@@ -41,7 +41,10 @@ mod texture;
 mod vsh;
 
 pub use display::{Mode, Picture};
-pub use host::{RASTER_SPIRV, RASTER_WORKGROUP, Raster, RasterJob};
+pub use host::{
+    ClearJob, RASTER_SPIRV, RASTER_WORKGROUP, Raster, RasterJob, SHADER_COMMON, SHADER_SHADING,
+    VERTEX_FLOATS, spirv,
+};
 pub use kelvin::KELVIN;
 pub use pfifo::{DmaObject, Method, dma_object};
 pub use pgraph::{DrawStats, PixelWrite};
@@ -604,6 +607,9 @@ impl Nv2a {
     /// stay on the host GPU, which goes on drawing while the CPU runs, until
     /// something else needs those bytes of RAM (see [`Nv2a::holds`]).
     fn push(&mut self, ram: &mut [u8]) {
+        if let Some(r) = self.kelvin.raster() {
+            r.begin_run();
+        }
         self.push_methods(ram);
         if self.holding() {
             self.held_runs += 1;

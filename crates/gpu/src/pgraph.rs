@@ -1150,6 +1150,12 @@ impl Geometry {
                 set.iter().map(|t| t.min_y).min().unwrap_or(0),
                 set.iter().map(|t| t.max_y).max().unwrap_or(-1),
             );
+            if raster.takes_vertices() && self.watch.is_none() {
+                let touched = self.touches(bounds, s, ram.len());
+                if raster.draw(&self.vertex_job(&set, s, touched), ram) {
+                    return;
+                }
+            }
             let (reads, writes) = self.touches(bounds, s, ram.len());
             // A small draw goes there too when it looks at what the
             // renderer holds: cheaper than waiting for it and reading back.
@@ -1245,7 +1251,8 @@ impl Geometry {
         let tile = crate::host::TILE as u32;
         let (across, down) = (width.div_ceil(tile), height.div_ceil(tile));
         let bins = at::TRIS + set.len() * at::TRI_WORDS;
-        let mut w = vec![0u32; bins];
+        let mut w = self.state_words(s);
+        w.resize(bins, 0);
         w[..7].copy_from_slice(&[
             set.len() as u32,
             min_x as u32,
@@ -1261,6 +1268,35 @@ impl Geometry {
             (across as usize, down as usize),
             set.iter().map(|t| (t.min_x, t.max_x, t.min_y, t.max_y)),
         );
+        let f = f32::to_bits;
+        for (i, t) in set.iter().enumerate() {
+            let b = at::TRIS + i * at::TRI_WORDS;
+            w[b..b + 5].copy_from_slice(&[
+                f(t.area),
+                t.min_x as u32,
+                t.max_x as u32,
+                t.min_y as u32,
+                t.max_y as u32,
+            ]);
+            for (k, v) in t.v.iter().enumerate() {
+                w[b + at::POSITIONS + 2 * k] = f(v.x);
+                w[b + at::POSITIONS + 2 * k + 1] = f(v.y);
+            }
+            for (k, plane) in t.planes().iter().enumerate() {
+                let o = b + at::PLANES + 3 * k;
+                w[o..o + 3].copy_from_slice(&plane.map(f));
+            }
+        }
+        let invocations = across * down * crate::host::RASTER_WORKGROUP;
+        crate::host::RasterJob { words: w, invocations, reads, writes, vertices: Vec::new() }
+    }
+
+    /// The state a host renderer needs, as the words of a job up to its
+    /// triangles: the surfaces, the texture stages and fog, the fragment
+    /// tests and blending, the combiners and the texture units.
+    pub(crate) fn state_words(&self, s: &Surface) -> Vec<u32> {
+        use crate::host::at;
+        let mut w = vec![0u32; at::TRIS];
         let (sw, sh) = s.swizzle.unwrap_or((0, 0));
         w[at::SURFACE..at::SURFACE + 16].copy_from_slice(&[
             s.base,
@@ -1300,26 +1336,36 @@ impl Geometry {
         for (u, unit) in self.units.iter().enumerate() {
             unit.encode(&mut w[at::UNITS + u * at::UNIT_WORDS..]);
         }
-        for (i, t) in set.iter().enumerate() {
-            let b = at::TRIS + i * at::TRI_WORDS;
-            w[b..b + 5].copy_from_slice(&[
-                f(t.area),
-                t.min_x as u32,
-                t.max_x as u32,
-                t.min_y as u32,
-                t.max_y as u32,
-            ]);
-            for (k, v) in t.v.iter().enumerate() {
-                w[b + at::POSITIONS + 2 * k] = f(v.x);
-                w[b + at::POSITIONS + 2 * k + 1] = f(v.y);
-            }
-            for (k, plane) in t.planes().iter().enumerate() {
-                let o = b + at::PLANES + 3 * k;
-                w[o..o + 3].copy_from_slice(&plane.map(f));
+        w
+    }
+
+    /// A draw for a renderer that takes vertices: the state, and the
+    /// triangles' vertices (oriented and culled by `setup`).
+    fn vertex_job(
+        &self,
+        set: &[Tri],
+        s: &Surface,
+        (reads, writes): Touched,
+    ) -> crate::host::RasterJob {
+        let mut vertices = Vec::with_capacity(set.len() * 3 * crate::host::VERTEX_FLOATS);
+        for t in set {
+            for v in &t.v {
+                vertices.extend_from_slice(&[v.x, v.y, v.z, v.w_inv]);
+                vertices.extend_from_slice(&v.color);
+                vertices.extend_from_slice(&v.specular);
+                vertices.extend_from_slice(&[v.fog, 0.0, 0.0, 0.0]);
+                for tex in &v.tex {
+                    vertices.extend_from_slice(tex);
+                }
             }
         }
-        let invocations = across * down * crate::host::RASTER_WORKGROUP;
-        crate::host::RasterJob { words: w, invocations, reads, writes }
+        crate::host::RasterJob {
+            words: self.state_words(s),
+            invocations: 0,
+            reads,
+            writes,
+            vertices,
+        }
     }
 
     /// What drawing into the box (`min_x`, `max_x`, `min_y`, `max_y`,
