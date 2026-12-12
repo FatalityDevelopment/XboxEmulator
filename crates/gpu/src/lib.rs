@@ -45,7 +45,7 @@ pub use host::{
     ATTRIBUTES, ClearJob, RASTER_SPIRV, RASTER_WORKGROUP, Raster, RasterJob, SHADER_COMMON,
     SHADER_SHADING, VERTEX_FLOATS, spirv,
 };
-pub use kelvin::KELVIN;
+pub use kelvin::{KELVIN, ZPASS_VISIBLE};
 pub use pfifo::{DmaObject, Method, dma_object};
 pub use pgraph::{DrawStats, PixelWrite};
 pub use vsh::disassemble as disassemble_vertex_program;
@@ -809,6 +809,14 @@ impl Nv2a {
                     if class == KELVIN {
                         if let Some(slot) = kelvin_state.get_mut((m.method / 4) as usize) {
                             *slot = param;
+                        }
+                        if m.method == 0x17D0 {
+                            let report = kelvin_state[0x01A8 / 4];
+                            kelvin::Kelvin::get_report(
+                                param,
+                                pfifo::dma_object(pramin, report),
+                                ram,
+                            );
                         }
                         kelvin.method(m.method, param, ram, pramin);
                     }
