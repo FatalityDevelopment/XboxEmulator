@@ -12,15 +12,20 @@
 //! after sending the method, and a report that lands in between finds
 //! nothing to clear, after which the driver waits for ever. Within the
 //! method it always did; at the very next frame it did whenever a frame
-//! fell in that gap.) When the driver has enabled it (FETFORCE1 bit 15), the
-//! voice processor then tells the front end the voice is idle: the front
-//! end traps with the internal method SE2FE_IDLE_VOICE (0x8000) and the
-//! voice in FEDECMETH/FEDECPARAM, and raises the trap interrupt; the
-//! driver handles it and sets the front end running again. The voice
-//! processor notices idle voices as it runs its frames, so one is reported
-//! per audio frame ([`crate::Apu::frame`]) while the front end runs, never
-//! in the middle of the method that stopped it (drivers ignore a report
-//! that comes while they are still stopping the voice). Voices are not played yet (no frames are
+//! fell in that gap.)
+//!
+//! A stopped voice stays in its list. When the driver has enabled it
+//! (FETFORCE1 bit 15), the voice processor tells the front end about an
+//! idle voice it finds there as it runs its frames: the front end traps
+//! with the internal method SE2FE_IDLE_VOICE (0x8000) and the voice in
+//! FEDECMETH/FEDECPARAM, and raises the trap interrupt; the driver takes
+//! the voice out of the list and sets the front end running again. One
+//! voice is reported per audio frame ([`crate::Apu::frame`]) while the
+//! front end runs, and a voice still in a list is reported again at later
+//! frames: DirectSound ignores the report while the thread that stopped
+//! the voice has not yet woken to its stop report (which can take
+//! milliseconds), so a one-time report could be lost, and the thread then
+//! waited for ever for it. Voices are not played yet (no frames are
 //! processed), so a voice stops only when the driver turns it off, and a
 //! release takes effect at once.
 //!
@@ -148,7 +153,6 @@ pub(crate) struct FrontEnd<'a> {
     pub(crate) regs: &'a mut [u32],
     pub(crate) ram: &'a mut [u8],
     /// Idle voices waiting to be reported to the front end.
-    pub(crate) idle: &'a mut std::collections::VecDeque<u32>,
     /// Voices turned off, to be reported at the next frame.
     pub(crate) stopping: &'a mut std::collections::VecDeque<u32>,
 }
@@ -255,8 +259,7 @@ impl FrontEnd<'_> {
 
     /// The voice processor's frame reports the voices turned off since the
     /// last: each one's notifier done, the voice and notify interrupts
-    /// raised, and (when the driver asked) the idle voice queued for the
-    /// front end.
+    /// raised.
     pub(crate) fn finish_stops(&mut self) {
         // Voices stopped during the frame that just ended wait for the next.
         let mut later = std::collections::VecDeque::new();
@@ -274,20 +277,38 @@ impl FrontEnd<'_> {
             }
             let ists = self.reg(reg::ISTS) | ists::FE_VOICE | ists::FE_NOTIFY;
             self.set_reg(reg::ISTS, ists);
-            if self.reg(reg::FETFORCE1) & (1 << 15) != 0 {
-                self.idle.push_back(voice);
-            }
         }
         *self.stopping = later;
     }
 
-    /// Traps the front end on the next idle voice, if it is running.
+    /// The first idle voice in the voice lists: inactive, its stop already
+    /// reported.
+    fn idle_voice(&self) -> Option<u32> {
+        for top in [reg::TOP_2D, reg::TOP_3D, reg::TOP_MP] {
+            let mut voice = self.reg(top) & 0xFFFF;
+            // A list is at most every voice long (a broken one loops).
+            for _ in 0..=0xFFFF {
+                if voice == NO_VOICE {
+                    break;
+                }
+                let stopping = self.stopping.iter().any(|&e| e & 0xFFFF == voice);
+                if self.read(voice, field::PAR_STATE) & state::ACTIVE == 0 && !stopping {
+                    return Some(voice);
+                }
+                voice = self.read(voice, field::TAR_PITCH_LINK) & 0xFFFF;
+            }
+        }
+        None
+    }
+
+    /// Traps the front end on an idle voice, if it is running and the
+    /// driver asked for them.
     pub(crate) fn trap_idle_voice(&mut self) {
         let fectl = self.reg(reg::FECTL);
-        if fectl & FECTL_MODE != 0 {
+        if fectl & FECTL_MODE != 0 || self.reg(reg::FETFORCE1) & (1 << 15) == 0 {
             return;
         }
-        let Some(voice) = self.idle.pop_front() else { return };
+        let Some(voice) = self.idle_voice() else { return };
         self.set_reg(reg::FEDECMETH, SE2FE_IDLE_VOICE);
         self.set_reg(reg::FEDECPARAM, voice);
         let fectl = (fectl & !(FECTL_MODE | FECTL_REASON)) | FECTL_TRAPPED | REASON_REQUESTED;
@@ -314,9 +335,9 @@ mod tests {
     fn front_end<'a>(
         regs: &'a mut [u32],
         ram: &'a mut [u8],
-        (idle, stopping): (&'a mut Queue, &'a mut Queue),
+        stopping: &'a mut Queue,
     ) -> FrontEnd<'a> {
-        FrontEnd { regs, ram, idle, stopping }
+        FrontEnd { regs, ram, stopping }
     }
 
     fn setup() -> (Vec<u32>, Vec<u8>) {
@@ -332,8 +353,8 @@ mod tests {
     #[test]
     fn configures_links_and_stops_voices() {
         let (mut regs, mut ram) = setup();
-        let (mut idle, mut stopping) = (Queue::new(), Queue::new());
-        let mut fe = front_end(&mut regs, &mut ram, (&mut idle, &mut stopping));
+        let mut stopping = Queue::new();
+        let mut fe = front_end(&mut regs, &mut ram, &mut stopping);
         fe.method(0x2F8, 3); // current voice 3
         fe.method(0x304, 0x5200_E0E6); // CFG_FMT
         fe.method(0x37C, 0x1234_5678); // pitch only
@@ -349,8 +370,8 @@ mod tests {
         assert_eq!(regs[(reg::TOP_2D / 4) as usize], 5);
         assert_eq!(word(&ram, voice(3, 0x54)), 0x5020_0000, "active, envelopes from VOICE_ON");
 
-        let (mut idle, mut stopping) = (Queue::new(), Queue::new());
-        let mut fe = front_end(&mut regs, &mut ram, (&mut idle, &mut stopping));
+        let mut stopping = Queue::new();
+        let mut fe = front_end(&mut regs, &mut ram, &mut stopping);
         fe.method(0x128, 3);
         let notifier = (NOTIFIERS + 16 * (2 + 4 * 3) + 15) as usize;
         assert_eq!(word(fe.ram, voice(3, 0x54)) & (1 << 21), 0, "inactive");
@@ -365,8 +386,8 @@ mod tests {
     #[test]
     fn pause_and_release() {
         let (mut regs, mut ram) = setup();
-        let (mut idle, mut stopping) = (Queue::new(), Queue::new());
-        let mut fe = front_end(&mut regs, &mut ram, (&mut idle, &mut stopping));
+        let mut stopping = Queue::new();
+        let mut fe = front_end(&mut regs, &mut ram, &mut stopping);
         fe.method(0x120, 0x1_FFFF);
         fe.method(0x124, 7);
         fe.method(0x140, 7 | 1 << 18);
@@ -379,29 +400,46 @@ mod tests {
     }
 
     #[test]
-    fn idle_voices_trap_the_front_end_one_at_a_time() {
+    fn idle_voices_in_a_list_trap_the_front_end_until_taken_out() {
         let (mut regs, mut ram) = setup();
         regs[(reg::FETFORCE1 / 4) as usize] = 1 << 15;
-        let (mut idle, mut stopping) = (Queue::new(), Queue::new());
-        let mut fe = front_end(&mut regs, &mut ram, (&mut idle, &mut stopping));
-        fe.method(0x128, 4);
+        let mut stopping = Queue::new();
+        let mut fe = front_end(&mut regs, &mut ram, &mut stopping);
+        for v in [4, 9] {
+            fe.method(0x120, 0x1_FFFF); // into the 2D list
+            fe.method(0x124, v);
+        }
         fe.method(0x128, 9);
-        assert_eq!(regs[(reg::FECTL / 4) as usize], 0, "not during the method");
-        // A full frame later the stops are reported, the next frame traps
-        // on the first idle voice.
-        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).finish_stops();
-        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).finish_stops();
-        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).trap_idle_voice();
+        fe.method(0x128, 4);
+        fe.trap_idle_voice();
+        assert_eq!(fe.reg(reg::FECTL), 0, "not before the stops are reported");
+        // A full frame later the stops are reported; the next frame traps
+        // on the first idle voice in the list (9 heads it, then 4).
+        for _ in 0..2 {
+            front_end(&mut regs, &mut ram, &mut stopping).finish_stops();
+        }
+        front_end(&mut regs, &mut ram, &mut stopping).trap_idle_voice();
         assert_eq!(regs[(reg::FEDECMETH / 4) as usize], 0x8000);
-        assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 4);
+        assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 9);
         assert_eq!(regs[(reg::FECTL / 4) as usize] & 0xFE0, 0xFE0, "trapped, reason: requested");
         assert_ne!(regs[(reg::ISTS / 4) as usize] & 0x10, 0, "the trap interrupt");
-        // The driver sets the front end running again: the next voice.
+        // Not while the front end is trapped.
+        regs[(reg::FEDECPARAM / 4) as usize] = 0;
+        front_end(&mut regs, &mut ram, &mut stopping).trap_idle_voice();
+        assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 0);
+        // The driver ignored it (left 9 in the list) and runs the front end
+        // again: 9 is reported again.
         regs[(reg::FECTL / 4) as usize] = 0;
-        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).trap_idle_voice();
-        assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 9);
+        front_end(&mut regs, &mut ram, &mut stopping).trap_idle_voice();
+        assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 9, "reported again");
+        // The driver takes 9 out of the list: 4 is next.
         regs[(reg::FECTL / 4) as usize] = 0;
-        front_end(&mut regs, &mut ram, (&mut idle, &mut stopping)).trap_idle_voice();
+        regs[(reg::TOP_2D / 4) as usize] = 4;
+        front_end(&mut regs, &mut ram, &mut stopping).trap_idle_voice();
+        assert_eq!(regs[(reg::FEDECPARAM / 4) as usize], 4);
+        regs[(reg::FECTL / 4) as usize] = 0;
+        regs[(reg::TOP_2D / 4) as usize] = 0xFFFF;
+        front_end(&mut regs, &mut ram, &mut stopping).trap_idle_voice();
         assert_eq!(regs[(reg::FECTL / 4) as usize], 0, "nothing left");
     }
 }
