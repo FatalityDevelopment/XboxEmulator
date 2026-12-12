@@ -75,6 +75,8 @@ struct Update {
     /// The scanned-out picture, as `0RGB` words, if the display is on.
     picture: Option<Image>,
     frames: u64,
+    /// Pictures the game finished (see `Nv2a::presented`).
+    presented: u64,
     eip: u32,
 }
 
@@ -150,15 +152,20 @@ fn show(
                 image = picture;
             }
             let since = last_title.elapsed();
-            let frames = *last_frames.get_or_insert(update.frames);
+            let (frames, presented) = *last_frames.get_or_insert((update.frames, update.presented));
             if since >= TITLE_INTERVAL {
-                let rate = update.frames.saturating_sub(frames) as f64 / since.as_secs_f64();
+                let secs = since.as_secs_f64();
+                // Speed: vblanks against a real console's 60; fps: the
+                // pictures the game finished.
+                let rate = update.frames.saturating_sub(frames) as f64 / secs;
+                let fps = update.presented.saturating_sub(presented) as f64 / secs;
                 window.set_title(&format!(
-                    "xbox | {rate:.1} fps ({:.0}% speed) | eip {:08x}",
+                    "xbox | {fps:.1} fps ({:.0}% speed) | eip {:08x}",
                     100.0 * rate / FRAMES_PER_SECOND,
                     update.eip
                 ));
-                (last_title, last_frames) = (Instant::now(), Some(update.frames));
+                (last_title, last_frames) =
+                    (Instant::now(), Some((update.frames, update.presented)));
             }
         }
         window
@@ -217,7 +224,12 @@ fn emulate(mut console: Console, cycles: Option<u64>, worker: &Worker) -> Outcom
             height: p.height as usize,
             pixels: words(&p.rgb),
         });
-        let update = Update { picture, frames: shown, eip: x.cpu.eip() };
+        let update = Update {
+            picture,
+            frames: shown,
+            presented: x.machine.gpu.presented(),
+            eip: x.cpu.eip(),
+        };
         // A full channel means the window has not shown the last picture
         // yet: drop this one rather than wait.
         let _ = worker.sender.try_send(update);

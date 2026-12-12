@@ -154,6 +154,16 @@ impl ExitContext {
         u64::from(self.0.VpContext._bitfield & 0xF)
     }
 
+    /// Whether an injected interrupt is still waiting to be delivered
+    /// (another must not be injected over it).
+    #[must_use]
+    pub fn interruption_pending(&self) -> bool {
+        // SAFETY: the execution state as its u16; bit 6 is
+        // InterruptionPending.
+        let state = unsafe { self.0.VpContext.ExecutionState.AsUINT16 };
+        state & (1 << 6) != 0
+    }
+
     /// Whether the processor was in an interrupt shadow.
     #[must_use]
     pub fn interrupt_shadow(&self) -> bool {
@@ -660,6 +670,42 @@ impl Partition {
         self.set_raw(&STATE_NAMES, &v)?;
         let more = [of_u64(s.sysenter[2]), of_u64(u64::from(s.shadow))];
         self.set_raw(&MORE_NAMES, &more)
+    }
+
+    /// The general registers, EIP and EFLAGS (cheaper than
+    /// [`Partition::state`]).
+    ///
+    /// # Errors
+    ///
+    /// If WHPX refuses.
+    pub fn registers(&self) -> Result<[u32; 10], Error> {
+        let mut v = [hv::WHV_REGISTER_VALUE::default(); 10];
+        self.get_raw(&STATE_NAMES[..10], &mut v)?;
+        Ok(v.map(|r| u64_of(&r) as u32))
+    }
+
+    /// MTRRdefType: the memory type of what no MTRR covers, and whether
+    /// MTRRs are on.
+    ///
+    /// # Errors
+    ///
+    /// If WHPX refuses.
+    pub fn default_memory_type(&self) -> Result<u64, Error> {
+        let mut v = [hv::WHV_REGISTER_VALUE::default()];
+        self.get_raw(&[hv::WHvX64RegisterMsrMtrrDefType], &mut v)?;
+        Ok(u64_of(&v[0]))
+    }
+
+    /// Makes all memory write-back for the processor (MTRRs on, default
+    /// type WB). The guest's own MTRR writes exit to the CPU model, so
+    /// without this the processor's MTRRs stay off, which makes every
+    /// access uncached.
+    ///
+    /// # Errors
+    ///
+    /// If WHPX refuses.
+    pub fn cache_everything(&self) -> Result<(), Error> {
+        self.set_raw(&[hv::WHvX64RegisterMsrMtrrDefType], &[of_u64((1 << 11) | 6)])
     }
 
     /// Sets EIP and the general registers given (a number in

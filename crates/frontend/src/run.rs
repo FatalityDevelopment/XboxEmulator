@@ -160,12 +160,19 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
         };
         (*x, out.result)
     } else {
-        let (start, frames) = (std::time::Instant::now(), x.frames());
+        let (start, frames, shown) =
+            (std::time::Instant::now(), x.frames(), x.machine.gpu.presented());
         let result = x.run(o.ms.unwrap_or(100) * (CPU_HZ / 1000)).map_err(|e| e.to_string());
-        // The speed: pictures the console showed per second of ours (a
-        // real one shows 60).
-        let (shown, took) = (x.frames() - frames, start.elapsed().as_secs_f64());
-        eprintln!("speed: {shown} frames in {took:.2} s, {:.1} fps", shown as f64 / took);
+        // The speed: vblanks per second of ours (a real console has 60),
+        // and the pictures the game finished in that time (its fps).
+        let took = start.elapsed().as_secs_f64();
+        let (vblanks, shown) = (x.frames() - frames, x.machine.gpu.presented() - shown);
+        eprintln!(
+            "speed: {vblanks} vblanks in {took:.2} s ({:.1} a second), {shown} pictures \
+             presented ({:.1} fps)",
+            vblanks as f64 / took,
+            shown as f64 / took
+        );
         (x, result)
     };
     report(&mut x);

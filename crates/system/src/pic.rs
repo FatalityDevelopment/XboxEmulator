@@ -1,6 +1,10 @@
 //! The two 8259A programmable interrupt controllers in the MCPX: a master
 //! at ports 0x20/0x21 and a slave at 0xA0/0xA1 cascaded on master input 2.
-//! Inputs are edge triggered (the MCPX's ELCR is not modelled yet).
+//! Inputs are edge triggered, but for the PCI devices' (the NV2A on IRQ 3,
+//! the APU on IRQ 5), which are level triggered, as the chipset's ELCR has
+//! them: the request stands while the line is high and comes again after
+//! the EOI, so an event raised while the line is already high is not lost.
+//! (The ELCR's ports are not modelled: these are fixed.)
 //!
 //! Reference: Intel 8259A datasheet; xboxdevwiki "PIC" (the 8259s, not the
 //! SMC).
@@ -74,9 +78,17 @@ impl Chip {
     }
 
     fn set_line(&mut self, n: u8, level: bool) {
+        self.set_line_mode(n, level, false);
+    }
+
+    /// As [`Chip::set_line`]; a level-triggered input's request follows
+    /// its line.
+    fn set_line_mode(&mut self, n: u8, level: bool, level_triggered: bool) {
         let bit = 1 << n;
-        if level && self.lines & bit == 0 {
+        if level && (level_triggered || self.lines & bit == 0) {
             self.irr |= bit;
+        } else if !level && level_triggered {
+            self.irr &= !bit;
         }
         if level {
             self.lines |= bit;
@@ -105,6 +117,10 @@ impl Chip {
     }
 }
 
+/// The master's level-triggered inputs: IRQ 3 (the NV2A) and IRQ 5 (the
+/// APU).
+const LEVEL_TRIGGERED: u8 = 1 << 3 | 1 << 5;
+
 /// The cascaded pair.
 #[derive(Debug, Clone, Default)]
 pub struct Pic {
@@ -117,7 +133,7 @@ impl Pic {
     /// requests the interrupt.
     pub fn set_irq(&mut self, irq: u8, level: bool) {
         if irq < 8 {
-            self.master.set_line(irq, level);
+            self.master.set_line_mode(irq, level, LEVEL_TRIGGERED & (1 << irq) != 0);
         } else {
             self.slave.set_line(irq - 8, level);
             self.update_cascade();
@@ -146,6 +162,11 @@ impl Pic {
     pub fn acknowledge(&mut self) -> u8 {
         let Some(n) = self.master.pending() else { return self.master.base | 7 };
         self.master.acknowledge(n);
+        // A level-triggered request stands while its line is high (the
+        // in-service bit holds it back until the EOI).
+        if LEVEL_TRIGGERED & self.master.lines & (1 << n) != 0 {
+            self.master.irr |= 1 << n;
+        }
         if n != 2 {
             return self.master.base | n;
         }
@@ -192,3 +213,48 @@ xbox_state::fields!(Chip {
     read_isr,
 });
 xbox_state::fields!(Pic { master, slave });
+
+#[cfg(test)]
+mod tests {
+    use super::Pic;
+
+    /// The master and slave set up as the kernel does: vectors 0x30 and
+    /// 0x38, nothing masked.
+    fn pic() -> Pic {
+        let mut p = Pic::default();
+        for (port, v) in [(0x20, 0x11), (0x21, 0x30), (0x21, 4), (0x21, 1), (0x21, 0)] {
+            p.write(port, v);
+        }
+        for (port, v) in [(0xA0, 0x11), (0xA1, 0x38), (0xA1, 2), (0xA1, 1), (0xA1, 0)] {
+            p.write(port, v);
+        }
+        p
+    }
+
+    #[test]
+    fn a_level_triggered_line_still_high_after_the_eoi_interrupts_again() {
+        let mut p = pic();
+        p.set_irq(3, true);
+        assert_eq!(p.acknowledge(), 0x33);
+        // Another event while the line stays high, then the EOI.
+        p.set_irq(3, true);
+        assert!(!p.intr(), "held back while in service");
+        p.write(0x20, 0x20);
+        assert!(p.intr());
+        assert_eq!(p.acknowledge(), 0x33);
+        // The line drops: the request goes with it.
+        p.write(0x20, 0x20);
+        p.set_irq(3, false);
+        assert!(!p.intr());
+    }
+
+    #[test]
+    fn an_edge_triggered_line_wants_a_new_edge() {
+        let mut p = pic();
+        p.set_irq(4, true);
+        assert_eq!(p.acknowledge(), 0x34);
+        p.set_irq(4, true);
+        p.write(0x20, 0x20);
+        assert!(!p.intr(), "no new edge");
+    }
+}
