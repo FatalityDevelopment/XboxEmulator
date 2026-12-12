@@ -165,6 +165,7 @@ fn instruction(out: &mut String, n: usize, ins: &[u32; 4]) {
 /// The bindings, helpers and the entry point's start: the vertex's index,
 /// the temporaries and outputs.
 const HEADER: &str = "
+@group(0) @binding(0) var<storage, read> ram: array<u32>;
 @group(0) @binding(1) var<storage, read> data: array<f32>;
 
 struct Immediates {
@@ -175,7 +176,8 @@ struct Immediates {
     width: f32,
     height: f32,
     depth_scale: f32,
-    // A bit per attribute the vertices do not share (see RasterJob).
+    // A bit per attribute the vertices do not share, and bit 16 if they
+    // are in the vertex arrays (see RasterJob).
     per_vertex: u32,
 }
 
@@ -198,14 +200,83 @@ fn v4(b: u32) -> vec4<f32> {
     return vec4<f32>(data[b], data[b + 1u], data[b + 2u], data[b + 3u]);
 }
 
+// The 32 bits of RAM at byte `at` (which may be unaligned).
+fn ram_word(at: u32) -> u32 {
+    let w = at >> 2u;
+    let s = (at & 3u) * 8u;
+    if s == 0u {
+        return ram[w];
+    }
+    return (ram[w] >> s) | (ram[w + 1u] << (32u - s));
+}
+
+// A byte of a word as 0-1.
+fn unorm8(v: u32, k: u32) -> f32 {
+    return f32((v >> (8u * k)) & 255u) / 255.0;
+}
+
+// A signed field of `bits` bits at `shift`, normalized.
+fn snorm_field(v: u32, shift: u32, bits: u32) -> f32 {
+    let raw = bitcast<i32>(v << (32u - shift - bits)) >> (32u - bits);
+    return f32(raw) / f32((1 << (bits - 1u)) - 1);
+}
+
+// Attribute `i` of the vertex from its vertex array in RAM, in the array's
+// format (as the CPU fetch decodes it).
+fn array_input(i: u32) -> vec4<f32> {
+    let d = imm.attributes + 64u + i * 4u;
+    let format = bitcast<u32>(data[d + 2u]);
+    let at = bitcast<u32>(data[d]) + vertex * bitcast<u32>(data[d + 1u]);
+    let size = min((format >> 4u) & 15u, 4u);
+    var v = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    switch format & 15u {
+        // UB_D3D: 0xAARRGGBB.
+        case 0u: {
+            let w = ram_word(at);
+            v = vec4<f32>(unorm8(w, 2u), unorm8(w, 1u), unorm8(w, 0u), unorm8(w, 3u));
+        }
+        // S1 and S32K: signed shorts, normalized or not.
+        case 1u, 5u: {
+            for (var c = 0u; c < size; c++) {
+                let half = (ram_word(at + 2u * c) & 0xFFFFu) << 16u;
+                let s = f32(bitcast<i32>(half) >> 16u);
+                v[c] = select(s, s / 32767.0, (format & 15u) == 1u);
+            }
+        }
+        // Floats.
+        case 2u: {
+            for (var c = 0u; c < size; c++) {
+                v[c] = bitcast<f32>(ram_word(at + 4u * c));
+            }
+        }
+        // UB_OGL: R G B A in memory order.
+        case 4u: {
+            let w = ram_word(at);
+            v = vec4<f32>(unorm8(w, 0u), unorm8(w, 1u), unorm8(w, 2u), unorm8(w, 3u));
+        }
+        // CMP: signed 11:11:10.
+        case 6u: {
+            let w = ram_word(at);
+            v = vec4<f32>(snorm_field(w, 0u, 11u), snorm_field(w, 11u, 11u),
+                snorm_field(w, 22u, 10u), 1.0);
+        }
+        default: {}
+    }
+    return v;
+}
+
 // Input register `i` of the vertex: its own value if the vertices'
-// values differ, else the one they share (at the start).
+// values differ (from its array, or its place in the data), else the one
+// they share (at the start).
 fn input_register(i: u32) -> vec4<f32> {
     let bit = 1u << i;
     if (imm.per_vertex & bit) == 0u {
         return v4(imm.attributes + i * 4u);
     }
-    let stride = countOneBits(imm.per_vertex) * 4u;
+    if (imm.per_vertex & 0x10000u) != 0u {
+        return array_input(i);
+    }
+    let stride = countOneBits(imm.per_vertex & 0xFFFFu) * 4u;
     let at = countOneBits(imm.per_vertex & (bit - 1u)) * 4u;
     return v4(imm.attributes + 64u + vertex * stride + at);
 }
