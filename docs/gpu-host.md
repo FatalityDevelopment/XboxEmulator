@@ -186,6 +186,51 @@ compute shader instead of translating it to graphics pipelines:
 The stages below are the original plan. G0 to G3 are covered by the
 compute port; G4 and G5 still apply.
 
+## The graphics pipeline renderer (2026-12-11)
+
+The compute port above runs the software renderer's rasterizer on the GPU
+and keeps RAM as the only copy of everything: exact, but on the boot
+animation the GPU alone needed 11 times real time (68 s of device time for
+6 s of animation). The owner asked for playable speed over exactness, so
+`xbox-render` now draws through Vulkan's graphics pipeline where the
+device can (Vulkan 1.3, `VK_EXT_extended_dynamic_state3`, depth clamp);
+`XBOX_RENDERER=compute` asks for the compute port.
+
+- **Draws come as vertices** (`RasterJob::vertices`): the geometry path
+  still transforms, clips (now also at the near plane) and culls on the
+  CPU, then hands over screen-space vertices. A fixed vertex shader
+  (`gfx_vertex.wgsl`) puts them back in clip space, so the card
+  interpolates perspective-correctly and depth linearly in screen space.
+- **Fragment shaders are made per state** (`render/src/fragment.rs`):
+  the texture stage modes, fog, the combiners' stage words and final
+  combiner and the alpha test are the key; the WGSL calls the shared
+  shading code (`shaders/lib/shading.wgsl`, also included by the compute
+  shader) with them as constants, so the driver folds the combiners into
+  straight-line code. naga compiles them at run time; the boot has about
+  25. Textures are still read from the GPU copy of RAM.
+- **Blending, the write mask, depth and stencil** are the card's own
+  fixed-function state, set per draw as dynamic state: no pipeline per
+  combination. A narrower depth clip range is clamped in the shader.
+- **Surfaces are images** (RGBA8, and D24S8 for zeta), keyed by address,
+  pitch, format and swizzling. They load from the RAM copy when first used
+  or when RAM changed under them, and store back to it (compute shaders,
+  `surface_*.wgsl`) when a draw samples them, another surface over the
+  same memory is used, or at a flush, which then reads back to RAM.
+  Every page is compared with RAM once per push buffer run (and after a
+  flush), not once per draw.
+- **Clears are image clears** (`Raster::clear`); a clear of only some
+  colour channels still goes to RAM.
+
+On the GTX 1050 Ti the boot's first 400 ms take 0.11 s of device time
+(1.44 s with the compute port), and 6 s of the animation 7 s (68 s); the
+pictures match the software renderer but for rounding (and one late frame
+where the software renderer draws noise inside the X). What is left is
+the CPU: per second of animation, about 4.7 s running vertex programs,
+2.4 s assembling triangles and building jobs, 1.5 s on other methods and
+6 s emulating the CPU. Next: vertex programs on the GPU (translated to
+shaders, as xemu does), which also moves clipping and triangle setup
+there.
+
 ## Design
 
 ### Where it plugs in

@@ -1,6 +1,6 @@
 [package]
 name = "xbox-render"
-description = "The NV2A's drawing on the host GPU through Vulkan compute (see docs/gpu-host.md)"
+description = "The NV2A's drawing on the host GPU through Vulkan (see docs/gpu-host.md)"
 version.workspace = true
 edition.workspace = true
 # `as_chunks` (vk.rs) needs 1.88.
@@ -12,6 +12,8 @@ repository.workspace = true
 # Loaded at run time (`Entry::load`): builds and tests run without Vulkan.
 ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
 xbox-gpu = { path = "../gpu" }
+# Builds the fragment shaders for each combiner and texture setup at run time.
+naga = { version = "30", default-features = false, features = ["wgsl-in", "spv-out"] }
 
 # Not `workspace = true`: the workspace forbids unsafe code, and every
 # Vulkan call needs it (an exception the owner approved, as Ps2Emulator's

@@ -33,6 +33,33 @@
 /// 4 bytes of push constants (the first pixel of the dispatch).
 pub const RASTER_SPIRV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/draw.spv"));
 
+/// The shared shader code (`shaders/lib/common.wgsl`): the job layout's
+/// offsets, numeric conversions, swizzling.
+pub const SHADER_COMMON: &str = include_str!("../shaders/lib/common.wgsl");
+
+/// The texture units, fog and register combiners as WGSL
+/// (`shaders/lib/shading.wgsl`), for renderers that build shaders at run
+/// time; the includer defines `word`, `fword` and `rdt`.
+pub const SHADER_SHADING: &str = include_str!("../shaders/lib/shading.wgsl");
+
+/// The graphics renderer's fixed shaders, as SPIR-V words' bytes.
+pub mod spirv {
+    /// The vertex shader (`shaders/gfx_vertex.wgsl`).
+    pub const VERTEX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gfx_vertex.spv"));
+    /// RAM to a colour image and back, RAM to the depth-stencil scratch
+    /// buffer and back (`shaders/surface_*.wgsl`).
+    pub const COLOR_LOAD: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/surface_color_load.spv"));
+    #[allow(missing_docs)]
+    pub const COLOR_STORE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/surface_color_store.spv"));
+    #[allow(missing_docs)]
+    pub const ZETA_LOAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/surface_zeta_load.spv"));
+    #[allow(missing_docs)]
+    pub const ZETA_STORE: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/surface_zeta_store.spv"));
+}
+
 /// Invocations per workgroup of the shader: one per pixel of a tile.
 pub const RASTER_WORKGROUP: u32 = 64;
 
@@ -114,6 +141,35 @@ pub struct RasterJob {
     /// RAM it may write (also read): the colour and zeta surfaces under its
     /// box.
     pub writes: Vec<(u32, u32)>,
+    /// For a renderer that [takes vertices](Raster::takes_vertices): the
+    /// triangles' vertices, three a triangle, [`VERTEX_FLOATS`] floats
+    /// each (screen x and y, depth, 1/w, colour, specular colour, fog, 3
+    /// unused, the four units' texture coordinates). The words then hold
+    /// only the state (up to the triangles), with no triangle or bin.
+    pub vertices: Vec<f32>,
+}
+
+/// Floats per vertex in [`RasterJob::vertices`].
+pub const VERTEX_FLOATS: usize = 32;
+
+/// A CLEAR_SURFACE for a renderer that [takes
+/// vertices](Raster::takes_vertices).
+#[derive(Debug, Clone, Default)]
+pub struct ClearJob {
+    /// The state as in a [`RasterJob`] (the surfaces at
+    /// [`at::SURFACE`](crate::host)).
+    pub words: Vec<u32>,
+    /// The rectangle (x0, y0, x1, y1, inclusive), inside the clip.
+    pub rect: (u32, u32, u32, u32),
+    /// The method's flags: bit 0 depth, bit 1 stencil, bits 4 to 7 the
+    /// colour's R, G, B and A.
+    pub flags: u32,
+    /// The colour clear value (A8R8G8B8).
+    pub color: u32,
+    /// The zeta clear value (Z24S8, or Z16 in the low bits).
+    pub zeta: u32,
+    /// The RAM it writes (rows of the surfaces).
+    pub writes: Vec<(u32, u32)>,
 }
 
 /// A renderer on another device.
@@ -141,6 +197,23 @@ pub trait Raster: Send {
 
     /// Whether draws may have changed any of RAM without RAM having it yet.
     fn holding(&self) -> bool {
+        false
+    }
+
+    /// A push buffer run starts: the CPU may have written RAM since the
+    /// last one (only pages the renderer holds are brought back first).
+    fn begin_run(&mut self) {}
+
+    /// Whether it takes draws as vertices ([`RasterJob::vertices`]) and
+    /// clears ([`Raster::clear`]): a graphics pipeline, which also wants
+    /// every draw, however small.
+    fn takes_vertices(&self) -> bool {
+        false
+    }
+
+    /// Clears; false if it cannot, and the NV2A clears RAM itself (after
+    /// bringing back what the renderer holds there).
+    fn clear(&mut self, _job: &ClearJob, _ram: &mut [u8]) -> bool {
         false
     }
 

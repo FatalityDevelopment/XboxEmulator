@@ -1,5 +1,6 @@
-//! xbox-render — the NV2A's drawing on the host GPU, through Vulkan
-//! compute (see `docs/gpu-host.md`).
+//! xbox-render — the NV2A's drawing on the host GPU, through Vulkan's
+//! graphics pipeline where the device can (`graphics.rs`), else as a
+//! compute shader port of the software renderer (see `docs/gpu-host.md`).
 //!
 //! Besides `crates/jit`, this is the only crate allowed `unsafe`, and
 //! inside it only `vk.rs` uses it (ported from Ps2Emulator's `crates/gpu`,
@@ -17,6 +18,8 @@
 //! run's draws are waited for and read back once. The software renderer
 //! stays the reference and the fallback.
 
+mod fragment;
+mod graphics;
 mod vk;
 
 use std::time::{Duration, Instant};
@@ -82,8 +85,8 @@ struct Queued {
     invocations: u32,
 }
 
-/// The NV2A's pixel pipeline on a Vulkan device.
-pub struct VulkanRaster {
+/// The NV2A's pixel pipeline as a compute shader on a Vulkan device.
+struct ComputeRaster {
     vulkan: Vulkan,
     pipeline: Pipeline,
     /// The GPU copy of RAM, its host-side shadow (what the copy holds, but
@@ -105,7 +108,7 @@ pub struct VulkanRaster {
     pending: Vec<(u32, u32)>,
     pending_pages: Vec<u64>,
     /// Draws done, and refused after an error.
-    pub draws: u64,
+    draws: u64,
     /// Submissions of draws.
     submissions: u64,
     failed: bool,
@@ -121,9 +124,9 @@ pub struct VulkanRaster {
     downloaded: u64,
 }
 
-impl std::fmt::Debug for VulkanRaster {
+impl std::fmt::Debug for ComputeRaster {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("VulkanRaster").field("device", &self.vulkan.name()).finish_non_exhaustive()
+        f.debug_struct("ComputeRaster").field("device", &self.vulkan.name()).finish_non_exhaustive()
     }
 }
 
@@ -136,15 +139,9 @@ pub fn devices() -> Result<Vec<Device>, Error> {
     Vulkan::devices()
 }
 
-impl VulkanRaster {
-    /// Opens a device (`wanted`: part of its name; else the automatic
-    /// choice, see [`devices`]) and builds the pixel pipeline.
-    ///
-    /// # Errors
-    ///
-    /// If there is no usable Vulkan device or the pipeline cannot be made.
-    pub fn new(wanted: Option<&str>) -> Result<Self, Error> {
-        let vulkan = Vulkan::new(wanted)?;
+impl ComputeRaster {
+    /// The compute renderer on `vulkan`.
+    fn new(vulkan: Vulkan) -> Result<Self, Error> {
         let pipeline = vulkan.pipeline(RASTER_SPIRV, 3, 4)?;
         Ok(Self {
             vulkan,
@@ -170,16 +167,8 @@ impl VulkanRaster {
         })
     }
 
-    /// The device's name.
-    #[must_use]
-    pub fn device(&self) -> &str {
-        self.vulkan.name()
-    }
-
-    /// The other Vulkan devices found, best first.
-    #[must_use]
-    pub fn others(&self) -> &[String] {
-        self.vulkan.others()
+    fn vulkan(&self) -> &Vulkan {
+        &self.vulkan
     }
 
     /// A staging buffer of at least `size` bytes no running submission
@@ -435,7 +424,7 @@ impl VulkanRaster {
     }
 }
 
-impl Raster for VulkanRaster {
+impl Raster for ComputeRaster {
     fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool {
         if self.failed || job.invocations == 0 {
             return false;
@@ -494,6 +483,184 @@ impl Raster for VulkanRaster {
             self.uploaded >> 20,
             self.downloaded >> 20,
         )
+    }
+}
+
+/// The NV2A's drawing on a Vulkan device: through the graphics pipeline
+/// where the device has what it needs (see `graphics.rs`), else as a
+/// compute shader port of the software renderer. `XBOX_RENDERER=compute`
+/// asks for the latter.
+pub struct VulkanRaster {
+    inner: Inner,
+    /// The graphics renderer failed: software draws from now on.
+    failed: bool,
+}
+
+enum Inner {
+    Compute(Box<ComputeRaster>),
+    Graphics(Box<graphics::GraphicsRaster>),
+}
+
+impl std::fmt::Debug for VulkanRaster {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VulkanRaster").field("device", &self.device()).finish_non_exhaustive()
+    }
+}
+
+impl VulkanRaster {
+    /// Opens a device (`wanted`: part of its name; else the automatic
+    /// choice, see [`devices`]) and makes the renderer.
+    ///
+    /// # Errors
+    ///
+    /// If there is no usable Vulkan device or its pipelines cannot be made.
+    pub fn new(wanted: Option<&str>) -> Result<Self, Error> {
+        let vulkan = Vulkan::new(wanted)?;
+        let compute = std::env::var("XBOX_RENDERER").is_ok_and(|r| r == "compute");
+        let inner = if vulkan.has_graphics() && !compute {
+            Inner::Graphics(Box::new(graphics::GraphicsRaster::new(vulkan)?))
+        } else {
+            Inner::Compute(Box::new(ComputeRaster::new(vulkan)?))
+        };
+        Ok(Self { inner, failed: false })
+    }
+
+    /// The compute renderer, whatever the device can do (for tests that
+    /// compare it with the software renderer).
+    ///
+    /// # Errors
+    ///
+    /// As [`VulkanRaster::new`].
+    pub fn compute(wanted: Option<&str>) -> Result<Self, Error> {
+        Ok(Self {
+            inner: Inner::Compute(Box::new(ComputeRaster::new(Vulkan::new(wanted)?)?)),
+            failed: false,
+        })
+    }
+
+    fn vulkan(&self) -> &Vulkan {
+        match &self.inner {
+            Inner::Compute(r) => r.vulkan(),
+            Inner::Graphics(r) => r.vulkan(),
+        }
+    }
+
+    /// The device's name.
+    #[must_use]
+    pub fn device(&self) -> &str {
+        self.vulkan().name()
+    }
+
+    /// The other Vulkan devices found, best first.
+    #[must_use]
+    pub fn others(&self) -> &[String] {
+        self.vulkan().others()
+    }
+
+    /// Draws done.
+    #[must_use]
+    pub fn draws(&self) -> u64 {
+        match &self.inner {
+            Inner::Compute(r) => r.draws,
+            Inner::Graphics(r) => r.draws,
+        }
+    }
+
+    /// Whether it draws through the graphics pipeline.
+    #[must_use]
+    pub fn is_graphics(&self) -> bool {
+        matches!(self.inner, Inner::Graphics(_))
+    }
+}
+
+impl Raster for VulkanRaster {
+    fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool {
+        if self.failed {
+            return false;
+        }
+        match &mut self.inner {
+            Inner::Compute(r) => r.draw(job, ram),
+            Inner::Graphics(r) => match r.draw(job, ram) {
+                Ok(done) => done,
+                Err(error) => {
+                    eprintln!("vulkan renderer: {error}; drawing in software from now on");
+                    r.abandon();
+                    self.failed = true;
+                    false
+                }
+            },
+        }
+    }
+
+    fn clear(&mut self, job: &xbox_gpu::ClearJob, ram: &mut [u8]) -> bool {
+        if self.failed {
+            return false;
+        }
+        match &mut self.inner {
+            Inner::Compute(_) => false,
+            Inner::Graphics(r) => match r.clear(job, ram) {
+                Ok(done) => done,
+                Err(error) => {
+                    eprintln!("vulkan renderer: {error}; drawing in software from now on");
+                    r.abandon();
+                    self.failed = true;
+                    false
+                }
+            },
+        }
+    }
+
+    fn flush(&mut self, ram: &mut [u8]) {
+        match &mut self.inner {
+            Inner::Compute(r) => r.flush(ram),
+            Inner::Graphics(r) => {
+                if let Err(error) = r.flush_pending(ram) {
+                    eprintln!(
+                        "vulkan renderer: {error}; the last draws are lost, drawing in software from now on"
+                    );
+                    r.abandon();
+                    self.failed = true;
+                }
+            }
+        }
+    }
+
+    fn holds(&self, address: u32, length: u32) -> bool {
+        match &self.inner {
+            Inner::Compute(r) => r.holds(address, length),
+            Inner::Graphics(r) => r.holds(address, length),
+        }
+    }
+
+    fn holding(&self) -> bool {
+        match &self.inner {
+            Inner::Compute(r) => r.holding(),
+            Inner::Graphics(r) => r.holding(),
+        }
+    }
+
+    fn takes_vertices(&self) -> bool {
+        !self.failed && matches!(self.inner, Inner::Graphics(_))
+    }
+
+    fn begin_run(&mut self) {
+        if let Inner::Graphics(r) = &mut self.inner {
+            r.begin_run();
+        }
+    }
+
+    fn name(&self) -> String {
+        match &self.inner {
+            Inner::Compute(r) => r.name(),
+            Inner::Graphics(r) => format!("vulkan graphics ({})", r.vulkan().name()),
+        }
+    }
+
+    fn stats(&self) -> String {
+        match &self.inner {
+            Inner::Compute(r) => r.stats(),
+            Inner::Graphics(r) => r.stats(),
+        }
     }
 }
 
@@ -567,6 +734,23 @@ impl Raster for Starting {
 
     fn holding(&self) -> bool {
         self.raster.as_ref().is_some_and(Raster::holding)
+    }
+
+    // The first draw waits for the renderer: until then, draws come as
+    // tiles (which it refuses if it takes vertices, and software draws
+    // them) — so ask it whether it takes vertices once it is ready.
+    fn takes_vertices(&self) -> bool {
+        self.raster.as_ref().is_some_and(Raster::takes_vertices)
+    }
+
+    fn clear(&mut self, job: &xbox_gpu::ClearJob, ram: &mut [u8]) -> bool {
+        self.ready().is_some_and(|r| r.clear(job, ram))
+    }
+
+    fn begin_run(&mut self) {
+        if let Some(r) = self.raster.as_mut() {
+            r.begin_run();
+        }
     }
 
     fn name(&self) -> String {

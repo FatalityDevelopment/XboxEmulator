@@ -78,6 +78,9 @@ impl Kelvin {
             }
             0x1D90 => self.clear_value = v,
             0x1D94 => {
+                if self.clear_on_raster(v, ram) {
+                    return;
+                }
                 // Cleared here: the host renderer's draws land first
                 // where it writes.
                 for range in self.clear_ranges(v, ram.len()) {
@@ -254,6 +257,36 @@ impl Kelvin {
             1..=3 => 2,
             _ => 4,
         }
+    }
+
+    /// CLEAR_SURFACE on a renderer that takes vertices (and clears);
+    /// false if there is none or it refused.
+    fn clear_on_raster(&mut self, flags: u32, ram: &mut [u8]) -> bool {
+        let takes = self.geometry.raster.0.as_ref().is_some_and(|r| r.takes_vertices());
+        if !takes {
+            return false;
+        }
+        let s = self.surface();
+        let span = |clip: u32, rect: u32| {
+            let (lo, size) = (clip & 0xFFFF, clip >> 16);
+            let (a, b) = (rect & 0xFFFF, rect >> 16);
+            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
+            (a.max(lo), b.min(hi))
+        };
+        let (x0, x1) = span(self.clip_h, self.clear_h);
+        let (y0, y1) = span(self.clip_v, self.clear_v);
+        let job = crate::host::ClearJob {
+            words: self.geometry.state_words(&s),
+            rect: (x0, y0, x1, y1),
+            flags,
+            color: self.clear_value,
+            zeta: self.zstencil_clear,
+            writes: self.clear_ranges(flags, ram.len()),
+        };
+        let mut raster = self.geometry.raster.0.take();
+        let done = raster.as_mut().is_some_and(|r| r.clear(&job, ram));
+        self.geometry.raster.0 = raster;
+        done
     }
 
     /// CLEAR_SURFACE: fills the clear rectangle (within the clip) of the
