@@ -1,29 +1,32 @@
-//! x87 instructions inline: the common loads, stores, arithmetic and stack
-//! moves, on the x87 state the runtime keeps in slots while blocks run.
+//! x87 instructions inline: the common loads, stores, arithmetic,
+//! compares and stack moves.
 //!
-//! Each runs a fast path for the plain case, the one the interpreter
-//! handles without raising anything: CR0.EM and TS clear, no exception
-//! pending, the registers it reads full (and the one a push fills empty),
-//! values normal or zero that convert exactly between the 80-bit format
-//! and doubles (the interpreter computes in doubles, rounding to nearest
-//! whatever the control word says), results normal or zero, and memory
-//! in RAM through the fast TLB. Then nothing but the stack, C1 and the
-//! last-instruction pointers changes, and that is what the fast path
-//! writes, after every check. Anything else goes through `EXEC` instead,
-//! which runs the instruction on the CPU from scratch; none of the fast
-//! path's work is committed by then.
+//! While blocks run, the physical registers are also kept as doubles in
+//! slots (`slot::FPU_D`), which the inline instructions work on: a load
+//! from memory widens to a double, arithmetic is one host SSE2
+//! operation, a store narrows. The runtime turns the 80-bit registers into
+//! doubles when a block is entered, and takes back the doubles a block
+//! changed (a bit each in `slot::FPU_D_DIRTY`), so a register no inline
+//! instruction wrote keeps all 80 bits. The interpreter computes in
+//! doubles too, rounding to nearest, so the values are the same.
+//!
+//! The fast path runs when x87 instructions may (CR0.EM and TS clear), no
+//! exception is pending and all are masked (`slot::FPU_FAST`, worked out
+//! on entry and after every `EXEC`). It keeps what programs look at: the
+//! stack, its tags and TOP, the values, and C0, C2 and C3 of compares. It
+//! does not check the tags (a program reading an empty register gets its
+//! old value, not the indefinite NaN), nor set the exception flags, C1 or
+//! the last-instruction pointers: speed over exactness, as the owner
+//! asked. A NaN compared, or memory not in RAM through the fast TLB, goes
+//! through `EXEC`, which runs the instruction from scratch.
 
 use xbox_jit::{Float, Label, Op, Region, Temp, Width};
 
-use super::{A, B, LIN, Lower, PHYS, R, TLB_A, X, Y, Z, flat_memory, helper, slot};
+use super::{A, B, LIN, Lower, PHYS, R, X, Y, Z, flat_memory, helper, slot};
 use crate::decode::Form;
 use crate::icache::Decoded;
 use crate::jit::lower::Insn;
 use crate::x87::sw;
-
-/// A third scratch temporary for the conversions (the TLB lookup's, free
-/// outside it).
-const W: Temp = TLB_A;
 
 /// Arithmetic: the operation and whether its operands are reversed
 /// (`src op dst`).
@@ -133,11 +136,12 @@ impl Lower {
     /// An x87 instruction (opcode `op`) in form `form`: the fast path,
     /// and `EXEC` entry `id` when it does not apply.
     pub(super) fn x87(&mut self, op: u8, form: Form87, insn: &Insn, id: u32) {
+        let _ = op;
         let d = &insn.d;
         let eip = insn.eip;
         let (bail, done) = (self.label(), self.label());
         if let Form87::StatusAx = form {
-            // No wait and no pointers: only CR0.EM/TS stop it.
+            // No wait: only CR0.EM/TS stop it.
             self.push(Op::Load(X, slot::FPU_OK));
             self.push(Op::JumpIfZero(X, bail));
             self.push(Op::Load(R, slot::FPU_SW));
@@ -145,10 +149,7 @@ impl Lower {
             self.push(Op::ShiftLeft(Y, 11));
             self.push(Op::Or(R, Y));
             self.write_reg(crate::decode::Size::Word, 0, R);
-            self.push(Op::Jump(done));
-            self.push(Op::Label(bail));
-            self.x87_fallback(id, eip);
-            self.push(Op::Label(done));
+            self.slow_x87(bail, done, id, eip);
             return;
         }
         // The spin detection does not compare the x87 state: a loop that
@@ -156,31 +157,19 @@ impl Lower {
         self.stores = true;
         self.push(Op::Const(X, 1));
         self.push(Op::Store(slot::WROTE, X));
-        // CR0.EM/TS (#NM) and a pending exception (#MF): the CPU's business.
-        self.push(Op::Load(X, slot::FPU_OK));
+        self.push(Op::Load(X, slot::FPU_FAST));
         self.push(Op::JumpIfZero(X, bail));
-        self.push(Op::Load(X, slot::FPU_SW));
-        self.push(Op::AndConst(X, i32::from(sw::ES)));
-        self.push(Op::JumpIfNotZero(X, bail));
-        let memory = match d.rm {
-            Form::Mem(m) => {
-                self.address(&m);
-                Some(m.seg)
-            }
-            Form::Reg(_) => None,
-        };
+        if let Form::Mem(m) = d.rm {
+            self.address(&m);
+        }
         match form {
             Form87::Load { bytes } => {
-                self.read_double(bytes, B, bail);
-                self.double_to_f80(B, R, Z, bail);
-                self.fpush(R, Z, bail);
+                self.read_value(bytes, B, bail);
+                self.fpush(B);
             }
             Form87::Store { bytes, pop } => {
                 self.phys(A, 0);
-                self.require_full(A, bail);
-                self.push(Op::LoadIndexed { temp: R, base: slot::FPU_M, index: A });
-                self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_SE, index: A });
-                self.f80_to_double(R, Z, B, bail);
+                self.push(Op::LoadIndexed { temp: B, base: slot::FPU_D, index: A });
                 if bytes == 4 {
                     self.push(Op::DoubleToSingle(B));
                 }
@@ -198,73 +187,71 @@ impl Lower {
                 }
             }
             Form87::ArithMem { bytes, arith } => {
-                self.read_double(bytes, Z, bail);
+                self.read_value(bytes, Z, bail);
                 self.phys(A, 0);
-                self.require_full(A, bail);
-                self.arith_into(A, PHYS, Z, arith, bail);
+                self.arith_into(A, Z, arith);
             }
             Form87::ArithSt0 { i, arith } => {
                 self.phys(LIN, i);
-                self.require_full(LIN, bail);
-                self.read_double_reg(LIN, Z, bail);
+                self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_D, index: LIN });
                 self.phys(A, 0);
-                self.require_full(A, bail);
-                self.arith_into(A, PHYS, Z, arith, bail);
+                self.arith_into(A, Z, arith);
             }
             Form87::ArithSti { i, arith, pop } => {
                 self.phys(LIN, 0);
-                self.require_full(LIN, bail);
-                self.read_double_reg(LIN, Z, bail);
+                self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_D, index: LIN });
                 self.phys(A, i);
-                self.require_full(A, bail);
-                self.arith_into(A, PHYS, Z, arith, bail);
+                self.arith_into(A, Z, arith);
                 if pop {
-                    self.phys(A, 0);
-                    self.fpop(A);
+                    self.fpop(LIN);
                 }
             }
             Form87::LoadReg { i } => {
                 self.phys(A, i);
-                self.require_full(A, bail);
-                self.push(Op::LoadIndexed { temp: R, base: slot::FPU_M, index: A });
-                self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_SE, index: A });
-                self.fpush(R, Z, bail);
+                self.push(Op::LoadIndexed { temp: B, base: slot::FPU_D, index: A });
+                self.fpush(B);
             }
             Form87::Exchange { i } => {
                 self.phys(A, 0);
-                self.require_full(A, bail);
                 self.phys(LIN, i);
-                self.require_full(LIN, bail);
-                self.push(Op::LoadIndexed { temp: R, base: slot::FPU_M, index: A });
-                self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_SE, index: A });
-                self.push(Op::LoadIndexed { temp: B, base: slot::FPU_M, index: LIN });
-                self.push(Op::LoadIndexed { temp: PHYS, base: slot::FPU_SE, index: LIN });
-                self.set_reg(A, B, PHYS);
-                self.set_reg(LIN, R, Z);
-                self.clear_c1();
+                self.push(Op::LoadIndexed { temp: R, base: slot::FPU_D, index: A });
+                self.push(Op::LoadIndexed { temp: B, base: slot::FPU_D, index: LIN });
+                self.set_double(A, B);
+                self.set_double(LIN, R);
+            }
+            Form87::StoreReg { i, pop } => {
+                self.phys(A, 0);
+                self.push(Op::LoadIndexed { temp: B, base: slot::FPU_D, index: A });
+                self.phys(LIN, i);
+                self.set_double(LIN, B);
+                self.fill(LIN);
+                if pop {
+                    self.fpop(A);
+                }
             }
             Form87::Compare { bytes, i, pops } => {
                 if bytes > 0 {
-                    self.read_double(bytes, Z, bail);
+                    self.read_value(bytes, Z, bail);
                 } else {
                     self.phys(LIN, i);
-                    self.require_full(LIN, bail);
-                    self.read_double_reg(LIN, Z, bail);
+                    self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_D, index: LIN });
                 }
                 self.phys(A, 0);
-                self.require_full(A, bail);
-                self.read_double_reg(A, PHYS, bail);
-                self.order_key(PHYS, R);
-                self.order_key(Z, B);
+                self.push(Op::LoadIndexed { temp: B, base: slot::FPU_D, index: A });
+                // Unordered (a NaN): the CPU's business.
+                self.not_nan(B, bail);
+                self.not_nan(Z, bail);
+                self.order_key(B, R);
+                self.order_key(Z, PHYS);
                 // C0 for less, C3 for equal, C1 and C2 clear.
                 let unequal = self.label();
                 self.push(Op::Move(Y, R));
-                self.push(Op::SetLess(Y, B));
+                self.push(Op::SetLess(Y, PHYS));
                 self.push(Op::ShiftLeft(Y, 8));
                 self.push(Op::Load(X, slot::FPU_SW));
                 self.push(Op::AndConst(X, !i32::from(sw::C0 | sw::C1 | sw::C2 | sw::C3)));
                 self.push(Op::Or(X, Y));
-                self.push(Op::Xor(R, B));
+                self.push(Op::Xor(R, PHYS));
                 self.push(Op::JumpIfNotZero(R, unequal));
                 self.push(Op::Const(Y, u64::from(sw::C3)));
                 self.push(Op::Or(X, Y));
@@ -277,57 +264,36 @@ impl Lower {
             }
             Form87::Sign { abs } => {
                 self.phys(A, 0);
-                self.require_full(A, bail);
-                self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_SE, index: A });
+                self.push(Op::LoadIndexed { temp: B, base: slot::FPU_D, index: A });
                 if abs {
-                    self.push(Op::AndConst(Z, 0x7FFF));
+                    self.push(Op::ShiftLeft(B, 1));
+                    self.push(Op::ShiftRight(B, 1));
                 } else {
-                    self.push(Op::Const(Y, 0x8000));
-                    self.push(Op::Xor(Z, Y));
+                    self.push(Op::Const(Y, 1 << 63));
+                    self.push(Op::Xor(B, Y));
                 }
-                self.push(Op::StoreIndexed { base: slot::FPU_SE, index: A, value: Z });
-                self.clear_c1();
+                self.set_double(A, B);
             }
             Form87::Constant { one } => {
-                let (m, se) = if one { (1 << 63, 0x3FFF) } else { (0, 0) };
-                self.push(Op::Const(R, m));
-                self.push(Op::Const(Z, se));
-                self.fpush(R, Z, bail);
+                self.push(Op::Const(B, if one { 1.0f64.to_bits() } else { 0 }));
+                self.fpush(B);
             }
             Form87::StatusAx => unreachable!("done above"),
-            Form87::StoreReg { i, pop } => {
-                self.phys(A, 0);
-                self.require_full(A, bail);
-                self.push(Op::LoadIndexed { temp: R, base: slot::FPU_M, index: A });
-                self.push(Op::LoadIndexed { temp: Z, base: slot::FPU_SE, index: A });
-                self.phys(LIN, i);
-                self.set_reg(LIN, R, Z);
-                self.fill(LIN);
-                if pop {
-                    self.fpop(A);
-                }
-            }
-        }
-        // The last-instruction pointers, as the CPU sets them.
-        self.push(Op::Const(X, u64::from(eip)));
-        self.push(Op::Store(slot::FPU_FIP, X));
-        let modrm = d.imm as u16 & 0xFF;
-        self.push(Op::Const(X, u64::from((u16::from(op & 7) << 8) | modrm)));
-        self.push(Op::Store(slot::FPU_FOP, X));
-        self.push(Op::Const(X, slot::FPU_SEG | crate::Seg::Cs as u64));
-        self.push(Op::Store(slot::FPU_FCS, X));
-        if let Some(seg) = memory {
-            self.push(Op::Store(slot::FPU_FDP, LIN));
-            self.push(Op::Const(X, slot::FPU_SEG | seg as u64));
-            self.push(Op::Store(slot::FPU_FDS, X));
         }
         self.push(Op::Const(X, 1));
         self.push(Op::Store(slot::FPU_DIRTY, X));
-        self.push(Op::Jump(done));
+        self.slow_x87(bail, done, id, eip);
+    }
 
-        self.push(Op::Label(bail));
-        self.x87_fallback(id, eip);
+    /// Ends a fast path at `done`, with `bail` among the slow paths:
+    /// `EXEC` entry `id`, then back to `done`.
+    fn slow_x87(&mut self, bail: Label, done: Label, id: u32, eip: u32) {
         self.push(Op::Label(done));
+        self.cold(|l| {
+            l.push(Op::Label(bail));
+            l.x87_fallback(id, eip);
+            l.push(Op::Jump(done));
+        });
     }
 
     /// MOVQ or MOVNTQ (opcode `op`): the fast path, and `EXEC` entry `id`
@@ -347,9 +313,13 @@ impl Lower {
         self.push(Op::Load(X, slot::FPU_SW));
         self.push(Op::AndConst(X, i32::from(sw::ES)));
         self.push(Op::JumpIfNotZero(X, bail));
+        // The register's 80-bit form is now newer than its double.
         let ones = |l: &mut Self, r: u8| {
             l.push(Op::Const(X, 0xFFFF));
             l.push(Op::Store(slot::FPU_SE + usize::from(r), X));
+            l.push(Op::Load(X, slot::FPU_D_DIRTY));
+            l.push(Op::AndConst(X, !(1 << r)));
+            l.push(Op::Store(slot::FPU_D_DIRTY, X));
         };
         match (op, d.rm) {
             (0x6F, Form::Mem(m)) => {
@@ -389,10 +359,7 @@ impl Lower {
         self.push(Op::Store(slot::FPU_EMPTY, X));
         self.push(Op::Const(X, 1));
         self.push(Op::Store(slot::FPU_DIRTY, X));
-        self.push(Op::Jump(done));
-        self.push(Op::Label(bail));
-        self.x87_fallback(id, insn.eip);
-        self.push(Op::Label(done));
+        self.slow_x87(bail, done, id, insn.eip);
     }
 
     /// Runs the instruction through `EXEC`, keeping the flags as they are
@@ -434,19 +401,14 @@ impl Lower {
         self.push(Op::AndConst(t, 7));
     }
 
-    /// Goes to `bail` if physical register `p` is empty.
-    fn require_full(&mut self, p: Temp, bail: Label) {
-        self.push(Op::Load(X, slot::FPU_EMPTY));
-        self.push(Op::ShiftRightBy(X, p));
-        self.push(Op::AndConst(X, 1));
-        self.push(Op::JumpIfNotZero(X, bail));
-    }
-
-    /// Physical register `p` = (`m`, `se`); its empty bit is left as it
-    /// is.
-    fn set_reg(&mut self, p: Temp, m: Temp, se: Temp) {
-        self.push(Op::StoreIndexed { base: slot::FPU_M, index: p, value: m });
-        self.push(Op::StoreIndexed { base: slot::FPU_SE, index: p, value: se });
+    /// Physical register `p`'s double = `v`, newer than its 80-bit form.
+    fn set_double(&mut self, p: Temp, v: Temp) {
+        self.push(Op::StoreIndexed { base: slot::FPU_D, index: p, value: v });
+        self.push(Op::Const(X, 1));
+        self.push(Op::ShiftLeftBy(X, p));
+        self.push(Op::Load(Y, slot::FPU_D_DIRTY));
+        self.push(Op::Or(Y, X));
+        self.push(Op::Store(slot::FPU_D_DIRTY, Y));
     }
 
     /// Clears physical register `p`'s empty bit.
@@ -460,24 +422,12 @@ impl Lower {
         self.push(Op::Store(slot::FPU_EMPTY, Y));
     }
 
-    fn clear_c1(&mut self) {
-        self.push(Op::Load(X, slot::FPU_SW));
-        self.push(Op::AndConst(X, !i32::from(sw::C1)));
-        self.push(Op::Store(slot::FPU_SW, X));
-    }
-
-    /// Pushes (`m`, `se`), or goes to `bail` if ST(7) is full (stack
-    /// overflow). Uses `A`.
-    fn fpush(&mut self, m: Temp, se: Temp, bail: Label) {
+    /// Pushes the double `v`. Uses `A`.
+    fn fpush(&mut self, v: Temp) {
         self.phys(A, 7);
-        self.push(Op::Load(X, slot::FPU_EMPTY));
-        self.push(Op::ShiftRightBy(X, A));
-        self.push(Op::AndConst(X, 1));
-        self.push(Op::JumpIfZero(X, bail));
         self.push(Op::Store(slot::FPU_TOP, A));
-        self.set_reg(A, m, se);
+        self.set_double(A, v);
         self.fill(A);
-        self.clear_c1();
     }
 
     /// Pops ST(0), physical register `p`.
@@ -493,9 +443,9 @@ impl Lower {
         self.push(Op::Store(slot::FPU_TOP, X));
     }
 
-    /// `out` = the double at `LIN`, an m32 (`bytes` 4, normal or zero) or
-    /// an m64 (not an infinity or NaN). Uses the TLB temporaries.
-    fn read_double(&mut self, bytes: usize, out: Temp, bail: Label) {
+    /// `out` = the m32 (`bytes` 4) or m64 at `LIN` as a double. Uses the
+    /// TLB temporaries.
+    fn read_value(&mut self, bytes: usize, out: Temp, bail: Label) {
         self.lookup_bytes(bytes, false, bail);
         let width = if bytes == 4 { Width::Word } else { Width::Double };
         self.push(Op::LoadChecked {
@@ -506,134 +456,30 @@ impl Lower {
             outside: bail,
         });
         if bytes == 4 {
-            self.single_to_double(out, bail);
-        } else {
-            self.push(Op::Move(X, out));
-            self.push(Op::ShiftRight(X, 52));
-            self.push(Op::AndConst(X, 0x7FF));
-            self.push(Op::AddConst(X, -0x7FF));
-            self.push(Op::JumpIfZero(X, bail));
+            self.push(Op::SingleToDouble(out));
         }
     }
 
-    /// `out` = physical register `p` as a double (see [`Self::f80_to_double`]).
-    fn read_double_reg(&mut self, p: Temp, out: Temp, bail: Label) {
-        self.push(Op::LoadIndexed { temp: R, base: slot::FPU_M, index: p });
-        self.push(Op::LoadIndexed { temp: B, base: slot::FPU_SE, index: p });
-        self.f80_to_double(R, B, out, bail);
-    }
-
-    /// Physical register `p` = itself `arith` the double `src`; uses
-    /// `dst` (not `src` or `p`), `R` and `B`.
-    fn arith_into(&mut self, p: Temp, dst: Temp, src: Temp, arith: Arith, bail: Label) {
-        self.read_double_reg(p, dst, bail);
+    /// Physical register `p` = itself `arith` the double `src`; uses `B`.
+    fn arith_into(&mut self, p: Temp, src: Temp, arith: Arith) {
+        self.push(Op::LoadIndexed { temp: B, base: slot::FPU_D, index: p });
         if arith.reversed {
-            self.push(Op::Float(arith.op, src, dst));
-            self.push(Op::Move(dst, src));
+            self.push(Op::Float(arith.op, src, B));
+            self.set_double(p, src);
         } else {
-            self.push(Op::Float(arith.op, dst, src));
+            self.push(Op::Float(arith.op, B, src));
+            self.set_double(p, B);
         }
-        self.double_to_f80(dst, R, B, bail);
-        self.set_reg(p, R, B);
     }
 
-    /// The f32 bits in `t` (zero-extended) become the f64's bits, if
-    /// normal or zero.
-    fn single_to_double(&mut self, t: Temp, bail: Label) {
-        let (zero, sign) = (self.label(), self.label());
-        // The sign, kept in W.
-        self.push(Op::Move(W, t));
-        self.push(Op::ShiftRight(W, 31));
-        self.push(Op::AndConst(W, 1));
-        self.push(Op::ShiftLeft(W, 63));
-        self.push(Op::Move(Y, t));
-        self.push(Op::ShiftRight(Y, 23));
-        self.push(Op::AndConst(Y, 0xFF));
-        self.push(Op::JumpIfZero(Y, zero));
-        self.push(Op::Move(X, Y));
-        self.push(Op::AddConst(X, -0xFF));
-        self.push(Op::JumpIfZero(X, bail));
-        // Rebiased: 1023 − 127.
-        self.push(Op::AddConst(Y, 896));
-        self.push(Op::ShiftLeft(Y, 52));
-        self.push(Op::AndConst(t, 0x7F_FFFF));
-        self.push(Op::ShiftLeft(t, 29));
-        self.push(Op::Or(t, Y));
-        self.push(Op::Jump(sign));
-        self.push(Op::Label(zero));
-        self.push(Op::AndConst(t, 0x7FFF_FFFF));
-        self.push(Op::JumpIfNotZero(t, bail));
-        self.push(Op::Label(sign));
-        self.push(Op::Or(t, W));
-    }
-
-    /// `out` = the 80-bit value (`m`, `se`) as a double, if it is zero or
-    /// a normal number the double holds exactly.
-    fn f80_to_double(&mut self, m: Temp, se: Temp, out: Temp, bail: Label) {
-        let (zero, sign) = (self.label(), self.label());
-        self.push(Op::Move(Y, se));
-        self.push(Op::AndConst(Y, 0x7FFF));
-        self.push(Op::JumpIfZero(Y, zero));
-        // The integer bit set, nothing in the 11 bits a double drops.
-        self.push(Op::Move(X, m));
-        self.push(Op::ShiftRight(X, 63));
-        self.push(Op::JumpIfZero(X, bail));
-        self.push(Op::Move(X, m));
-        self.push(Op::AndConst(X, 0x7FF));
-        self.push(Op::JumpIfNotZero(X, bail));
-        // The double's biased exponent, e − 16383 + 1023, from 1 to 2046.
-        self.push(Op::AddConst(Y, -15361));
-        self.push(Op::Move(W, Y));
-        self.push(Op::Const(X, 2046));
-        self.push(Op::SetLessUnsigned(W, X));
-        self.push(Op::JumpIfZero(W, bail));
-        self.push(Op::AddConst(Y, 1));
-        self.push(Op::Move(out, Y));
-        self.push(Op::ShiftLeft(out, 52));
-        self.push(Op::Move(X, m));
-        self.push(Op::ShiftLeft(X, 1));
-        self.push(Op::ShiftRight(X, 12));
-        self.push(Op::Or(out, X));
-        self.push(Op::Jump(sign));
-        self.push(Op::Label(zero));
-        self.push(Op::JumpIfNotZero(m, bail));
-        self.push(Op::Const(out, 0));
-        self.push(Op::Label(sign));
-        self.push(Op::Move(X, se));
-        self.push(Op::ShiftRight(X, 15));
-        self.push(Op::AndConst(X, 1));
-        self.push(Op::ShiftLeft(X, 63));
-        self.push(Op::Or(out, X));
-    }
-
-    /// (`m`, `se`) = the double `f` as an 80-bit value, if it is zero or
-    /// normal.
-    fn double_to_f80(&mut self, f: Temp, m: Temp, se: Temp, bail: Label) {
-        let (zero, sign) = (self.label(), self.label());
-        self.push(Op::Move(se, f));
-        self.push(Op::ShiftRight(se, 52));
-        self.push(Op::AndConst(se, 0x7FF));
-        self.push(Op::JumpIfZero(se, zero));
-        self.push(Op::Move(X, se));
-        self.push(Op::AddConst(X, -0x7FF));
-        self.push(Op::JumpIfZero(X, bail));
-        // Rebiased: 16383 − 1023.
-        self.push(Op::AddConst(se, 15360));
-        self.push(Op::Move(m, f));
-        self.push(Op::ShiftLeft(m, 12));
-        self.push(Op::ShiftRight(m, 1));
-        self.push(Op::Const(X, 1 << 63));
-        self.push(Op::Or(m, X));
-        self.push(Op::Jump(sign));
-        self.push(Op::Label(zero));
+    /// Goes to `bail` if the double `f` is a NaN. Uses `X` and `Y`.
+    fn not_nan(&mut self, f: Temp, bail: Label) {
+        // NaNs are the magnitudes above infinity's.
         self.push(Op::Move(X, f));
         self.push(Op::ShiftLeft(X, 1));
-        self.push(Op::JumpIfNotZero(X, bail));
-        self.push(Op::Const(m, 0));
-        self.push(Op::Label(sign));
-        self.push(Op::Move(X, f));
-        self.push(Op::ShiftRight(X, 63));
-        self.push(Op::ShiftLeft(X, 15));
-        self.push(Op::Or(se, X));
+        self.push(Op::ShiftRight(X, 1));
+        self.push(Op::Const(Y, 0x7FF0_0000_0000_0000));
+        self.push(Op::SetLessUnsigned(Y, X));
+        self.push(Op::JumpIfNotZero(Y, bail));
     }
 }

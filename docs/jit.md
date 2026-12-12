@@ -111,30 +111,54 @@ an instruction that may touch them (x87, FWAIT, MMX, FXSAVE/FXRSTOR, any
 around the call. The selectors of the pointers are kept as "this segment
 register's", resolved when they go back.
 
-An inline x87 instruction (`jit/lower/x87.rs`) has a fast path for the
-plain case: CR0.EM and TS clear, no exception pending, the registers it
-reads full (and ST(7) empty for a push), values normal or zero that
-convert exactly between the 80-bit format and doubles, results normal or
-zero, memory in RAM through the fast TLB. That is the case where the
-interpreter, which computes in doubles rounded to nearest, raises nothing
-and changes only the stack, C1 and the pointers, which is what the fast
-path writes after all its checks. Compares order the two doubles as integers (sign and magnitude turned
-into two's complement, so both zeros are equal), which needs no host
-float compare. The arithmetic runs on the host's SSE2
-(`Op::Float`, `Op::DoubleToSingle`), the stack through `Op::LoadIndexed`
-and `Op::StoreIndexed` (one of eight slots). Anything else jumps to
-`EXEC`, which runs the instruction from scratch; that path saves and
-restores the flag slots around the call, since x87 instructions leave
-EFLAGS alone and the block's flag mode must not change. An x87 instruction that went through `EXEC` puts
-its operand's page in the fast TLB after it, as the `LOAD` and `STORE`
-helpers do for the block's other accesses: a page only x87 instructions
-read (a table of constants) otherwise never got there, and every access
-to it took the slow path. In the BIOS dashboard that was 5.7 million
-instructions a second; with that and the compares, FABS, FCHS, FLD1,
-FLDZ and FNSTSW AX inline, `EXEC` calls went from 22.9 to 9.6 million a
-second and a second of it from 14.3 s to 11.7 s. The differential
-tests compare the whole saved CPU state, the x87 included, and a random
-x87 test drives every form through both paths.
+Inline x87 instructions (`jit/lower/x87.rs`) work on doubles: the
+physical registers are also kept as doubles in slots (`FPU_D`), made
+from the 80-bit registers when a block is entered and taken back only
+for the registers a block wrote (a bit each in `FPU_D_DIRTY`), so a
+register nothing inline wrote keeps all 80 bits. A load from memory
+widens to a double (`Op::SingleToDouble`), arithmetic is one SSE2
+operation (`Op::Float`), a store narrows (`Op::DoubleToSingle`): the
+interpreter computes in doubles rounded to nearest too, so the values are
+the same. Compares order the two doubles as integers (sign and magnitude
+turned into two's complement, so both zeros are equal).
+
+The fast path runs while `FPU_FAST` is set: CR0.EM and TS clear, no
+exception pending and every one masked, worked out on entry and after
+each `EXEC`. It keeps what programs look at (the stack, TOP and the tags,
+the values, C0, C2 and C3 of compares) and, for speed over exactness,
+skips the rest: it does not check the tags (a program reading an empty
+register gets its old value, not the indefinite NaN), and leaves the
+exception flags, C1 and the last-instruction pointers alone. Anything
+else (an unmasked exception, a NaN compared, memory not in RAM through
+the fast TLB) goes to `EXEC`, which runs the instruction from scratch,
+saving and restoring the flag slots around the call, since x87
+instructions leave EFLAGS alone and the block's flag mode must not
+change. An x87 instruction that went through `EXEC` puts its operand's
+page in the fast TLB after it, as the `LOAD` and `STORE` helpers do: a
+page only x87 instructions read (a table of constants) otherwise never
+got there.
+
+The BIOS dashboard spends most of its CPU time in 4×4 matrix code
+(FLD, FMUL, FADDP, FSTP), where the earlier fast path, which converted
+between the 80-bit form and doubles at every instruction and checked
+every tag, took about 1 KB of host code per guest instruction; on
+doubles it went from 7.3 to 9.2 fps. The random x87 test drives every
+form through both paths with well-formed stack use and compares
+everything but what the fast path skips
+(`Cpu::forget_x87_bookkeeping`).
+
+## Slow paths
+
+The slow paths of memory accesses (the helper call when the fast TLB
+misses) and of inline x87 and MMX instructions (`EXEC`) are emitted after
+the block's last instruction (`Lower::cold`): the fast path keeps a
+conditional jump to them and they jump back. The fast paths are then
+dense in the host's instruction cache; with the x87 change above, 9.4
+fps became 11.2.
+
+`XBOX_JIT_MAP=file` notes each compiled block's host address and length
+and its guest EIP (and with `XBOX_JIT_MAP_CODE` its instructions), to map
+a profile's samples in generated code back to guest code.
 
 ## State and flags
 

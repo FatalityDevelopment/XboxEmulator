@@ -197,6 +197,10 @@ struct Exit {
 
 struct Lower {
     ops: Vec<Op>,
+    /// Slow paths, placed after the block's instructions so the paths
+    /// they leave are dense in the host's instruction cache (see
+    /// [`Lower::cold`]).
+    cold: Vec<Op>,
     mode: Mode,
     entry_flags: bool,
     exits: Vec<Exit>,
@@ -225,6 +229,7 @@ pub(super) fn lower(insns: &[Compiled], limit: u32, unchained: bool) -> Lowered 
     let start = insns.first().map_or(0, |i| i.insn.eip);
     let mut l = Lower {
         ops: Vec::with_capacity(insns.len() * 40),
+        cold: Vec::new(),
         mode: Mode::Entry,
         entry_flags: false,
         exits: Vec::new(),
@@ -261,6 +266,10 @@ pub(super) fn lower(insns: &[Compiled], limit: u32, unchained: bool) -> Lowered 
             }
         }
     }
+    // The slow paths, after the last instruction (which never falls
+    // through: it jumps to an exit).
+    let cold = std::mem::take(&mut l.cold);
+    l.ops.extend(cold);
     // The registers the block writes (state slots below 8).
     let mut written = [false; 8];
     for op in &l.ops {
@@ -579,13 +588,23 @@ impl Lower {
             region: Region::Main,
             outside: slow,
         });
-        self.push(Op::Jump(done));
-        self.push(Op::Label(slow));
-        self.push(Op::Const(X, self.meta(size.bytes())));
-        self.push(Op::Call { helper: helper::LOAD, args: [LIN, X, X], result: t });
-        self.status(t, eip);
-        self.push(Op::ZeroExtend32(t));
         self.push(Op::Label(done));
+        self.cold(|l| {
+            l.push(Op::Label(slow));
+            l.push(Op::Const(X, l.meta(size.bytes())));
+            l.push(Op::Call { helper: helper::LOAD, args: [LIN, X, X], result: t });
+            l.status(t, eip);
+            l.push(Op::ZeroExtend32(t));
+            l.push(Op::Jump(done));
+        });
+    }
+
+    /// Emits `f`'s operations among the slow paths, after the block's
+    /// instructions: a path the fast one jumps to and that jumps back.
+    fn cold(&mut self, f: impl FnOnce(&mut Self)) {
+        std::mem::swap(&mut self.ops, &mut self.cold);
+        f(self);
+        std::mem::swap(&mut self.ops, &mut self.cold);
     }
 
     /// The `size` bytes at `LIN` = `t`.
@@ -603,12 +622,14 @@ impl Lower {
             region: Region::Main,
             outside: slow,
         });
-        self.push(Op::Jump(done));
-        self.push(Op::Label(slow));
-        self.push(Op::Const(X, self.meta(size.bytes())));
-        self.push(Op::Call { helper: helper::STORE, args: [LIN, t, X], result: Z });
-        self.status(Z, eip);
         self.push(Op::Label(done));
+        self.cold(|l| {
+            l.push(Op::Label(slow));
+            l.push(Op::Const(X, l.meta(size.bytes())));
+            l.push(Op::Call { helper: helper::STORE, args: [LIN, t, X], result: Z });
+            l.status(Z, eip);
+            l.push(Op::Jump(done));
+        });
     }
 
     /// `t` = the `r/m` operand.

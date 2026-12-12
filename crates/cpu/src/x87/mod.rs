@@ -286,6 +286,18 @@ enum Mem {
 }
 
 impl Cpu {
+    /// Forgets the x87 bookkeeping the JIT's fast path does not keep: the
+    /// exception flags, C1 and the last-instruction pointers. For tests
+    /// comparing the JIT with the interpreter.
+    #[doc(hidden)]
+    pub fn forget_x87_bookkeeping(&mut self) {
+        let f = &mut self.fpu;
+        f.sw &= !(sw::EXCEPTIONS | sw::SF | sw::ES | sw::B | sw::C1);
+        (f.fip, f.fop, f.fdp, f.fcs, f.fds) = (0, 0, 0, 0, 0);
+    }
+}
+
+impl Cpu {
     /// D8–DF. CR0.EM/TS have been checked.
     pub(crate) fn x87<B: Bus>(&mut self, bus: &mut B, op: u8) -> Result<()> {
         let m = self.modrm(bus)?;

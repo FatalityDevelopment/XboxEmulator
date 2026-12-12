@@ -160,6 +160,10 @@ impl Machine {
 struct Pair {
     interp: Machine,
     jit: Machine,
+    /// Leave out the x87 bookkeeping the JIT's fast path does not keep
+    /// (see [`Cpu::forget_x87_bookkeeping`]), and EAX, where FNSTSW puts
+    /// it.
+    loose_x87: bool,
 }
 
 impl Pair {
@@ -174,7 +178,7 @@ impl Pair {
             cpu.set_idle_skip(false);
             Machine { cpu, bus }
         };
-        Self { interp: make(false), jit: make(true) }
+        Self { interp: make(false), jit: make(true), loose_x87: false }
     }
 
     /// Runs both `n` steps, in chunks of `chunk`, comparing after each.
@@ -199,6 +203,11 @@ impl Pair {
         let (a, b) = (&self.interp, &self.jit);
         let (x, y) = (&a.cpu, &b.cpu);
         for r in 0..8 {
+            // FNSTSW AX shows the exception flags until the x87 programs
+            // mask them off (EBX then sums what they look at).
+            if self.loose_x87 && r == 0 {
+                continue;
+            }
             assert_eq!(x.reg(r), y.reg(r), "register {r} after {at} steps (eip {:#x})", x.eip());
         }
         assert_eq!(x.eip(), y.eip(), "EIP after {at} steps");
@@ -219,6 +228,10 @@ impl Pair {
         let state = |cpu: &Cpu| {
             let mut cpu = cpu.clone();
             cpu.set_eflags(cpu.eflags());
+            if self.loose_x87 {
+                cpu.forget_x87_bookkeeping();
+                cpu.set_reg(reg::EAX, 0);
+            }
             let mut w = xbox_state::Writer::new();
             xbox_state::State::save(&cpu, &mut w);
             w.into_bytes()
@@ -561,49 +574,82 @@ fn random_programs_in_one_go() {
 }
 
 /// One random x87 instruction of the forms blocks compile inline (and
-/// some they do not): loads, stores and arithmetic on `[esi + disp8]`
-/// (some accesses cross the page end), the register forms on any ST(i),
-/// and the odd FNINIT, FLDZ, FLD1, FCHS, FABS or FNSTSW AX.
-fn random_x87(rng: &mut Rng) -> Vec<u8> {
+/// some they do not), for a stack `depth` deep: loads, stores and
+/// arithmetic on `[esi + disp8]` (some accesses cross the page end), the
+/// register forms on the ST(i) there are, and the odd FNINIT, FLDZ, FLD1,
+/// FCHS, FABS or FNSTSW AX. Programs use the stack as compilers do: never
+/// past its ends (the JIT's fast path does not check the tags).
+fn random_x87(rng: &mut Rng, depth: &mut u8) -> Vec<u8> {
     let disp = |rng: &mut Rng| {
         let d = rng.below(0x40) as u8;
         // Mostly aligned to the element.
         if rng.below(8) == 0 { d } else { d & !3 }
     };
-    let i = |rng: &mut Rng| rng.below(8) as u8;
-    let arith = |rng: &mut Rng| [0, 1, 4, 5, 6, 7, 2, 3][rng.below(8) as usize];
-    match rng.below(15) {
-        // FLD m32/m64, FST(P) m32/m64.
-        0 | 1 => vec![[0xD9, 0xDD][rng.below(2) as usize], 0x46, disp(rng)],
-        2 | 3 => {
-            let r = 2 + rng.below(2) as u8;
-            vec![[0xD9, 0xDD][rng.below(2) as usize], 0x46 | (r << 3), disp(rng)]
-        }
-        // Arithmetic (and compares) with m32/m64.
-        4 | 5 => vec![[0xD8, 0xDC][rng.below(2) as usize], 0x46 | (arith(rng) << 3), disp(rng)],
-        // Arithmetic on the registers: D8, DC, DE (whose /3 is only FCOMPP).
-        6 | 7 => {
-            let (op, r, i) = ([0xD8, 0xDC, 0xDE][rng.below(3) as usize], arith(rng), i(rng));
-            let i = if op == 0xDE && r == 3 { 1 } else { i };
-            vec![op, 0xC0 | (r << 3) | i]
-        }
-        // FLD ST(i), FXCH ST(i), FST/FSTP ST(i).
-        8 => vec![0xD9, 0xC0 | i(rng)],
-        9 => vec![0xD9, 0xC8 | i(rng)],
-        10 => vec![0xDD, 0xD0 | (rng.below(2) as u8) << 3 | i(rng)],
-        // FLDZ, FLD1.
-        11 => vec![0xD9, [0xEE, 0xE8][rng.below(2) as usize]],
-        // FNSTSW AX, then something that uses it.
-        12 => vec![0xDF, 0xE0, 0x01, 0xC3],
-        // FCHS, FABS.
-        13 => vec![0xD9, [0xE0, 0xE1][rng.below(2) as usize]],
-        _ => {
-            if rng.below(4) == 0 {
-                vec![0xDB, 0xE3] // FNINIT
-            } else {
-                vec![0x31, 0xC0 | (3 << 3) | 3] // xor ebx, ebx
+    let n = *depth;
+    let i = |rng: &mut Rng| rng.below(u64::from(n.max(1))) as u8;
+    let arith = |rng: &mut Rng| [0, 1, 4, 5, 6, 7][rng.below(6) as usize];
+    let mem = |rng: &mut Rng| [0xD8, 0xDC][rng.below(2) as usize];
+    let float = |rng: &mut Rng| [0xD9, 0xDD][rng.below(2) as usize];
+    loop {
+        let pick = rng.below(16);
+        let out = match pick {
+            // FLD m32/m64, FLD ST(i), FLDZ, FLD1: one more.
+            0 | 1 if n < 8 => vec![float(rng), 0x46, disp(rng)],
+            2 if n < 8 && n > 0 => vec![0xD9, 0xC0 | i(rng)],
+            3 if n < 8 => vec![0xD9, [0xEE, 0xE8][rng.below(2) as usize]],
+            // FST m32/m64; FSTP: one fewer.
+            4 if n > 0 => vec![float(rng), 0x56, disp(rng)],
+            5 if n > 0 => vec![float(rng), 0x5E, disp(rng)],
+            // Arithmetic with m32/m64 and ST(0) with ST(i).
+            6 | 7 if n > 0 => vec![mem(rng), 0x46 | (arith(rng) << 3), disp(rng)],
+            8 if n > 0 => vec![0xD8, 0xC0 | (arith(rng) << 3) | i(rng)],
+            // ST(i) with ST(0), popping or not (DE needs two).
+            9 if n > 0 => vec![0xDC, 0xC0 | (arith(rng) << 3) | i(rng)],
+            10 if n > 1 => {
+                vec![0xDE, 0xC0 | (arith(rng) << 3) | (1 + rng.below(u64::from(n - 1)) as u8)]
             }
-        }
+            // FCOM/FCOMP m32/m64 and ST(i), FCOMPP.
+            11 if n > 0 => vec![mem(rng), 0x46 | ((2 + rng.below(2) as u8) << 3), disp(rng)],
+            12 if n > 1 => {
+                if rng.below(2) == 0 {
+                    vec![0xDE, 0xD9]
+                } else {
+                    vec![0xD8, 0xD0 | ((rng.below(2) as u8) << 3) | i(rng)]
+                }
+            }
+            // FXCH, FST/FSTP ST(i).
+            13 if n > 0 => {
+                if rng.below(2) == 0 {
+                    vec![0xD9, 0xC8 | i(rng)]
+                } else {
+                    vec![0xDD, 0xD0 | (rng.below(2) as u8) << 3 | i(rng)]
+                }
+            }
+            // FCHS, FABS.
+            14 if n > 0 => vec![0xD9, [0xE0, 0xE1][rng.below(2) as usize]],
+            // FNSTSW AX and a use of C0, C2 and C3; or FNINIT.
+            15 => {
+                if rng.below(6) == 0 {
+                    vec![0xDB, 0xE3]
+                } else {
+                    vec![0xDF, 0xE0, 0x25, 0x00, 0x45, 0x00, 0x00, 0x01, 0xC3]
+                }
+            }
+            _ => continue,
+        };
+        *depth = match (out[0], out[1]) {
+            (0xDB, 0xE3) => 0,
+            (0xD9 | 0xDD, 0x46) | (0xD9, 0xC0..=0xC7 | 0xE8 | 0xEE) => n + 1,
+            (0xD9 | 0xDD, 0x5E) | (0xD8 | 0xDC, 0x5E) | (0xDE, 0xC0..=0xFF)
+                if out != [0xDE, 0xD9] =>
+            {
+                n - 1
+            }
+            (0xDE, 0xD9) => n - 2,
+            (0xD8, 0xD8..=0xDF) | (0xDD, 0xD8..=0xDF) => n - 1,
+            _ => n,
+        };
+        return out;
     }
 }
 
@@ -632,8 +678,13 @@ fn x87_programs_match_the_interpreter() {
         code.extend((DATA + 0x200).to_le_bytes());
         code.extend(25u32.to_le_bytes());
         let top = code.len();
+        let mut depth = 0;
         for _ in 0..40 {
-            code.extend(random_x87(&mut rng));
+            code.extend(random_x87(&mut rng, &mut depth));
+        }
+        // Back to an empty stack for the next round.
+        for _ in 0..depth {
+            code.extend([0xDD, 0xD8]);
         }
         code.extend([0xFF, 0x0D]);
         code.extend((DATA + 0x200).to_le_bytes());
@@ -649,6 +700,7 @@ fn x87_programs_match_the_interpreter() {
             }
         };
         let mut pair = Pair::new(&[&code], setup);
+        pair.loose_x87 = true;
         pair.run(1200, 5 + seed % 11);
     }
 }
