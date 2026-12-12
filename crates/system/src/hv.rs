@@ -39,6 +39,11 @@ use crate::xbox::{CPU_HZ, Xbox};
 /// a poll (see the run loop's `Exit::Memory`).
 const POLLS: u32 = 16;
 
+/// The slice an idle guest gets (CPU cycles, about 20 µs): enough to see
+/// whether it still idles after an interrupt, not the whole way to the
+/// deadline.
+const IDLE_PEEK: u64 = 15_000;
+
 /// Where the NV2A's framebuffer aperture shows RAM.
 const APERTURE: u64 = 0xF000_0000;
 
@@ -477,6 +482,8 @@ impl Xbox {
         // times in a row since.
         let mut last_poll = ((0u64, 0u64), 0u32);
         let mut spinning = false;
+        // The guest was found idle at the last slice that ran out.
+        let mut idle = false;
         let mut deadline = self.next_deadline();
         let mut result = Ok(());
         while self.cpu.cycles() < end && !self.powered_off {
@@ -513,7 +520,12 @@ impl Xbox {
                 result = Err(failed(&self.cpu, "unmapping held pages"));
                 break;
             }
-            let budget = deadline.min(end).saturating_sub(self.cpu.cycles()).max(1);
+            let mut budget = deadline.min(end).saturating_sub(self.cpu.cycles()).max(1);
+            if idle {
+                // Idling, as far as the last slices showed: a short look
+                // whether it still is, not the whole way to the deadline.
+                budget = budget.min(IDLE_PEEK);
+            }
             hv.alarm.set(ns_of(budget));
             let start = Instant::now();
             let run = partition.run();
@@ -641,15 +653,25 @@ impl Xbox {
                 Exit::InterruptWindow => {}
                 Exit::Canceled => {
                     // A slice that ran to its deadline: if the registers
-                    // are as the last such slice left them (interrupt
+                    // are about as the last such slice left them (interrupt
                     // handlers in between come back to them), the guest is
                     // polling memory for what an interrupt will change
                     // (the dashboard's wait for the vblank): its time goes
                     // straight to the next event, as the JIT's idle skip.
                     if skip_idle {
                         let now = partition.registers().ok();
-                        spinning = now.is_some() && now == last_slice;
+                        // The same general registers, and EIP within 64
+                        // bytes of where the last slice stopped: a short
+                        // loop that changes nothing (the kernel's idle loop
+                        // is seven instructions; the alarm stops it at any
+                        // of them). EFLAGS are left out (the loop's own
+                        // compares and STI/CLI change them).
+                        spinning = match (now, last_slice) {
+                            (Some(a), Some(b)) => a[..8] == b[..8] && a[8].abs_diff(b[8]) < 64,
+                            _ => false,
+                        };
                         last_slice = now;
+                        idle = spinning;
                         if spinning {
                             hv.spins += 1;
                         }
