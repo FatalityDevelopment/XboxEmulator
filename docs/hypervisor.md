@@ -48,9 +48,13 @@ uses the interpreter). It is on by default where the host offers it
 - **Idle.** The Xbox kernel never halts: its idle loop spins (`sti; nop;
   nop; cli`, then looks for work), and the dashboard polls memory for
   what its vblank interrupt will change. A run that reaches its deadline
-  with the registers as the last such run left them is such a wait, and
-  the time goes straight to the next event, as the JIT's idle skip does
-  (`--no-idle-skip` turns it off). So does a device poll: the same
+  with the general registers as the last such run left them, and EIP
+  within 64 bytes (the alarm stops the idle loop at any of its seven
+  instructions), is such a wait, and the time goes straight to the next
+  event, as the JIT's idle skip does (`--no-idle-skip` turns it off).
+  While the guest idles, a run gets about 20 µs, not the whole way to the
+  deadline: enough to see whether an interrupt gave it work. Before
+  these, the idle loop took more than half of the dashboard's run time. So does a device poll: the same
   instruction reading the same register 16 times in a row with nothing
   between. The dashboard's DirectSound code waits for space in the APU's
   FIFO, which only grows at its 0.67 ms frames; each poll is an exit
