@@ -147,6 +147,9 @@ struct Exec {
     pure: bool,
     /// It may read or write the x87 state, which blocks keep in slots.
     fpu: bool,
+    /// It runs on into the next page, which was at this physical page
+    /// when it was compiled (see [`Jit::crossing`]).
+    cross: Option<u32>,
 }
 
 /// A stand-in [`Decoded`] for an instruction of `len` bytes that only the
@@ -543,12 +546,20 @@ impl Jit {
         // (which runs in its interrupt shadow), and the block then ends
         // without chaining, so the dispatch loop looks at interrupts.
         let mut sti = false;
+        // The next page, if the last instruction runs on into it.
+        let mut cross = None;
         while list.len() < MAX_INSNS {
             let (d, raw) = match self.decode(page, page_eip, at) {
                 Some(d) => (d, false),
                 None => match interpretable(page, page_eip, at) {
                     Some(len) => (raw_decoded(len), true),
-                    None => break,
+                    None => match self.crossing(cpu, ram, page, page_eip, at) {
+                        Some((len, next)) => {
+                            cross = Some(next);
+                            (raw_decoded(len), true)
+                        }
+                        None => break,
+                    },
                 },
             };
             let insn = Insn { d, eip: at };
@@ -576,17 +587,24 @@ impl Jit {
                     if self.execs.len() >= MAX_EXECS {
                         break;
                     }
-                    // The FPU and SIMD state is not compared.
-                    let pure = !matches!(d.kind, Kind::X87(_))
+                    // The FPU and SIMD state is not compared. (An
+                    // instruction running into the next page may have its
+                    // opcode there.)
+                    let pure = cross.is_none()
+                        && !matches!(d.kind, Kind::X87(_))
                         && (!raw || !matches!(opcode, Some(0xD8..=0xDF | 0x9B | 0x0F)));
-                    let fpu = matches!(d.kind, Kind::X87(_))
+                    let fpu = cross.is_some()
+                        || matches!(d.kind, Kind::X87(_))
                         || (raw && touches_fpu(opcode_bytes(page, page_eip, at)));
-                    self.execs.push(Exec { insn, raw, pure, fpu });
+                    self.execs.push(Exec { insn, raw, pure, fpu, cross });
                     Some(self.execs.len() as u32 - 1)
                 }
             };
-            list.push(Compiled { insn, exec });
+            list.push(Compiled { insn, exec, redo: cross.is_some() });
             at = insn.next();
+            if cross.is_some() {
+                break;
+            }
             if sti {
                 // The STI's next instruction: the block ends with it.
                 sti = false;
@@ -636,15 +654,51 @@ impl Jit {
         });
         self.map.insert((phys, eip), index);
         self.lookup[Self::slot(phys, eip)] = index as u32 + 1;
-        let page_number = page_phys >> 12;
-        self.pages.entry(page_number).or_default().push(index);
-        let code = &mut self.code[page_number as usize];
-        if !*code {
-            *code = true;
-            // Writes to the page must reach the helper from now on.
-            cpu.tlb.drop_fast_writes(page_phys);
+        // Writes to the block's pages drop it.
+        for page in std::iter::once(page_phys).chain(cross) {
+            let page_number = page >> 12;
+            self.pages.entry(page_number).or_default().push(index);
+            let code = &mut self.code[page_number as usize];
+            if !*code {
+                *code = true;
+                // Writes to the page must reach the helper from now on.
+                cpu.tlb.drop_fast_writes(page);
+            }
         }
         index
+    }
+
+    /// The length of the instruction at `eip`, near the end of `page` (at
+    /// EIP `page_eip`, in RAM `ram`), and the physical page it runs on
+    /// into, if it does and blocks may end with it: one the decoded path
+    /// handles that goes on to the next instruction. The whole interpreter
+    /// runs it, from its bytes, as a step would; the block checks that the
+    /// next page is still mapped there first (else the interpreter takes
+    /// over before it), and writes to either page drop the block. A loop
+    /// in the boot's kernel had such an instruction in it: blocks stopped
+    /// there 262,000 times in 400 ms.
+    fn crossing(
+        &mut self,
+        cpu: &Cpu,
+        ram: &[u8],
+        page: &[u8],
+        page_eip: u32,
+        eip: u32,
+    ) -> Option<(u8, u32)> {
+        // The longest instruction is 15 bytes.
+        if eip - page_eip < 0x1000 - 15 {
+            return None;
+        }
+        let next_eip = page_eip.checked_add(0x1000)?;
+        let next = cpu.code_phys_of(next_eip)?;
+        let next_bytes = ram.get(next as usize..next as usize + 0x1000)?;
+        // The two halves around the boundary, as one page for the decoder.
+        let mut both = [0u8; 0x1000];
+        both[..0x800].copy_from_slice(&page[0x800..]);
+        both[0x800..].copy_from_slice(&next_bytes[..0x800]);
+        let d = self.decode(&both, page_eip + 0x800, eip)?;
+        let crosses = eip + u32::from(d.len) > next_eip;
+        (crosses && !lower::ends_block(&d) && lower::how(&d) != How::Not).then_some((d.len, next))
     }
 }
 
@@ -935,6 +989,9 @@ struct Ctx<'a, B: Bus> {
 /// A helper's result bits.
 const STOP: u64 = 1 << 32;
 const FAULTED: u64 = 1 << 33;
+/// The instruction did not run: the block leaves it to the interpreter
+/// (also has [`FAULTED`]'s bit clear, so blocks test it first).
+const REDO: u64 = 1 << 34;
 
 impl<B: Bus> Context for Ctx<'_, B> {
     fn state(&mut self) -> &mut [u64] {
@@ -1011,8 +1068,16 @@ impl<B: Bus> Ctx<'_, B> {
 
     /// Runs `EXEC` entry `id` on the CPU, from and back to the slots.
     fn exec(&mut self, id: usize) -> u64 {
-        let Exec { insn, raw, pure, fpu } = self.execs[id];
+        let Exec { insn, raw, pure, fpu, cross } = self.execs[id];
         let cpu = &mut *self.cpu;
+        if let Some(next) = cross {
+            // The next page must be where it was: else the interpreter
+            // runs the instruction, and none of it has run here.
+            let next_eip = (insn.eip & !0xFFF).wrapping_add(0x1000);
+            if cpu.code_phys_of(next_eip) != Some(next) {
+                return REDO;
+            }
+        }
         if fpu {
             fpu_from_slots(cpu, self.state);
         }
@@ -1314,10 +1379,16 @@ impl Cpu {
 
     /// The physical address of EIP, if the TLB has it (or paging is off).
     fn code_phys(&self) -> Option<u32> {
+        self.code_phys_of(self.eip)
+    }
+
+    /// The physical address of `linear`, if the TLB has it (or paging is
+    /// off).
+    fn code_phys_of(&self, linear: u32) -> Option<u32> {
         if self.cr0 & cr0::PG == 0 {
-            return Some(self.eip);
+            return Some(linear);
         }
-        Some(self.tlb.lookup(self.eip, false)? | (self.eip & 0xFFF))
+        Some(self.tlb.lookup(linear, false)? | (linear & 0xFFF))
     }
 
     fn jit_loop<B: Bus>(

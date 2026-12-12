@@ -87,6 +87,9 @@ impl Insn {
 pub(crate) struct Compiled {
     pub(crate) insn: Insn,
     pub(crate) exec: Option<u32>,
+    /// The `EXEC` helper may decline to run it (it runs on into a page
+    /// mapped elsewhere now): the block then leaves before it.
+    pub(crate) redo: bool,
 }
 
 /// How the front end compiles an instruction.
@@ -1007,7 +1010,7 @@ impl Lower {
     }
 
     /// Runs the instruction through the `EXEC` helper.
-    fn exec(&mut self, id: u32, eip: u32) {
+    fn exec(&mut self, id: u32, eip: u32, redo: bool) {
         // The helper notes what it writes itself.
         self.stores = true;
         // The helper reads the flags from the slots in the mode they are in.
@@ -1015,20 +1018,27 @@ impl Lower {
         self.push(Op::Const(X, u64::from(id)));
         self.push(Op::Const(Y, self.meta(0)));
         self.push(Op::Call { helper: helper::EXEC, args: [X, X, Y], result: A });
+        if redo {
+            // Declined: nothing ran, the flags are in the slots as above.
+            let out = self.exit(eip, exit::REDO, self.index, false);
+            self.push(Op::Move(X, A));
+            self.push(Op::ShiftRight(X, 34));
+            self.push(Op::JumpIfNotZero(X, out));
+        }
         self.status(A, eip);
         // It leaves them in explicit form.
         self.mode = Mode::Lazy(lazy::EXPLICIT, Size::Dword);
     }
 
     fn instruction(&mut self, insn: &Compiled) {
-        let (insn, exec) = (insn.insn, insn.exec);
+        let (insn, exec, redo) = (insn.insn, insn.exec, insn.redo);
         if let Some(id) = exec {
             if let Kind::X87(op) = insn.d.kind
                 && let Some(form) = x87::Form87::of(op, &insn.d)
             {
                 return self.x87(op, form, &insn, id);
             }
-            return self.exec(id, insn.eip);
+            return self.exec(id, insn.eip, redo);
         }
         let d = &insn.d;
         let size = d.size;

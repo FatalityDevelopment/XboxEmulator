@@ -789,6 +789,66 @@ fn page_faults_in_the_middle_of_blocks() {
     assert_eq!(pair.jit.cpu.cr2(), target + 7 * 0x1000);
 }
 
+/// A loop whose `add eax, imm32` runs from one page into the next (at
+/// 0x1FFD), with paging on; the program jumps to it.
+fn crossing_loop() -> Vec<u8> {
+    let start = 0x1FF6 - CODE as usize;
+    let mut code = vec![0xE9]; // jmp start
+    code.extend(((start - 5) as u32).to_le_bytes());
+    code.resize(start, 0x90);
+    code.extend([0x8B, 0x16]); // top: mov edx, [esi]
+    code.extend([0x01, 0xD0]); // add eax, edx
+    code.extend([0x43, 0x43]); // inc ebx; inc ebx
+    code.extend([0x90]); // nop
+    code.extend([0x05, 1, 2, 3, 4]); // add eax, 0x04030201 (across)
+    code.extend([0x49]); // dec ecx
+    code.extend([0x75, 0xF1]); // jnz top
+    code.push(0xF4);
+    code
+}
+
+#[test]
+fn an_instruction_running_into_the_next_page_stays_in_its_block() {
+    let code = crossing_loop();
+    let mut pair = Pair::new(&[&code], |cpu, bus| {
+        paging(cpu, bus);
+        cpu.set_reg(reg::ECX, 200);
+        cpu.set_reg(reg::ESI, DATA);
+    });
+    pair.run(2_000, 2_000);
+    assert!(pair.jit.cpu.is_halted());
+    let stats = pair.jit.cpu.jit_stats().unwrap();
+    assert!(stats.instructions > 1_000, "the loop ran in blocks: {stats:?}");
+    assert_eq!(stats.uncompiled, 0, "no stop at the instruction: {stats:?}");
+}
+
+#[test]
+fn an_instruction_running_into_a_remapped_page_is_left_to_the_interpreter() {
+    // Halfway, the page after the loop's first maps a copy whose immediate
+    // differs: the block compiled for the old page must not run it.
+    let code = crossing_loop();
+    let mut pair = Pair::new(&[&code], |cpu, bus| {
+        paging(cpu, bus);
+        let (old, new) = (0x2000usize, 0x3_0000usize);
+        bus.ram.copy_within(old..old + 0x1000, new);
+        bus.ram[new + 1] = 9; // the immediate's last byte
+        cpu.set_reg(reg::ECX, 200);
+        cpu.set_reg(reg::ESI, DATA);
+    });
+    pair.run(600, 600);
+    pair.both(|m| {
+        let pte = 0x10_1000 + 4 * 2;
+        m.bus.ram[pte..pte + 4].copy_from_slice(&(0x3_0000u32 | 3).to_le_bytes());
+        // Flushes the TLB.
+        m.cpu.set_cr3(m.cpu.cr3());
+    });
+    pair.run(1_400, 1_400);
+    assert!(pair.jit.cpu.is_halted());
+    // Each pass after the remap left the instruction to the interpreter.
+    let stats = pair.jit.cpu.jit_stats().unwrap();
+    assert!(stats.refused > 100, "{stats:?}");
+}
+
 #[test]
 fn faults_through_exec_are_precise() {
     // DIV by zero (through EXEC) faults; the #DE handler sets EBX to 3 and

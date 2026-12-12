@@ -46,6 +46,13 @@ code is used here.
 
 A block starts at an EIP and runs to the first control transfer, an
 instruction it cannot compile, the end of the page, or 64 instructions.
+An instruction that runs on into the next page ends its block: the whole
+interpreter runs it through `EXEC`, after checking that the next page is
+still mapped where it was when the block was compiled (else the block
+leaves it to the interpreter), and writes to either page drop the block.
+A kernel loop in the boot had one; the dispatch loop stopped there
+262,000 times in the first 400 ms, and stops for code with no block went
+from 451,000 to 173,000.
 It is keyed by physical address and EIP, and compiled for the code
 segment's limit, on the third time the dispatch loop meets its address
 without a block (`COMPILE_AFTER`). Until then the interpreter runs the
