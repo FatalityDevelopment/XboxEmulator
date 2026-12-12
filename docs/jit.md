@@ -47,7 +47,14 @@ code is used here.
 A block starts at an EIP and runs to the first control transfer, an
 instruction it cannot compile, the end of the page, or 64 instructions.
 It is keyed by physical address and EIP, and compiled for the code
-segment's limit. Instructions come from the interpreter's own decoder
+segment's limit, on the third time the dispatch loop meets its address
+without a block (`COMPILE_AFTER`). Until then the interpreter runs the
+code there, on to the next jump, a device access or a block's worth of
+instructions. In the 400 ms boot a third of the blocks ran once and a
+tenth two or three times, and compiling one costs about 40 µs, the time to
+interpret a thousand instructions: the boot compiles 5,700 blocks instead
+of 11,700, in 0.17 s instead of 0.39, for 160,000 more instructions
+interpreted. Instructions come from the interpreter's own decoder
 (`decode_op`, the decoded-instruction path). Each one is compiled in one of
 three ways:
 
@@ -171,9 +178,9 @@ blocks, so they land on the same boundaries.
 ## Chaining and lookup
 
 An exit to a constant target on the block's own page is a link exit. The
-first time it is taken it returns to the dispatch loop, which compiles the
-target if needed and links the exit to it, so later passes jump straight
-there. Linking stays within a page, as in QEMU, because the page's mapping
+first time it is taken it returns to the dispatch loop, which links the
+exit to the target if it is compiled (else it is visited, as above), so
+later passes jump straight there. Linking stays within a page, as in QEMU, because the page's mapping
 was checked when the chain was entered (the target's physical address is
 found by translating its EIP afresh: a run may have left the page it
 started on).
@@ -318,8 +325,11 @@ Most of the remaining boot time is not in compiled code:
 - **Register allocation across instructions**, plus constant folding and
   dead flag elimination. Today each instruction loads and stores its
   registers.
-- **Cheaper compilation.** Each block costs two `VirtualProtect` calls;
-  allocating code in larger writable chunks would cut that.
+- **Cheaper compilation.** Each block costs about 40 µs: two
+  `VirtualProtect` calls and the first writes to its pages (16 µs),
+  emitting about 3 KB of code from some 400 operations (15 µs) and
+  lowering (8 µs). Allocating code in larger writable chunks would cut the
+  first part, but not under W^X.
 - **GPU/APU RAM writes** reported to the JIT (see the gap above).
 - **More inline instructions**, in the order the profile asks: the common
   SSE moves, and the x87 forms still through `EXEC` (FILD/FIST, compares,
