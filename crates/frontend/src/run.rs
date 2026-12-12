@@ -40,6 +40,9 @@ pub(crate) struct Options {
     pub(crate) jit: bool,
     /// With the JIT, skip time in spin loops.
     pub(crate) idle_skip: bool,
+    /// Run the kernel on the hypervisor: `--hv` (or fail), `--no-hv`, or
+    /// where the host offers one (`None`).
+    pub(crate) hv: Option<bool>,
     /// Show the picture in a window.
     pub(crate) window: bool,
     /// Where the NV2A draws.
@@ -117,6 +120,23 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     machine = machine.with_dvd(disc);
     let mut x = Xbox::new(machine);
     x.cpu.set_jit(o.jit);
+    match o.hv {
+        Some(false) => {}
+        #[cfg(windows)]
+        Some(true) => {
+            x.set_hypervisor(true).map_err(|e| format!("--hv: {e}"))?;
+            eprintln!("cpu: hypervisor");
+        }
+        #[cfg(windows)]
+        None => match x.set_hypervisor(true) {
+            Ok(()) => eprintln!("cpu: hypervisor"),
+            Err(e) => eprintln!("cpu: no hypervisor ({e})"),
+        },
+        #[cfg(not(windows))]
+        Some(true) => return Err("--hv needs Windows Hypervisor Platform".into()),
+        #[cfg(not(windows))]
+        None => {}
+    }
     x.cpu.set_idle_skip(o.idle_skip);
     set_renderer(&mut x, o.renderer)?;
     if let Some(path) = &o.load_state {
@@ -149,6 +169,10 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
         (x, result)
     };
     report(&mut x);
+    #[cfg(windows)]
+    if let Some(s) = x.hypervisor_stats() {
+        eprintln!("hypervisor {s}");
+    }
     if let Some(s) = x.cpu.jit_stats() {
         println!("jit {s:?}");
     }

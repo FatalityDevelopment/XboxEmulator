@@ -14,5 +14,8 @@ xbox-disc = { path = "../disc" }
 xbox-apu = { path = "../apu" }
 xbox-gpu = { path = "../gpu" }
 
+[target.'cfg(windows)'.dependencies]
+xbox-hv = { path = "../hv" }
+
 [lints]
 workspace = true

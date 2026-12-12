@@ -1,0 +1,73 @@
+# The hypervisor backend
+
+On Windows the console's CPU can run the guest's own x86 code natively,
+through the Windows Hypervisor Platform (WHPX). The interpreter and the
+JIT stay the reference and run the boot code; the hypervisor takes over
+once the CPU is in protected mode with paging on (the kernel), and runs
+everything from then on, unless breakpoints are armed (the debugger then
+uses the interpreter). It is on by default where the host offers it
+(`xbox run`: `--hv` insists on it, `--no-hv` turns it off).
+
+## Crates
+
+- **`crates/hv` (`xbox-hv`)** wraps WHPX: a partition with one virtual
+  processor, page-aligned guest memory (`GuestMemory`), mapping and
+  unmapping guest-physical ranges, the processor's state (`VcpuState`:
+  registers, segments with their attributes, descriptor tables, control
+  and debug registers, x87, SSE, SYSENTER), running it, interrupt
+  injection and interrupt windows, and Windows' instruction emulator
+  (`WinHvEmulation.dll`) for the accesses that exit, which it turns into
+  calls on a safe `Devices` trait. Its `whp.rs` is the only `unsafe` code
+  (foreign calls over raw memory, approved by the owner for speed), each
+  block with its reason.
+- **`crates/system/src/hv.rs`** is the console's side: the run loop, the
+  conversion between the CPU model's `Arch` (`xbox_cpu::Arch`, everything
+  a program can see) and `VcpuState`, and the machine as `Devices`.
+
+## How it runs
+
+- **Memory.** The console's RAM is page-aligned host memory
+  (`crates/system/src/ram.rs`), mapped into the partition at 0 and again
+  at the NV2A's aperture (`0xF000_0000`): the guest, the devices and the
+  renderer share it. Everything else (device registers, flash) exits, and
+  the emulator does the access on the machine's bus.
+- **Time.** The console's time advances by the host time the guest
+  actually runs, at 733.33 MHz; it stands still while an exit is handled,
+  as it does while the interpreter runs a device access. A thread cancels
+  the run at the next device deadline (the PIT, vblank, APU frames). A
+  halted guest skips to the next event.
+- **Interrupts** from the PIC are injected when the guest can take them
+  (IF set, no interrupt shadow, or halted); otherwise the partition is
+  asked for an interrupt window.
+- **CPUID, RDMSR/WRMSR and RDTSC** exit and are answered by the CPU model:
+  the Pentium III's CPUID, its MSRs, and a time stamp counter that follows
+  the console's time.
+- **The renderer's results.** The NV2A's renderer keeps the results of
+  draws on the GPU until something needs them. The pages it holds are
+  unmapped from the partition (`Raster::held`); if the guest touches one,
+  everything is brought back into RAM, the pages are mapped again, and the
+  instruction runs again. (Bringing everything back before every run
+  instead read back 959 MiB a second in the BIOS dashboard.)
+- **Leaving it.** At the end of each `Xbox::run` the state goes back to
+  the CPU model (`Cpu::set_arch`) and RAM is marked changed, so save
+  states, the debugger, screenshots and compiled code see what the guest
+  did.
+
+VT-x refuses an unusable task register in protected mode, which is what TR
+is until the kernel loads one; a busy 32-bit TSS stands in until then.
+
+## Speed
+
+The BIOS dashboard from the same save state, alternating runs on a
+6-core laptop (i7-8750H): the JIT 10.6–12.1 fps, the hypervisor
+16.7–23.3. The guest's own code is then about a tenth of the emulation
+thread; the NV2A's command processing and the renderer are the rest. A
+cold boot to the boot animation runs at about 38 fps.
+
+## Tests
+
+`crates/hv/tests/run.rs` runs real guest code (a port write and a device
+write through the emulator, CPUID, HLT); `crates/system/tests/hypervisor.rs`
+runs a paged protected-mode program on the interpreter and on the
+hypervisor and compares RAM, the POST code and the registers. Both skip
+where there is no hypervisor.

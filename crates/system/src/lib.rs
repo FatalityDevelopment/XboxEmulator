@@ -12,11 +12,14 @@
 
 pub mod atapi;
 pub mod disk;
+#[cfg(windows)]
+mod hv;
 pub mod ide;
 mod machine;
 pub mod pci;
 mod pic;
 mod pit;
+mod ram;
 pub mod smbus;
 mod state;
 mod xbox;

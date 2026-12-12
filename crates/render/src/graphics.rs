@@ -332,6 +332,10 @@ impl GraphicsRaster {
         !self.pending.is_empty()
     }
 
+    pub(crate) fn held(&self) -> Vec<(u32, u32)> {
+        crate::page_runs(&self.pending_pages)
+    }
+
     /// A staging buffer of at least `size` bytes no running submission
     /// uses: its index in the pool.
     fn staging_for(&mut self, size: usize) -> Result<usize, Error> {

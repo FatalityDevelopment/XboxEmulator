@@ -1782,6 +1782,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xbox-hv"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "xbox-jit"
 version = "0.1.0"
 
@@ -1806,6 +1813,7 @@ dependencies = [
  "xbox-cpu",
  "xbox-disc",
  "xbox-gpu",
+ "xbox-hv",
  "xbox-state",
 ]
 

@@ -628,6 +628,11 @@ impl Nv2a {
         self.kelvin.raster().as_ref().is_some_and(|r| r.holding() && r.holds(addr, len))
     }
 
+    /// The RAM the renderer may hold results for, as page-aligned runs.
+    pub fn held(&mut self) -> Vec<(u32, u32)> {
+        self.kelvin.raster().as_ref().map_or_else(Vec::new, |r| r.held())
+    }
+
     /// Brings RAM up to date with every draw (waiting for the renderer).
     pub fn settle(&mut self, ram: &mut [u8]) {
         if let Some(r) = self.kelvin.raster() {
