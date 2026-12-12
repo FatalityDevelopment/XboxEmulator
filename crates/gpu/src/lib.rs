@@ -698,6 +698,21 @@ impl Nv2a {
         }
     }
 
+    /// Brings RAM up to date with the draws to `addr..addr + len` (the
+    /// renderer may keep others).
+    pub fn settle_range(&mut self, ram: &mut [u8], addr: u32, len: u32) {
+        if let Some(r) = self.kelvin.raster() {
+            r.flush_range(ram, addr, len);
+        }
+    }
+
+    /// The RAM the display scans out: (address, length).
+    #[must_use]
+    pub fn scanout(&self) -> Option<(u32, u32)> {
+        let m = self.mode()?;
+        Some((self.framebuffer(), m.pitch * m.height))
+    }
+
     /// A count that grows with each push buffer run that leaves results
     /// on the renderer: RAM accesses that bypass the bus must stop then
     /// (see `xbox_cpu::Bus::ram_epoch`).

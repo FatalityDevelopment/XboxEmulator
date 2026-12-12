@@ -606,6 +606,13 @@ impl Raster for VulkanRaster {
         }
     }
 
+    fn flush_range(&mut self, ram: &mut [u8], address: u32, length: u32) {
+        match &mut self.inner {
+            Inner::Compute(r) => r.flush(ram),
+            Inner::Graphics(r) => r.flush_range(ram, address, length),
+        }
+    }
+
     fn holds(&self, address: u32, length: u32) -> bool {
         match &self.inner {
             Inner::Compute(r) => r.holds(address, length),
@@ -719,6 +726,12 @@ impl Raster for Starting {
     fn flush(&mut self, ram: &mut [u8]) {
         if let Some(r) = self.raster.as_mut() {
             r.flush(ram);
+        }
+    }
+
+    fn flush_range(&mut self, ram: &mut [u8], address: u32, length: u32) {
+        if let Some(r) = self.raster.as_mut() {
+            r.flush_range(ram, address, length);
         }
     }
 

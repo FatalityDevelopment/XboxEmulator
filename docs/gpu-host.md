@@ -453,5 +453,11 @@ skipping them would make the GPU look instant and the next vblank wait
 for it. The BIOS dashboard on the hypervisor: about 34 real fps (26-30
 without the thread), a few frames in a hundred slipping a vblank when the
 GPU's work for a frame outlasts it; a cold boot reaches the Xbox logo at
-33 fps. `--no-gpu-thread` turns it off.
+33 fps. On the same laptop once warm, though, the extra busy thread cost
+as much as it saved (28.5 fps against 30, with frames slipping), so it is
+off by default: `--gpu-thread` turns it on.
+
+Pictures (the window's, a screenshot) bring back only the scanned-out
+surface's draws (`Raster::flush_range`), not everything the renderer
+holds: reading it all back each frame cost the window 2.4 GB in 8 s.
 

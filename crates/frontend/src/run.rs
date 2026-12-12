@@ -40,8 +40,7 @@ pub(crate) struct Options {
     pub(crate) jit: bool,
     /// With the JIT, skip time in spin loops.
     pub(crate) idle_skip: bool,
-    /// Run the NV2A's push buffer on a thread of its own (`--no-gpu-thread`
-    /// turns it off).
+    /// Run the NV2A's push buffer on a thread of its own (`--gpu-thread`).
     pub(crate) gpu_thread: bool,
     /// Run the kernel on the hypervisor: `--hv` (or fail), `--no-hv`, or
     /// where the host offers one (`None`).

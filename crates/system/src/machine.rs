@@ -283,7 +283,16 @@ impl Machine {
 
     /// The scanned-out picture, with every draw in RAM.
     pub fn picture(&mut self) -> Option<xbox_gpu::Picture> {
-        self.settle_all();
+        // Only the scanned-out surface needs its draws: reading back
+        // everything the renderer holds each frame cost the window a third
+        // of its speed.
+        match self.gpu.get().scanout() {
+            Some((a, n)) if self.gpu_holding => {
+                self.gpu.get().settle_range(&mut self.ram, a, n);
+                self.gpu_holding = self.gpu.get().holding();
+            }
+            _ => self.settle_all(),
+        }
         self.gpu.get().picture(&self.ram)
     }
 
