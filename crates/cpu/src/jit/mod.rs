@@ -166,6 +166,14 @@ fn raw_decoded(len: u8) -> Decoded {
     }
 }
 
+/// The prefix bytes of the instruction at `eip` (in `page`, at EIP
+/// `page_eip`).
+fn prefixes(page: &[u8], page_eip: u32, eip: u32) -> &[u8] {
+    let bytes = &page[(eip - page_eip) as usize..];
+    let n = bytes.len() - opcode_bytes(page, page_eip, eip).len();
+    &bytes[..n]
+}
+
 /// The first byte after the prefixes of the instruction at `eip` (in
 /// `page`, at EIP `page_eip`).
 fn first_opcode(page: &[u8], page_eip: u32, eip: u32) -> Option<u8> {
@@ -204,9 +212,9 @@ fn touches_fpu(op: &[u8]) -> bool {
 /// if blocks may run it through the whole interpreter: one that only
 /// changes registers, flags, the FPU and SIMD state and memory, and goes on
 /// to the next instruction (x87, MMX and SSE, bit operations, exchanges,
-/// CLD/STD and the like, CLI and STI). Not string instructions (REP runs
-/// in slices), nor anything touching segments, control registers or the
-/// TSC.
+/// CLD/STD and the like, CLI and STI, string instructions), or a REP
+/// string instruction, which stays put until its loop is done. Nothing
+/// touching segments, control registers, ports or the TSC.
 fn interpretable(page: &[u8], page_eip: u32, eip: u32) -> Option<u8> {
     let at = (eip - page_eip) as usize;
     let bytes = &page[at..];
@@ -222,6 +230,10 @@ fn interpretable(page: &[u8], page_eip: u32, eip: u32) -> Option<u8> {
         0xD8..=0xDF | 0x9B => true,
         0x98 | 0x99 | 0x9E | 0x9F | 0xF5 | 0xF8 | 0xF9 | 0xFA | 0xFB | 0xFC | 0xFD => true,
         0x86 | 0x87 | 0x91..=0x97 | 0xC9 => true,
+        // String instructions but INS and OUTS (port I/O). A REP one runs
+        // a slice of its loop per run, as a step does, and the block
+        // leaves at it while it is not done (see `REPEAT`).
+        0xA4..=0xA7 | 0xAA..=0xAF => true,
         0x0F => matches!(
             *bytes.get(i + 1)?,
             0x10..=0x18
@@ -603,7 +615,10 @@ impl Jit {
                     Some(self.execs.len() as u32 - 1)
                 }
             };
-            list.push(Compiled { insn, exec, redo: cross.is_some() });
+            let repeat = raw
+                && matches!(opcode, Some(0xA4..=0xA7 | 0xAA..=0xAF))
+                && prefixes(page, page_eip, at).iter().any(|&p| p == 0xF2 || p == 0xF3);
+            list.push(Compiled { insn, exec, redo: cross.is_some(), repeat });
             at = insn.next();
             if cross.is_some() {
                 break;
@@ -1007,6 +1022,9 @@ const FAULTED: u64 = 1 << 33;
 /// The instruction did not run: the block leaves it to the interpreter
 /// (also has [`FAULTED`]'s bit clear, so blocks test it first).
 const REDO: u64 = 1 << 34;
+/// A REP string instruction ran a slice of its loop but is not done: the
+/// block leaves at it, counted as run (as a step of the interpreter).
+const REPEAT: u64 = 1 << 35;
 
 impl<B: Bus> Context for Ctx<'_, B> {
     fn state(&mut self) -> &mut [u64] {
@@ -1112,7 +1130,7 @@ impl<B: Bus> Ctx<'_, B> {
             }
             let result = cpu.execute(&mut w);
             assert!(
-                result.is_err() || cpu.eip == insn.next(),
+                result.is_err() || cpu.eip == insn.next() || cpu.eip == insn.eip,
                 "an interpreted instruction at {:#x} went to {:#x}, not on",
                 insn.eip,
                 cpu.eip
@@ -1142,7 +1160,9 @@ impl<B: Bus> Ctx<'_, B> {
                 if w.device {
                     self.state[slot::DEVICE] = 1;
                 }
-                if stop { STOP } else { 0 }
+                // A REP loop not done (only those stay at their EIP).
+                let repeat = if raw && cpu.eip == insn.eip { REPEAT } else { 0 };
+                repeat | if stop { STOP } else { 0 }
             }
             Err(f) => {
                 self.fault = Some(f);

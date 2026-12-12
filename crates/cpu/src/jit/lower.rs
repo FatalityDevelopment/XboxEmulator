@@ -90,6 +90,9 @@ pub(crate) struct Compiled {
     /// The `EXEC` helper may decline to run it (it runs on into a page
     /// mapped elsewhere now): the block then leaves before it.
     pub(crate) redo: bool,
+    /// A REP string instruction: when the helper says its loop is not
+    /// done, the block leaves at it (counted as run).
+    pub(crate) repeat: bool,
 }
 
 /// How the front end compiles an instruction.
@@ -1010,7 +1013,7 @@ impl Lower {
     }
 
     /// Runs the instruction through the `EXEC` helper.
-    fn exec(&mut self, id: u32, eip: u32, redo: bool) {
+    fn exec(&mut self, id: u32, eip: u32, redo: bool, repeat: bool) {
         // The helper notes what it writes itself.
         self.stores = true;
         // The helper reads the flags from the slots in the mode they are in.
@@ -1025,20 +1028,30 @@ impl Lower {
             self.push(Op::ShiftRight(X, 34));
             self.push(Op::JumpIfNotZero(X, out));
         }
+        if repeat {
+            // Not done: leave at it, with the flags as the helper left
+            // them, for the run loop (which looks at interrupts first).
+            let mode = std::mem::replace(&mut self.mode, Mode::Lazy(lazy::EXPLICIT, Size::Dword));
+            let out = self.exit(eip, exit::STOP, self.index + 1, false);
+            self.mode = mode;
+            self.push(Op::Move(X, A));
+            self.push(Op::ShiftRight(X, 35));
+            self.push(Op::JumpIfNotZero(X, out));
+        }
         self.status(A, eip);
         // It leaves them in explicit form.
         self.mode = Mode::Lazy(lazy::EXPLICIT, Size::Dword);
     }
 
     fn instruction(&mut self, insn: &Compiled) {
-        let (insn, exec, redo) = (insn.insn, insn.exec, insn.redo);
+        let (insn, exec, redo, repeat) = (insn.insn, insn.exec, insn.redo, insn.repeat);
         if let Some(id) = exec {
             if let Kind::X87(op) = insn.d.kind
                 && let Some(form) = x87::Form87::of(op, &insn.d)
             {
                 return self.x87(op, form, &insn, id);
             }
-            return self.exec(id, insn.eip, redo);
+            return self.exec(id, insn.eip, redo, repeat);
         }
         let d = &insn.d;
         let size = d.size;
