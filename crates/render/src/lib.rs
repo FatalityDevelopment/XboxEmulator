@@ -19,6 +19,7 @@
 //! stays the reference and the fallback.
 
 mod fragment;
+mod front;
 mod graphics;
 mod vertex;
 mod vk;
@@ -426,11 +427,11 @@ impl ComputeRaster {
 }
 
 impl Raster for ComputeRaster {
-    fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool {
+    fn draw(&mut self, job: RasterJob, ram: &mut [u8]) -> bool {
         if self.failed || job.invocations == 0 {
             return false;
         }
-        match self.run(job, ram) {
+        match self.run(&job, ram) {
             Ok(()) => true,
             Err(error) => {
                 // Draws queued with this one may be lost, as at a failed
@@ -503,7 +504,7 @@ pub struct VulkanRaster {
 
 enum Inner {
     Compute(Box<ComputeRaster>),
-    Graphics(Box<graphics::GraphicsRaster>),
+    Graphics(Box<front::Front>),
 }
 
 impl std::fmt::Debug for VulkanRaster {
@@ -523,7 +524,7 @@ impl VulkanRaster {
         let vulkan = Vulkan::new(wanted)?;
         let compute = std::env::var("XBOX_RENDERER").is_ok_and(|r| r == "compute");
         let inner = if vulkan.has_graphics() && !compute {
-            Inner::Graphics(Box::new(graphics::GraphicsRaster::new(vulkan)?))
+            Inner::Graphics(Box::new(front::Front::new(graphics::GraphicsRaster::new(vulkan)?)))
         } else {
             Inner::Compute(Box::new(ComputeRaster::new(vulkan)?))
         };
@@ -543,23 +544,22 @@ impl VulkanRaster {
         })
     }
 
-    fn vulkan(&self) -> &Vulkan {
-        match &self.inner {
-            Inner::Compute(r) => r.vulkan(),
-            Inner::Graphics(r) => r.vulkan(),
-        }
-    }
-
     /// The device's name.
     #[must_use]
     pub fn device(&self) -> &str {
-        self.vulkan().name()
+        match &self.inner {
+            Inner::Compute(r) => r.vulkan().name(),
+            Inner::Graphics(r) => r.name(),
+        }
     }
 
     /// The other Vulkan devices found, best first.
     #[must_use]
     pub fn others(&self) -> &[String] {
-        self.vulkan().others()
+        match &self.inner {
+            Inner::Compute(r) => r.vulkan().others(),
+            Inner::Graphics(r) => r.others(),
+        }
     }
 
     /// Draws done.
@@ -579,21 +579,13 @@ impl VulkanRaster {
 }
 
 impl Raster for VulkanRaster {
-    fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool {
+    fn draw(&mut self, job: RasterJob, ram: &mut [u8]) -> bool {
         if self.failed {
             return false;
         }
         match &mut self.inner {
             Inner::Compute(r) => r.draw(job, ram),
-            Inner::Graphics(r) => match r.draw(job, ram) {
-                Ok(done) => done,
-                Err(error) => {
-                    eprintln!("vulkan renderer: {error}; drawing in software from now on");
-                    r.abandon();
-                    self.failed = true;
-                    false
-                }
-            },
+            Inner::Graphics(r) => r.draw(job, ram),
         }
     }
 
@@ -603,30 +595,14 @@ impl Raster for VulkanRaster {
         }
         match &mut self.inner {
             Inner::Compute(_) => false,
-            Inner::Graphics(r) => match r.clear(job, ram) {
-                Ok(done) => done,
-                Err(error) => {
-                    eprintln!("vulkan renderer: {error}; drawing in software from now on");
-                    r.abandon();
-                    self.failed = true;
-                    false
-                }
-            },
+            Inner::Graphics(r) => r.clear(job.clone(), ram),
         }
     }
 
     fn flush(&mut self, ram: &mut [u8]) {
         match &mut self.inner {
             Inner::Compute(r) => r.flush(ram),
-            Inner::Graphics(r) => {
-                if let Err(error) = r.flush_pending(ram) {
-                    eprintln!(
-                        "vulkan renderer: {error}; the last draws are lost, drawing in software from now on"
-                    );
-                    r.abandon();
-                    self.failed = true;
-                }
-            }
+            Inner::Graphics(r) => r.flush(ram),
         }
     }
 
@@ -652,7 +628,7 @@ impl Raster for VulkanRaster {
     }
 
     fn takes_vertices(&self) -> bool {
-        !self.failed && matches!(self.inner, Inner::Graphics(_))
+        !self.failed && matches!(&self.inner, Inner::Graphics(r) if !r.failed())
     }
 
     fn begin_run(&mut self) {
@@ -670,7 +646,7 @@ impl Raster for VulkanRaster {
     fn name(&self) -> String {
         match &self.inner {
             Inner::Compute(r) => r.name(),
-            Inner::Graphics(r) => format!("vulkan graphics ({})", r.vulkan().name()),
+            Inner::Graphics(r) => format!("vulkan graphics ({})", r.name()),
         }
     }
 
@@ -734,7 +710,7 @@ impl Starting {
 }
 
 impl Raster for Starting {
-    fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> bool {
+    fn draw(&mut self, job: RasterJob, ram: &mut [u8]) -> bool {
         self.ready().is_some_and(|r| r.draw(job, ram))
     }
 
@@ -826,7 +802,7 @@ mod tests {
         });
         let job = RasterJob { invocations: 64, ..RasterJob::default() };
         let mut ram = vec![0u8; 4096];
-        assert!(!starting.draw(&job, &mut ram), "refused: software draws it");
+        assert!(!starting.draw(job, &mut ram), "refused: software draws it");
         assert_eq!(*told.lock().unwrap(), Some(false), "told once, when first needed");
         assert!(!starting.holds(0, 4096));
         starting.flush(&mut ram);

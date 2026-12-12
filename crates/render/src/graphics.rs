@@ -28,11 +28,11 @@ use std::{
 use ash::vk;
 use xbox_gpu::{ClearJob, RasterJob, VERTEX_FLOATS, spirv};
 
+use crate::Error;
 use crate::vk::{
     Aspect, Buffer, FixedState, GRAPHICS_IMMEDIATES, GraphicsPipeline, IN_FLIGHT, Image, ImageKind,
     Memory, Pipeline, Rect, RenderCommand, SETS_PER_SUBMIT, Step, Vulkan,
 };
-use crate::{Error, merge};
 
 /// Bytes of a page of the RAM copy, the unit of uploads.
 const PAGE: usize = 4096;
@@ -52,6 +52,22 @@ mod at {
     pub(super) const SURFACE: usize = 16;
     pub(super) const SHADER: usize = 32;
     pub(super) const FRAGMENT: usize = 48;
+}
+
+/// Bytes of RAM at an address: pages for the RAM copy, or read back.
+pub(crate) struct Upload {
+    pub(crate) addr: u32,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// The RAM a state's colour and zeta surfaces cover, down to the clip's
+/// last row: the front checks it for changes (a surface image is loaded
+/// whole).
+pub(crate) fn surface_ranges(state: &[u32]) -> [(u64, u64); 2] {
+    let (c, z) = GraphicsRaster::keys(state);
+    let rows = (state[at::SURFACE + 8] as i32).max(0) as u32 + 1;
+    let range = |k: SurfaceKey| if k.width().is_some() { k.range(rows) } else { (0, 0) };
+    [range(c), if z.format != 0 { range(z) } else { (0, 0) }]
 }
 
 /// Which vertex shader a draw needs.
@@ -128,10 +144,6 @@ struct Surface {
     /// Rows draws and clears used: its memory, for overlaps (the image
     /// may be taller).
     rows: u32,
-    /// Compared with RAM since the last flush. Anything else that writes
-    /// RAM (the CPU, the NV2A's own drawing and clearing) does so after a
-    /// flush, so a surface used after one checks all of its memory first.
-    checked: bool,
 }
 
 impl Surface {
@@ -231,11 +243,9 @@ pub(crate) struct GraphicsRaster {
     color_store: Pipeline,
     zeta_load: Pipeline,
     zeta_store: Pipeline,
-    /// The GPU copy of RAM, its host-side shadow and which pages are
-    /// valid (as in the compute renderer).
+    /// The GPU copy of RAM (the front keeps track of what it holds).
     copy: Option<Buffer>,
-    shadow: Vec<u8>,
-    valid: Vec<bool>,
+    ram_len: usize,
     staging: Vec<Buffer>,
     /// The batch's states and vertices on the device, and the scratch
     /// buffer zeta conversions go through.
@@ -247,11 +257,6 @@ pub(crate) struct GraphicsRaster {
     batch: Option<Batch>,
     /// The last batch's vectors, emptied: the next one reuses their room.
     spare: Spare,
-    pending: Vec<(u32, u32)>,
-    pending_pages: Vec<u64>,
-    /// Pages compared with RAM (and uploaded if they differed) since the
-    /// CPU last ran or the NV2A last wrote RAM itself: a bit per page.
-    checked_pages: Vec<u64>,
     pub(crate) draws: u64,
     clears: u64,
     submissions: u64,
@@ -287,8 +292,7 @@ impl GraphicsRaster {
             zeta_load,
             zeta_store,
             copy: None,
-            shadow: Vec::new(),
-            valid: Vec::new(),
+            ram_len: 0,
             staging: Vec::new(),
             data: None,
             scratch: None,
@@ -297,9 +301,6 @@ impl GraphicsRaster {
             dummies: Vec::new(),
             batch: None,
             spare: (Vec::new(), Vec::new(), Vec::new()),
-            pending: Vec::new(),
-            pending_pages: Vec::new(),
-            checked_pages: Vec::new(),
             draws: 0,
             clears: 0,
             submissions: 0,
@@ -315,25 +316,6 @@ impl GraphicsRaster {
 
     pub(crate) fn vulkan(&self) -> &Vulkan {
         &self.vulkan
-    }
-
-    fn page_pending(&self, p: usize) -> bool {
-        self.pending_pages.get(p / 64).is_some_and(|w| w >> (p % 64) & 1 != 0)
-    }
-
-    pub(crate) fn holds(&self, address: u32, length: u32) -> bool {
-        !self.pending.is_empty() && {
-            let (a, n) = (address as usize, length as usize);
-            (a / PAGE..(a + n).div_ceil(PAGE)).any(|p| self.page_pending(p))
-        }
-    }
-
-    pub(crate) fn holding(&self) -> bool {
-        !self.pending.is_empty()
-    }
-
-    pub(crate) fn held(&self) -> Vec<(u32, u32)> {
-        crate::page_runs(&self.pending_pages)
     }
 
     /// A staging buffer of at least `size` bytes no running submission
@@ -366,27 +348,17 @@ impl GraphicsRaster {
         Ok(self.staging.len() - 1)
     }
 
-    /// Makes the RAM copy for `ram`'s size, if not made yet.
-    fn mirror(&mut self, ram: &mut [u8]) -> Result<(), Error> {
-        let len = ram.len();
-        if self.shadow.len() != len {
-            self.flush_pending(ram)?;
+    /// Makes the RAM copy for `len` bytes of RAM, if not made yet.
+    fn mirror(&mut self, len: usize) -> Result<(), Error> {
+        if self.ram_len != len {
+            self.submit_batch()?;
+            self.vulkan.wait()?;
+            self.copy = None;
             self.copy = Some(self.vulkan.buffer(len as u64, Memory::Device)?);
-            self.shadow = vec![0; len];
-            self.valid = vec![false; len.div_ceil(PAGE)];
-            self.pending_pages = vec![0; len.div_ceil(PAGE).div_ceil(64)];
-            self.checked_pages = vec![0; len.div_ceil(PAGE).div_ceil(64)];
+            self.ram_len = len;
+            self.surfaces.clear();
         }
         Ok(())
-    }
-
-    /// A push buffer run starts: RAM may have changed anywhere the
-    /// renderer does not hold.
-    pub(crate) fn begin_run(&mut self) {
-        self.checked_pages.fill(0);
-        for s in &mut self.surfaces {
-            s.checked = false;
-        }
     }
 
     /// The batch, started if there is none.
@@ -412,48 +384,15 @@ impl GraphicsRaster {
         Ok(())
     }
 
-    /// Uploads the pages of `ranges` the RAM copy does not hold yet;
-    /// marks surfaces over them stale.
-    fn upload(&mut self, ranges: &[(u64, u64)], ram: &[u8]) -> Result<(), Error> {
-        let len = ram.len();
-        let page = |p: usize| p * PAGE..((p + 1) * PAGE).min(len);
-        // Pages not compared since RAM could last change, in order.
-        let mut stale: Vec<usize> = Vec::new();
-        for &(a, n) in ranges.iter().filter(|&&(_, n)| n > 0) {
-            let end = (a + n).min(len as u64) as usize;
-            let mut p = a as usize / PAGE;
-            let last = end.div_ceil(PAGE);
-            while p < last {
-                let word = self.checked_pages[p / 64];
-                if word == u64::MAX {
-                    // 64 pages checked: skip to the next word.
-                    p = (p / 64 + 1) * 64;
-                    continue;
-                }
-                let bit = 1u64 << (p % 64);
-                if word & bit == 0 {
-                    self.checked_pages[p / 64] |= bit;
-                    if !self.valid[p]
-                        || !self.page_pending(p) && ram[page(p)] != self.shadow[page(p)]
-                    {
-                        stale.push(p);
-                    }
-                }
-                p += 1;
-            }
-        }
-        stale.sort_unstable();
-        if stale.is_empty() {
+    /// Puts `uploads` (pages RAM changed, from the front) in the RAM
+    /// copy; surfaces over them are stale (stored first if they hold
+    /// draws: those pages were not uploaded, as the front never uploads
+    /// what draws hold).
+    fn apply(&mut self, uploads: &[Upload]) -> Result<(), Error> {
+        if uploads.is_empty() {
             return Ok(());
         }
-        let mut runs: Vec<(usize, usize)> = Vec::new();
-        for &p in &stale {
-            match runs.last_mut() {
-                Some((first, count)) if *first + *count == p => *count += 1,
-                _ => runs.push((p, 1)),
-            }
-        }
-        let upload: usize = runs.iter().map(|&(p, n)| page(p + n - 1).end - p * PAGE).sum();
+        let upload: usize = uploads.iter().map(|u| u.bytes.len()).sum();
         let fits = self.batch.as_ref().is_some_and(|b| {
             b.staging.is_some_and(|s| b.used + upload <= self.staging[s].size() as usize)
         });
@@ -468,23 +407,20 @@ impl GraphicsRaster {
         let staging = &mut self.staging[batch.staging.expect("set above")];
         let first = batch.regions.len();
         let mut at = batch.used;
-        for &(p, n) in &runs {
-            let range = p * PAGE..page(p + n - 1).end;
-            staging.write(at, &ram[range.clone()]);
-            self.shadow[range.clone()].copy_from_slice(&ram[range.clone()]);
-            self.valid[p..p + n].fill(true);
-            batch.regions.push((at as u64, range.start as u64, range.len() as u64));
-            at += range.len();
+        for u in uploads {
+            staging.write(at, &u.bytes);
+            batch.regions.push((at as u64, u64::from(u.addr), u.bytes.len() as u64));
+            at += u.bytes.len();
         }
         batch.used = at;
         batch.ops.push(Op::Upload(first..batch.regions.len()));
         self.uploaded += upload as u64;
-        // Surfaces over changed pages hold old pixels.
-        for &(p, n) in &runs {
-            let changed = ((p * PAGE) as u64, (n * PAGE) as u64);
-            for s in &mut self.surfaces {
-                if s.overlaps_range(changed) {
-                    s.stale = true;
+        for u in uploads {
+            let changed = (u64::from(u.addr), u.bytes.len() as u64);
+            for i in 0..self.surfaces.len() {
+                if self.surfaces[i].overlaps_range(changed) {
+                    self.store(ImageRef::Surface(i))?;
+                    self.surfaces[i].stale = true;
                 }
             }
         }
@@ -534,7 +470,7 @@ impl GraphicsRaster {
             }
         }
         let image = self.image(key, width, height)?;
-        self.surfaces.push(Surface { key, image, dirty: None, stale: true, rows, checked: false });
+        self.surfaces.push(Surface { key, image, dirty: None, stale: true, rows });
         Ok(self.surfaces.len() - 1)
     }
 
@@ -567,7 +503,7 @@ impl GraphicsRaster {
     /// Loads surface `i` from the RAM copy if RAM changed under it (after
     /// uploading the pages it covers, and storing the other surfaces over
     /// its memory that hold draws the copy lacks).
-    fn load_if_stale(&mut self, i: usize, ram: &[u8]) -> Result<(), Error> {
+    fn load_if_stale(&mut self, i: usize) -> Result<(), Error> {
         if !self.surfaces[i].stale {
             return Ok(());
         }
@@ -581,11 +517,6 @@ impl GraphicsRaster {
         let s = &self.surfaces[i];
         let key = s.key;
         let (w, h) = s.image.size();
-        let (a, n) = key.range(h);
-        let end = (a + n).min(ram.len() as u64);
-        if a < end {
-            self.upload(&[(a, end - a)], ram)?;
-        }
         self.surfaces[i].stale = false;
         self.batch().ops.push(Op::Load(ImageRef::Surface(i), key, (0, 0, w, h)));
         Ok(())
@@ -662,7 +593,6 @@ impl GraphicsRaster {
         &mut self,
         (color, zeta): (Option<SurfaceKey>, Option<SurfaceKey>),
         height: u32,
-        ram: &[u8],
     ) -> Result<Option<Targets>, Error> {
         let c = match color {
             Some(k) => Some(self.surface(k, height)?),
@@ -673,16 +603,7 @@ impl GraphicsRaster {
             None => None,
         };
         for i in [c, z].into_iter().flatten() {
-            if !self.surfaces[i].checked {
-                // Pages that changed are uploaded and make it stale.
-                let (a, n) = self.surfaces[i].key.range(self.surfaces[i].height());
-                let end = (a + n).min(ram.len() as u64);
-                if a < end {
-                    self.upload(&[(a, end - a)], ram)?;
-                }
-                self.surfaces[i].checked = true;
-            }
-            self.load_if_stale(i, ram)?;
+            self.load_if_stale(i)?;
             // Others over this memory lose their draws to it from here:
             // they go to RAM first.
             let range = self.surfaces[i].range();
@@ -753,20 +674,6 @@ impl GraphicsRaster {
         Ok(())
     }
 
-    fn note_writes(&mut self, writes: &[(u32, u32)]) {
-        if self.pending.len() >= 256 {
-            merge(&mut self.pending);
-        }
-        for &(a, n) in writes {
-            self.pending.push((a, n));
-            for p in (a as usize / PAGE)..(a as usize + n as usize).div_ceil(PAGE) {
-                if let Some(w) = self.pending_pages.get_mut(p / 64) {
-                    *w |= 1 << (p % 64);
-                }
-            }
-        }
-    }
-
     /// Stores surfaces whose memory `reads` covers, so the RAM copy has
     /// their pixels for a draw that samples them.
     fn store_read(&mut self, reads: &[(u32, u32)]) -> Result<(), Error> {
@@ -783,13 +690,19 @@ impl GraphicsRaster {
 
     /// A draw; false if this renderer cannot do it (software then draws
     /// it).
-    pub(crate) fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> Result<bool, Error> {
+    pub(crate) fn draw(
+        &mut self,
+        job: &RasterJob,
+        uploads: &[Upload],
+        ram_len: usize,
+    ) -> Result<bool, Error> {
         let transform = !job.attributes.is_empty();
         if !transform && job.vertices.is_empty() || job.words.len() < STATE_WORDS {
             return Ok(false);
         }
         let start = Instant::now();
-        self.mirror(ram)?;
+        self.mirror(ram_len)?;
+        self.apply(uploads)?;
         let state = &job.words[..STATE_WORDS];
         let vertex = match (transform, &job.program) {
             (false, _) => VertexKey::Screen,
@@ -840,15 +753,9 @@ impl GraphicsRaster {
                 !mine.iter().flatten().any(|&(b, m)| a >= b && a + n <= b + m)
             })
             .collect();
-        let wide: Vec<(u64, u64)> =
-            reads.iter().map(|&(a, n)| (u64::from(a), u64::from(n))).collect();
-        self.upload(&wide, ram)?;
         self.store_read(&reads)?;
-        let targets = self.targets(
-            (uses_color.then_some(ckey), uses_zeta.then_some(zkey)),
-            clip.3 as u32 + 1,
-            ram,
-        )?;
+        let targets = self
+            .targets((uses_color.then_some(ckey), uses_zeta.then_some(zkey)), clip.3 as u32 + 1)?;
         let Some((color, depth, (aw, ah))) = targets else {
             self.prepare += start.elapsed();
             return Ok(true);
@@ -924,7 +831,6 @@ impl GraphicsRaster {
         if uses_zeta {
             self.dirty(depth, rect)?;
         }
-        self.note_writes(&job.writes);
         self.draws += 1;
         self.prepare += start.elapsed();
         if self.batch.as_ref().is_some_and(|b| b.draws >= BATCH) {
@@ -934,7 +840,12 @@ impl GraphicsRaster {
     }
 
     /// A clear; false if this renderer cannot do it.
-    pub(crate) fn clear(&mut self, job: &ClearJob, ram: &mut [u8]) -> Result<bool, Error> {
+    pub(crate) fn clear(
+        &mut self,
+        job: &ClearJob,
+        uploads: &[Upload],
+        ram_len: usize,
+    ) -> Result<bool, Error> {
         if job.words.len() < STATE_WORDS {
             return Ok(false);
         }
@@ -944,7 +855,8 @@ impl GraphicsRaster {
             return Ok(false);
         }
         let start = Instant::now();
-        self.mirror(ram)?;
+        self.mirror(ram_len)?;
+        self.apply(uploads)?;
         let state = &job.words[..STATE_WORDS];
         let (ckey, zkey) = Self::keys(state);
         let color = channels != 0 && ckey.width().is_some();
@@ -954,7 +866,7 @@ impl GraphicsRaster {
             return Ok(true);
         }
         self.make_room()?;
-        let targets = self.targets((color.then_some(ckey), zeta.then_some(zkey)), y1 + 1, ram)?;
+        let targets = self.targets((color.then_some(ckey), zeta.then_some(zkey)), y1 + 1)?;
         let Some((ci, zi, (aw, ah))) = targets else { return Ok(true) };
         let (x1, y1) = ((x1 + 1).min(aw), (y1 + 1).min(ah));
         if x0 >= x1 || y0 >= y1 {
@@ -985,7 +897,6 @@ impl GraphicsRaster {
         if zeta {
             self.dirty(zi, rect)?;
         }
-        self.note_writes(&job.writes);
         self.clears += 1;
         self.prepare += start.elapsed();
         Ok(true)
@@ -1254,25 +1165,17 @@ impl GraphicsRaster {
     }
 
     /// Stores every surface with draws RAM lacks, waits for the device and
-    /// copies what draws wrote back to RAM.
-    pub(crate) fn flush_pending(&mut self, ram: &mut [u8]) -> Result<(), Error> {
+    /// reads back `ranges` (merged, from the front): their bytes.
+    pub(crate) fn flush_pending(&mut self, ranges: &[(u32, u32)]) -> Result<Vec<Upload>, Error> {
         for i in 0..self.surfaces.len() {
             self.store(ImageRef::Surface(i))?;
-            self.surfaces[i].checked = false;
         }
-        // Whoever asked for the flush may write RAM next.
-        self.checked_pages.fill(0);
         self.submit_batch()?;
-        if self.pending.is_empty() {
-            return Ok(());
+        if ranges.is_empty() || self.copy.is_none() {
+            return Ok(Vec::new());
         }
         let start = Instant::now();
-        let mut ranges = std::mem::take(&mut self.pending);
-        self.pending_pages.fill(0);
-        merge(&mut ranges);
-        let merged: Vec<(usize, usize)> =
-            ranges.iter().map(|&(a, n)| (a as usize, a as usize + n as usize)).collect();
-        let total: usize = merged.iter().map(|&(a, end)| end - a).sum();
+        let total: usize = ranges.iter().map(|&(_, n)| n as usize).sum();
         let readback = self.readback.as_ref().map_or(0, |b| b.size() as usize);
         if readback < total {
             self.vulkan.wait()?;
@@ -1281,36 +1184,36 @@ impl GraphicsRaster {
                 self.vulkan.buffer(total.next_power_of_two().max(PAGE) as u64, Memory::Readback)?,
             );
         }
-        let mut regions = Vec::with_capacity(merged.len());
-        let mut back = 0;
-        for &(a, end) in &merged {
-            regions.push((a as u64, back as u64, (end - a) as u64));
-            back += end - a;
+        let mut regions = Vec::with_capacity(ranges.len());
+        let mut back = 0u64;
+        for &(a, n) in ranges {
+            regions.push((u64::from(a), back, u64::from(n)));
+            back += u64::from(n);
         }
         let (copy, readback) = (
-            self.copy.as_ref().expect("made by the first draw"),
+            self.copy.as_ref().expect("checked above"),
             self.readback.as_ref().expect("made above"),
         );
         self.vulkan.submit(&[Step::Copies { from: copy, to: readback, regions: &regions }])?;
         let copying = Instant::now();
         self.device += copying - start;
+        let mut out = Vec::with_capacity(ranges.len());
         let mut back = 0;
-        for &(a, end) in &merged {
-            readback.read(back, &mut ram[a..end]);
-            self.shadow[a..end].copy_from_slice(&ram[a..end]);
-            back += end - a;
+        for &(a, n) in ranges {
+            let mut bytes = vec![0; n as usize];
+            readback.read(back, &mut bytes);
+            back += n as usize;
+            out.push(Upload { addr: a, bytes });
         }
         self.read_back += copying.elapsed();
         self.downloaded += total as u64;
         self.flushes += 1;
-        Ok(())
+        Ok(out)
     }
 
     /// Drops what an error left behind: draws not submitted.
     pub(crate) fn abandon(&mut self) {
         self.batch = None;
-        self.pending.clear();
-        self.pending_pages.fill(0);
     }
 
     pub(crate) fn stats(&self) -> String {
