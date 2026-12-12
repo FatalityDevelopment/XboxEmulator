@@ -74,6 +74,65 @@ mod prim {
     pub(super) const POLYGON: u32 = 10;
 }
 
+/// The smallest w kept: triangles are cut where they cross it.
+const NEAR_W: f32 = 1e-4;
+
+/// Whether a vertex is in front of the camera (w above [`NEAR_W`]).
+fn in_front(v: &Vertex) -> bool {
+    v.w_inv.is_finite() && v.w_inv > 0.0 && v.w_inv < 1.0 / NEAR_W
+}
+
+/// `v`'s values that vary linearly across a triangle before the divide by
+/// w: its position times w, w, and its attributes.
+fn homogeneous(v: &Vertex) -> [f32; 4] {
+    let w = 1.0 / v.w_inv;
+    [v.x * w, v.y * w, v.z * w, w]
+}
+
+/// The vertex `t` of the way from `a` to `b`, interpolated before the
+/// divide by w (as the hardware clips).
+fn lerp_vertex(a: &Vertex, b: &Vertex, t: f32) -> Vertex {
+    let (ha, hb) = (homogeneous(a), homogeneous(b));
+    let h: [f32; 4] = std::array::from_fn(|i| ha[i] + (hb[i] - ha[i]) * t);
+    let m = |p: f32, q: f32| p + (q - p) * t;
+    let m4 = |p: [f32; 4], q: [f32; 4]| std::array::from_fn(|i| m(p[i], q[i]));
+    Vertex {
+        x: h[0] / h[3],
+        y: h[1] / h[3],
+        z: h[2] / h[3],
+        w_inv: 1.0 / h[3],
+        color: m4(a.color, b.color),
+        specular: m4(a.specular, b.specular),
+        tex: std::array::from_fn(|u| m4(a.tex[u], b.tex[u])),
+        fog: m(a.fog, b.fog),
+    }
+}
+
+/// Cuts triangle `t` (some of it behind the camera) at w = [`NEAR_W`],
+/// appending what is in front as triangles (a fan). A vertex behind the
+/// camera divided by its negative w lands on the wrong side of the screen,
+/// so without this such triangles turn into huge ones across it.
+fn clip_near(t: [Vertex; 3], out: &mut Vec<[Vertex; 3]>) {
+    let w = |v: &Vertex| {
+        if v.w_inv.is_finite() && v.w_inv != 0.0 { 1.0 / v.w_inv } else { f32::NEG_INFINITY }
+    };
+    let mut poly: Vec<Vertex> = Vec::with_capacity(4);
+    for i in 0..3 {
+        let (a, b) = (&t[i], &t[(i + 1) % 3]);
+        let (wa, wb) = (w(a), w(b));
+        let (ina, inb) = (wa >= NEAR_W, wb >= NEAR_W);
+        if ina {
+            poly.push(*a);
+        }
+        if ina != inb && wa.is_finite() && wb.is_finite() {
+            poly.push(lerp_vertex(a, b, (NEAR_W - wa) / (wb - wa)));
+        }
+    }
+    for i in 2..poly.len() {
+        out.push([poly[0], poly[i - 1], poly[i]]);
+    }
+}
+
 /// A transformed vertex: screen position and colour.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(crate) struct Vertex {
@@ -1068,8 +1127,19 @@ impl Geometry {
         s: &Surface,
         raster: Option<&mut (dyn crate::host::Raster + 'static)>,
     ) {
-        let set: Vec<Tri> =
-            tris.iter().filter_map(|&[a, b, c]| self.setup(&vs[a], &vs[b], &vs[c], s)).collect();
+        let mut clipped = Vec::new();
+        let mut set: Vec<Tri> = Vec::with_capacity(tris.len());
+        for &[a, b, c] in tris {
+            let t = [vs[a], vs[b], vs[c]];
+            if t.iter().all(in_front) {
+                set.extend(self.setup(&t[0], &t[1], &t[2], s));
+                continue;
+            }
+            clip_near(t, &mut clipped);
+            for [p, q, r] in clipped.drain(..) {
+                set.extend(self.setup(&p, &q, &r, s));
+            }
+        }
         let pixels: usize = set.iter().map(Tri::pixels).sum();
         if let Some(raster) = raster
             && !set.is_empty()
@@ -1762,6 +1832,42 @@ xbox_state::fields!(Geometry {
 
 #[cfg(test)]
 mod tests {
+    /// A vertex at screen (`x`, `y`) with depth `w`, its colour's red `r`.
+    fn at_w(x: f32, y: f32, w: f32, r: f32) -> super::Vertex {
+        super::Vertex {
+            x,
+            y,
+            z: 0.5,
+            w_inv: 1.0 / w,
+            color: [r, 0.0, 0.0, 1.0],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn triangles_behind_the_camera_are_cut_at_the_near_plane() {
+        // One corner behind the camera: the part in front is a quad, two
+        // triangles, each with w above the near plane.
+        let mut out = Vec::new();
+        super::clip_near(
+            [at_w(0.0, 0.0, 1.0, 0.0), at_w(10.0, 0.0, 1.0, 0.0), at_w(5.0, 5.0, -1.0, 1.0)],
+            &mut out,
+        );
+        assert_eq!(out.len(), 2);
+        for v in out.iter().flatten() {
+            assert!(1.0 / v.w_inv >= super::NEAR_W * 0.999, "{v:?}");
+            // The new corners are halfway in w, so their colour is too.
+            assert!((0.0..=0.5001).contains(&v.color[0]), "{v:?}");
+        }
+        // Wholly behind: nothing.
+        out.clear();
+        super::clip_near(
+            [at_w(0.0, 0.0, -1.0, 0.0), at_w(1.0, 0.0, -2.0, 0.0), at_w(0.0, 1.0, -1.0, 0.0)],
+            &mut out,
+        );
+        assert!(out.is_empty());
+    }
+
     use super::{Geometry, Surface};
     use crate::vsh::encode::{C, Ins, NOP, V, encode};
 
