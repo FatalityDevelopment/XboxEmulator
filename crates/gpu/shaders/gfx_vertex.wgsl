@@ -10,13 +10,19 @@
 @group(0) @binding(1) var<storage, read> data: array<f32>;
 
 struct Immediates {
-    // Where the draw's state is in `data` (words); unused here.
+    // Where the draw's state, constants, untransformed vertices and
+    // indices are in `data` (words; the latter for generated vertex
+    // shaders).
     state: u32,
+    constants: u32,
+    attributes: u32,
+    indices: u32,
     // The render area's size in pixels, and 1 over the zeta format's
     // largest depth.
     width: f32,
     height: f32,
     depth_scale: f32,
+    unused: u32,
 }
 
 var<immediate> imm: Immediates;

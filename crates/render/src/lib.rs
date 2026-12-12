@@ -20,6 +20,7 @@
 
 mod fragment;
 mod graphics;
+mod vertex;
 mod vk;
 
 use std::time::{Duration, Instant};
@@ -649,6 +650,12 @@ impl Raster for VulkanRaster {
         }
     }
 
+    fn takes_transforms(&self) -> bool {
+        static CPU: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.takes_vertices()
+            && !*CPU.get_or_init(|| std::env::var_os("XBOX_CPU_VERTICES").is_some())
+    }
+
     fn name(&self) -> String {
         match &self.inner {
             Inner::Compute(r) => r.name(),
@@ -751,6 +758,10 @@ impl Raster for Starting {
         if let Some(r) = self.raster.as_mut() {
             r.begin_run();
         }
+    }
+
+    fn takes_transforms(&self) -> bool {
+        self.raster.as_ref().is_some_and(Raster::takes_transforms)
     }
 
     fn name(&self) -> String {

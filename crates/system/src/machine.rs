@@ -113,6 +113,10 @@ pub struct Machine {
     /// The NV2A's hold epoch the JIT last asked for
     /// ([`Bus::ram_epoch`]).
     epoch_seen: u64,
+    /// Pages found not held since the renderer last took on results (the
+    /// hold epoch in `.1`): what it holds only grows during push buffer
+    /// runs, so between them a page found clear stays clear.
+    clear_pages: (Vec<u64>, u64),
 }
 
 impl Machine {
@@ -147,6 +151,7 @@ impl Machine {
             ram_replaced: false,
             gpu_holding: false,
             epoch_seen: 0,
+            clear_pages: (Vec::new(), u64::MAX),
         }
     }
 
@@ -212,8 +217,28 @@ impl Machine {
     #[cold]
     #[inline(never)]
     fn settle_held(&mut self, addr: u32, len: u32) {
+        let epoch = self.gpu.hold_epoch();
+        let (clear, seen) = &mut self.clear_pages;
+        if *seen != epoch {
+            clear.clear();
+            clear.resize(self.ram.len().div_ceil(4096 * 64), 0);
+            *seen = epoch;
+        }
+        let first = addr as usize / 4096;
+        let last = (addr as usize + len.max(1) as usize - 1) / 4096;
+        let known =
+            (first..=last).all(|p| clear.get(p / 64).is_some_and(|w| w >> (p % 64) & 1 != 0));
+        if known {
+            return;
+        }
         if self.gpu.holds(addr, len) {
             self.settle_all();
+            return;
+        }
+        for p in first..=last {
+            if let Some(w) = self.clear_pages.0.get_mut(p / 64) {
+                *w |= 1 << (p % 64);
+            }
         }
     }
 

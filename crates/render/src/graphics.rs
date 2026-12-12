@@ -50,7 +50,19 @@ const SURFACE_IMMEDIATES: u32 = 44;
 /// Word offsets in the state.
 mod at {
     pub(super) const SURFACE: usize = 16;
+    pub(super) const SHADER: usize = 32;
     pub(super) const FRAGMENT: usize = 48;
+}
+
+/// Which vertex shader a draw needs.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum VertexKey {
+    /// Vertices already in screen space (`gfx_vertex.wgsl`).
+    Screen,
+    /// The fixed-function transform.
+    Fixed,
+    /// A vertex program (its instructions).
+    Program(std::sync::Arc<Vec<[u32; 4]>>),
 }
 
 /// Which surface, and how its pixels are laid out in RAM.
@@ -165,9 +177,12 @@ enum Op {
 
 /// A command of an [`Op::Render`].
 enum Command {
-    Draw { pipeline: usize, push: [u8; 16], state: FixedState, first: u32, count: u32 },
+    Draw { pipeline: usize, push: [u8; 32], state: FixedState, first: u32, count: u32 },
     Clear { rect: Rect, color: Option<[f32; 4]>, depth: Option<f32>, stencil: Option<u32> },
 }
+
+/// A submitted batch's vectors (blob, regions, ops), kept for their room.
+type Spare = (Vec<u32>, Vec<(u64, u64, u64)>, Vec<Op>);
 
 /// Draws not submitted yet.
 #[derive(Default)]
@@ -179,10 +194,12 @@ struct Batch {
     regions: Vec<(u64, u64, u64)>,
     ops: Vec<Op>,
     /// The draws' states and vertices, copied to the device first.
-    blob: Vec<u8>,
+    blob: Vec<u32>,
     /// Images replaced while the batch still uses them.
     retired: Vec<Image>,
     draws: usize,
+    /// The last constants put in the blob, and where (words).
+    constants: Option<(std::sync::Arc<Vec<[f32; 4]>>, u32)>,
 }
 
 impl Batch {
@@ -228,6 +245,8 @@ pub(crate) struct GraphicsRaster {
     surfaces: Vec<Surface>,
     dummies: Vec<Image>,
     batch: Option<Batch>,
+    /// The last batch's vectors, emptied: the next one reuses their room.
+    spare: Spare,
     pending: Vec<(u32, u32)>,
     pending_pages: Vec<u64>,
     /// Pages compared with RAM (and uploaded if they differed) since the
@@ -277,6 +296,7 @@ impl GraphicsRaster {
             surfaces: Vec::new(),
             dummies: Vec::new(),
             batch: None,
+            spare: (Vec::new(), Vec::new(), Vec::new()),
             pending: Vec::new(),
             pending_pages: Vec::new(),
             checked_pages: Vec::new(),
@@ -367,7 +387,13 @@ impl GraphicsRaster {
 
     /// The batch, started if there is none.
     fn batch(&mut self) -> &mut Batch {
-        self.batch.get_or_insert_with(Batch::default)
+        let spare = &mut self.spare;
+        self.batch.get_or_insert_with(|| Batch {
+            blob: std::mem::take(&mut spare.0),
+            regions: std::mem::take(&mut spare.1),
+            ops: std::mem::take(&mut spare.2),
+            ..Batch::default()
+        })
     }
 
     /// Room in the batch for a draw's steps: submitted first if it is
@@ -387,27 +413,32 @@ impl GraphicsRaster {
     fn upload(&mut self, ranges: &[(u64, u64)], ram: &[u8]) -> Result<(), Error> {
         let len = ram.len();
         let page = |p: usize| p * PAGE..((p + 1) * PAGE).min(len);
-        let mut pages: Vec<usize> = ranges
-            .iter()
-            .filter(|&&(_, n)| n > 0)
-            .flat_map(|&(a, n)| {
-                let end = (a + n).min(len as u64) as usize;
-                (a as usize / PAGE)..end.div_ceil(PAGE)
-            })
-            .collect();
-        pages.sort_unstable();
-        pages.dedup();
+        // Pages not compared since RAM could last change, in order.
         let mut stale: Vec<usize> = Vec::new();
-        for p in pages {
-            let bit = 1u64 << (p % 64);
-            if self.checked_pages[p / 64] & bit != 0 {
-                continue;
-            }
-            self.checked_pages[p / 64] |= bit;
-            if !self.valid[p] || !self.page_pending(p) && ram[page(p)] != self.shadow[page(p)] {
-                stale.push(p);
+        for &(a, n) in ranges.iter().filter(|&&(_, n)| n > 0) {
+            let end = (a + n).min(len as u64) as usize;
+            let mut p = a as usize / PAGE;
+            let last = end.div_ceil(PAGE);
+            while p < last {
+                let word = self.checked_pages[p / 64];
+                if word == u64::MAX {
+                    // 64 pages checked: skip to the next word.
+                    p = (p / 64 + 1) * 64;
+                    continue;
+                }
+                let bit = 1u64 << (p % 64);
+                if word & bit == 0 {
+                    self.checked_pages[p / 64] |= bit;
+                    if !self.valid[p]
+                        || !self.page_pending(p) && ram[page(p)] != self.shadow[page(p)]
+                    {
+                        stale.push(p);
+                    }
+                }
+                p += 1;
             }
         }
+        stale.sort_unstable();
         if stale.is_empty() {
             return Ok(());
         }
@@ -558,8 +589,16 @@ impl GraphicsRaster {
 
     /// The pipeline for `state`'s fragment shader, built if need be; `None`
     /// if it cannot be built.
-    fn pipeline(&mut self, state: &[u32]) -> Option<usize> {
-        let key = crate::fragment::key(state);
+    fn pipeline(&mut self, state: &[u32], vertex: &VertexKey) -> Option<usize> {
+        let mut key = crate::fragment::key(state);
+        match vertex {
+            VertexKey::Screen => key.push(0),
+            VertexKey::Fixed => key.push(1),
+            VertexKey::Program(p) => {
+                key.push(2);
+                key.extend(p.iter().flatten());
+            }
+        }
         if let Some(&i) = self.shaders.get(&key) {
             return Some(i);
         }
@@ -567,9 +606,15 @@ impl GraphicsRaster {
             return None;
         }
         let start = Instant::now();
-        let built = crate::fragment::compile(&crate::fragment::source(state))
+        let vertex_spirv = match vertex {
+            VertexKey::Screen => Ok(self.vertex.clone()),
+            VertexKey::Fixed => crate::vertex::compile(&crate::vertex::source(None)),
+            VertexKey::Program(p) => crate::vertex::compile(&crate::vertex::source(Some(p))),
+        };
+        let built = vertex_spirv
+            .and_then(|v| crate::fragment::compile(&crate::fragment::source(state)).map(|f| (v, f)))
             .map_err(Error)
-            .and_then(|fragment| self.vulkan.graphics_pipeline(&self.vertex, &fragment));
+            .and_then(|(v, f)| self.vulkan.graphics_pipeline(&v, &f));
         self.compile += start.elapsed();
         match built {
             Ok(p) => {
@@ -578,7 +623,7 @@ impl GraphicsRaster {
                 Some(self.pipelines.len() - 1)
             }
             Err(e) => {
-                eprintln!("vulkan renderer: a fragment shader failed ({e}); software draws it");
+                eprintln!("vulkan renderer: a shader failed ({e}); software draws it");
                 self.broken.insert(key);
                 None
             }
@@ -735,13 +780,19 @@ impl GraphicsRaster {
     /// A draw; false if this renderer cannot do it (software then draws
     /// it).
     pub(crate) fn draw(&mut self, job: &RasterJob, ram: &mut [u8]) -> Result<bool, Error> {
-        if job.vertices.is_empty() || job.words.len() < STATE_WORDS {
+        let transform = !job.attributes.is_empty();
+        if !transform && job.vertices.is_empty() || job.words.len() < STATE_WORDS {
             return Ok(false);
         }
         let start = Instant::now();
         self.mirror(ram)?;
         let state = &job.words[..STATE_WORDS];
-        let Some(pipeline) = self.pipeline(state) else { return Ok(false) };
+        let vertex = match (transform, &job.program) {
+            (false, _) => VertexKey::Screen,
+            (true, Some(p)) => VertexKey::Program(p.clone()),
+            (true, None) => VertexKey::Fixed,
+        };
+        let Some(pipeline) = self.pipeline(state, &vertex) else { return Ok(false) };
         let w = |i: usize| state[at::SURFACE + i] as i32;
         let clip = (w(5).max(0), w(6).max(0), w(7), w(8));
         let fr = |i: usize| state[at::FRAGMENT + i];
@@ -751,13 +802,17 @@ impl GraphicsRaster {
         let mask = fr(19);
         let uses_zeta = zkey.format != 0 && zkey.width().is_some() && (depth_test || stencil_test);
         let uses_color = ckey.width().is_some() && mask != 0;
-        // The box of the vertices, inside the clip.
+        // The box of the vertices, inside the clip (all of the clip for
+        // vertices the GPU transforms).
         let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for v in job.vertices.as_chunks::<VERTEX_FLOATS>().0 {
             x0 = x0.min(v[0]);
             y0 = y0.min(v[1]);
             x1 = x1.max(v[0]);
             y1 = y1.max(v[1]);
+        }
+        if transform {
+            (x0, y0, x1, y1) = (clip.0 as f32, clip.1 as f32, clip.2 as f32, clip.3 as f32);
         }
         let bx0 = (x0.floor() as i32).max(clip.0);
         let by0 = (y0.floor() as i32).max(clip.1);
@@ -803,22 +858,60 @@ impl GraphicsRaster {
             return Ok(true);
         }
         let zmax = if uses_zeta { zkey.depth_max() } else { 16_777_215.0 };
-        let fixed = fixed_state(state, (sx0, sy0, sx1 - sx0, sy1 - sy0), uses_zeta, zmax);
-        // The state and vertices.
+        let mut fixed = fixed_state(state, (sx0, sy0, sx1 - sx0, sy1 - sy0), uses_zeta, zmax);
+        if transform {
+            (fixed.cull, fixed.front) = culling(state);
+        }
+        // The state and vertices (and constants, shared while the same).
         let batch = self.batch();
-        batch.blob.resize(batch.blob.len().next_multiple_of(RECORD), 0);
-        let state_at = (batch.blob.len() / 4) as u32;
-        batch.blob.extend(state.iter().flat_map(|w| w.to_le_bytes()));
-        batch.blob.resize(batch.blob.len().next_multiple_of(RECORD), 0);
-        let first = (batch.blob.len() / RECORD) as u32;
-        batch.blob.extend(job.vertices.iter().flat_map(|f| f.to_le_bytes()));
-        let count = (job.vertices.len() / VERTEX_FLOATS) as u32;
+        // Words; records (vertices in screen space) are RECORD bytes.
+        let record = RECORD / 4;
+        let words = |blob: &Vec<u32>| blob.len() as u32;
+        batch.blob.resize(batch.blob.len().next_multiple_of(record), 0);
+        let state_at = words(&batch.blob);
+        batch.blob.extend_from_slice(state);
+        let (mut constants_at, mut attributes_at, mut indices_at) = (0, 0, 0);
+        let (first, count);
+        if transform {
+            let constants = job.constants.clone().unwrap_or_default();
+            constants_at = match &batch.constants {
+                Some((c, at)) if std::sync::Arc::ptr_eq(c, &constants) => *at,
+                _ => {
+                    let at = words(&batch.blob);
+                    batch.blob.extend(constants.iter().flatten().map(|f| f.to_bits()));
+                    batch.blob.resize(batch.blob.len() + (192 - constants.len().min(192)) * 4, 0);
+                    batch.constants = Some((constants, at));
+                    at
+                }
+            };
+            attributes_at = words(&batch.blob);
+            batch.blob.extend(job.attributes.iter().map(|f| f.to_bits()));
+            indices_at = words(&batch.blob);
+            batch.blob.extend_from_slice(&job.indices);
+            (first, count) = (0, job.indices.len() as u32);
+        } else {
+            batch.blob.resize(batch.blob.len().next_multiple_of(record), 0);
+            first = (batch.blob.len() / record) as u32;
+            batch.blob.extend(job.vertices.iter().map(|f| f.to_bits()));
+            count = (job.vertices.len() / VERTEX_FLOATS) as u32;
+        }
         batch.draws += 1;
-        let mut push = [0u8; 16];
-        push[0..4].copy_from_slice(&state_at.to_le_bytes());
-        push[4..8].copy_from_slice(&(aw as f32).to_le_bytes());
-        push[8..12].copy_from_slice(&(ah as f32).to_le_bytes());
-        push[12..16].copy_from_slice(&(1.0 / zmax).to_le_bytes());
+        let mut push = [0u8; 32];
+        for (k, v) in [
+            state_at,
+            constants_at,
+            attributes_at,
+            indices_at,
+            (aw as f32).to_bits(),
+            (ah as f32).to_bits(),
+            (1.0 / zmax).to_bits(),
+            0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            push[4 * k..4 * k + 4].copy_from_slice(&v.to_le_bytes());
+        }
         self.render(color, depth, Command::Draw { pipeline, push, state: fixed, first, count });
         let rect = (bx0.max(0) as u32, by0.max(0) as u32, bx1.max(0) as u32, by1.max(0) as u32);
         if uses_color {
@@ -905,7 +998,7 @@ impl GraphicsRaster {
         // the device first.
         let mut blob_at = None;
         if !batch.blob.is_empty() {
-            let need = batch.blob.len();
+            let need = batch.blob.len() * 4;
             if self.data.as_ref().is_none_or(|d| (d.size() as usize) < need) {
                 self.vulkan.wait()?;
                 self.data = None;
@@ -921,7 +1014,7 @@ impl GraphicsRaster {
                 Some(s) if after + need <= self.staging[s].size() as usize => (s, after),
                 taken => (self.staging_besides(need, taken)?, 0),
             };
-            self.staging[staging].write(at, &batch.blob);
+            self.staging[staging].write_words(at, &batch.blob);
             blob_at = Some((staging, at as u64, need as u64));
         }
         // Scratch room for zeta conversions.
@@ -1146,8 +1239,13 @@ impl GraphicsRaster {
         drop(steps);
         self.device += start.elapsed();
         self.submissions += 1;
-        // Replaced images go once nothing uses them (their drop waits).
-        drop(batch);
+        // Replaced images go once nothing uses them (their drop waits);
+        // the vectors' room is kept for the next batch.
+        let Batch { mut blob, mut regions, mut ops, .. } = batch;
+        blob.clear();
+        regions.clear();
+        ops.clear();
+        self.spare = (blob, regions, ops);
         result
     }
 
@@ -1342,7 +1440,26 @@ fn fixed_state(state: &[u32], scissor: Rect, zeta: bool, zmax: f32) -> FixedStat
         depth_test,
         depth_write: depth_test.is_some() && fr(10) != 0,
         stencil,
+        cull: vk::CullModeFlags::NONE,
+        front: vk::FrontFace::COUNTER_CLOCKWISE,
     }
 }
 
-const _: () = assert!(GRAPHICS_IMMEDIATES == 16, "the push constants above are 16 bytes");
+/// Culling for vertices the GPU transforms: from the state's words at
+/// `SHADER + 12..15` (on, the face, the front face). A clockwise triangle
+/// on the y-down screen has negative area for Vulkan, which calls it
+/// clockwise too.
+fn culling(state: &[u32]) -> (vk::CullModeFlags, vk::FrontFace) {
+    let w = |i: usize| state[at::SHADER + i];
+    let front =
+        if w(14) == 0x900 { vk::FrontFace::CLOCKWISE } else { vk::FrontFace::COUNTER_CLOCKWISE };
+    let cull = match (w(12) != 0, w(13)) {
+        (false, _) => vk::CullModeFlags::NONE,
+        (true, 0x404) => vk::CullModeFlags::FRONT,
+        (true, 0x408) => vk::CullModeFlags::FRONT_AND_BACK,
+        (true, _) => vk::CullModeFlags::BACK,
+    };
+    (cull, front)
+}
+
+const _: () = assert!(GRAPHICS_IMMEDIATES == 32, "the push constants above are 32 bytes");

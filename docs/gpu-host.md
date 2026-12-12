@@ -227,9 +227,23 @@ pictures match the software renderer but for rounding (and one late frame
 where the software renderer draws noise inside the X). What is left is
 the CPU: per second of animation, about 4.7 s running vertex programs,
 2.4 s assembling triangles and building jobs, 1.5 s on other methods and
-6 s emulating the CPU. Next: vertex programs on the GPU (translated to
-shaders, as xemu does), which also moves clipping and triangle setup
-there.
+6 s emulating the CPU.
+
+**Vertex programs on the GPU** (also 2026-12-11): triangle primitives
+now reach the renderer untransformed (`RasterJob::attributes`, the 16
+input registers per vertex, with an index list, the program and the
+constants). `render/src/vertex.rs` translates each vertex program to a
+WGSL vertex shader, instruction for instruction as `vsh.rs` interprets
+it (the fixed-function transform is a shader too), and the card clips,
+culls (dynamic cull mode and front face) and assembles the triangles.
+Programs that write constants, points and lines, and a watched pixel
+still go through the CPU; `XBOX_CPU_VERTICES=1` sends everything there.
+Draw data is packed as words into buffers reused from batch to batch
+(growing them from empty each batch cost a tenth of the run), and
+`Machine` remembers which pages it found clear of held results until the
+renderer next takes some on. One second of the animation from 4.2 s now
+takes 11.5 s of wall time on the laptop (22–28 s before these changes,
+measured the same way), with the same picture.
 
 ## Design
 

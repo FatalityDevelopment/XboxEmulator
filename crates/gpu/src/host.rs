@@ -147,7 +147,25 @@ pub struct RasterJob {
     /// unused, the four units' texture coordinates). The words then hold
     /// only the state (up to the triangles), with no triangle or bin.
     pub vertices: Vec<f32>,
+    /// For a renderer that [transforms](Raster::takes_transforms): the
+    /// vertices untransformed, [`ATTRIBUTES`] four-float attributes each
+    /// (as the vertex program sees its inputs), and the triangles as
+    /// indices into them, three a triangle. The state words then also say
+    /// at `SHADER + 12..16` whether culling is on, the cull face, the
+    /// front face (the GL enums) and whether a vertex program runs.
+    pub attributes: Vec<f32>,
+    /// See [`RasterJob::attributes`].
+    pub indices: Vec<u32>,
+    /// The vertex program (its instructions from the start slot to the
+    /// final one), if one runs; else the fixed-function transform (the
+    /// composite matrix, constants 0 to 3).
+    pub program: Option<std::sync::Arc<Vec<[u32; 4]>>>,
+    /// The 192 constant vectors (shared while unchanged).
+    pub constants: Option<std::sync::Arc<Vec<[f32; 4]>>>,
 }
+
+/// Attributes per vertex in [`RasterJob::attributes`] (four floats each).
+pub const ATTRIBUTES: usize = 16;
 
 /// Floats per vertex in [`RasterJob::vertices`].
 pub const VERTEX_FLOATS: usize = 32;
@@ -208,6 +226,12 @@ pub trait Raster: Send {
     /// clears ([`Raster::clear`]): a graphics pipeline, which also wants
     /// every draw, however small.
     fn takes_vertices(&self) -> bool {
+        false
+    }
+
+    /// Whether it also transforms vertices ([`RasterJob::attributes`]):
+    /// runs vertex programs, clips, culls and assembles triangles.
+    fn takes_transforms(&self) -> bool {
         false
     }
 

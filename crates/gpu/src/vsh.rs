@@ -80,6 +80,10 @@ pub(crate) struct VertexProgram {
     constants: Box<[V4; CONSTANTS]>,
     const_load: usize,
     const_word: usize,
+    /// The program and the constants for host renderers, shared until they
+    /// change (not saved).
+    code_shared: Option<std::sync::Arc<Vec<[u32; 4]>>>,
+    constants_shared: Option<std::sync::Arc<Vec<V4>>>,
 }
 
 impl Default for VertexProgram {
@@ -92,6 +96,8 @@ impl Default for VertexProgram {
             constants: Box::new([[0.0; 4]; CONSTANTS]),
             const_load: 0,
             const_word: 0,
+            code_shared: None,
+            constants_shared: None,
         }
     }
 }
@@ -108,6 +114,36 @@ impl VertexProgram {
             }
         }
         (self.start, code, self.constants.to_vec())
+    }
+
+    /// The program from its start to its final instruction, shared.
+    pub(crate) fn code_shared(&mut self) -> std::sync::Arc<Vec<[u32; 4]>> {
+        let start = self.start;
+        let code = &self.code;
+        self.code_shared
+            .get_or_insert_with(|| {
+                let mut out = Vec::new();
+                for ins in code.iter().skip(start) {
+                    out.push(*ins);
+                    if ins[3] & 1 != 0 {
+                        break;
+                    }
+                }
+                std::sync::Arc::new(out)
+            })
+            .clone()
+    }
+
+    /// The constants, shared.
+    pub(crate) fn constants_shared(&mut self) -> std::sync::Arc<Vec<V4>> {
+        let constants = &self.constants;
+        self.constants_shared.get_or_insert_with(|| std::sync::Arc::new(constants.to_vec())).clone()
+    }
+
+    /// Whether the program writes a constant (an output write to a
+    /// constant rather than an output register).
+    pub(crate) fn writes_constants(&mut self) -> bool {
+        self.code_shared().iter().any(|ins| field(ins, 3, 12, 4) != 0 && field(ins, 3, 11, 1) == 0)
     }
 
     /// The constant row and component a fixed-function method writes.
@@ -136,12 +172,14 @@ impl VertexProgram {
     pub(crate) fn method(&mut self, method: u32, v: u32) -> bool {
         if let Some((row, i)) = Self::xf_context(method) {
             self.constants[row][i] = f32::from_bits(v);
+            self.constants_shared = None;
             return false;
         }
         match method {
             0x0B00..=0x0B7C => {
                 if let Some(slot) = self.code.get_mut(self.load) {
                     slot[self.word] = v;
+                    self.code_shared = None;
                 }
                 self.word += 1;
                 if self.word == 4 {
@@ -152,6 +190,7 @@ impl VertexProgram {
             0x0B80..=0x0BFC => {
                 if let Some(c) = self.constants.get_mut(self.const_load) {
                     c[self.const_word] = f32::from_bits(v);
+                    self.constants_shared = None;
                 }
                 self.const_word += 1;
                 if self.const_word == 4 {
@@ -163,7 +202,10 @@ impl VertexProgram {
                 self.load = v as usize;
                 self.word = 0;
             }
-            0x1EA0 => self.start = v as usize,
+            0x1EA0 => {
+                self.start = v as usize;
+                self.code_shared = None;
+            }
             0x1EA4 => {
                 self.const_load = v as usize;
                 self.const_word = 0;
@@ -260,6 +302,7 @@ impl VertexProgram {
                 } else if let Some(k) = self.constants.get_mut(address) {
                     // A constant write (context write enable is not modelled).
                     write(k, o_mask, value);
+                    self.constants_shared = None;
                 }
             }
             if f(3, 0, 1) != 0 {
@@ -534,7 +577,31 @@ pub(crate) mod encode {
     }
 }
 
-xbox_state::fields!(VertexProgram { code, load, word, start, constants, const_load, const_word });
+impl xbox_state::State for VertexProgram {
+    fn save(&self, w: &mut xbox_state::Writer) {
+        let Self { code, load, word, start, constants, const_load, const_word, .. } = self;
+        code.save(w);
+        load.save(w);
+        word.save(w);
+        start.save(w);
+        constants.save(w);
+        const_load.save(w);
+        const_word.save(w);
+    }
+
+    fn load(&mut self, r: &mut xbox_state::Reader<'_>) -> Result<(), xbox_state::Error> {
+        self.code.load(r)?;
+        self.load.load(r)?;
+        self.word.load(r)?;
+        self.start.load(r)?;
+        self.constants.load(r)?;
+        self.const_load.load(r)?;
+        self.const_word.load(r)?;
+        self.code_shared = None;
+        self.constants_shared = None;
+        Ok(())
+    }
+}
 
 #[cfg(test)]
 mod tests {

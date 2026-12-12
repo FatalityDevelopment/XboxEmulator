@@ -368,6 +368,10 @@ pub(crate) struct Geometry {
     primitive: u32,
     vertices: Vec<Vertex>,
     inline: Vec<u32>,
+    /// The current primitive's vertices untransformed, when the host
+    /// renderer transforms them (`gpu`, decided at its start).
+    raw: Vec<[[f32; 4]; attr::COUNT]>,
+    gpu: bool,
     pub(crate) fragment: Fragment,
     combiners: Combiners,
     program: VertexProgram,
@@ -415,6 +419,8 @@ impl Default for Geometry {
             primitive: 0,
             vertices: Vec::new(),
             inline: Vec::new(),
+            raw: Vec::new(),
+            gpu: false,
             fragment: Fragment::default(),
             combiners: Combiners::default(),
             program: VertexProgram::default(),
@@ -575,8 +581,30 @@ impl Geometry {
 
     /// The current attributes as a transformed vertex.
     fn emit(&mut self) {
-        let vertex = if self.program_mode {
-            let out = self.program.run(&self.attrs);
+        self.stats.vertices += 1;
+        if self.gpu {
+            // The host renderer transforms it.
+            self.raw.push(self.attrs);
+            return;
+        }
+        let attrs = self.attrs;
+        let vertex = self.transform(&attrs);
+        if self.stats.last_vertices.len() == LAST_VERTICES {
+            self.stats.last_vertices.remove(0);
+        }
+        self.stats.last_vertices.push([vertex.x, vertex.y, vertex.z, vertex.w_inv]);
+        if self.stats.last_inputs.len() == LAST_VERTICES {
+            self.stats.last_inputs.remove(0);
+        }
+        self.stats.last_inputs.push((self.attrs[attr::POSITION], self.attrs[attr::TEXTURE0]));
+        self.vertices.push(vertex);
+    }
+
+    /// A vertex's attributes, transformed: by the vertex program, or the
+    /// fixed-function composite matrix.
+    fn transform(&mut self, attrs: &[[f32; 4]; attr::COUNT]) -> Vertex {
+        if self.program_mode {
+            let out = self.program.run(attrs);
             let p = out[attr::POSITION];
             let w_inv = if p[3] == 0.0 { 1.0 } else { 1.0 / p[3] };
             Vertex {
@@ -590,7 +618,7 @@ impl Geometry {
                 tex: std::array::from_fn(|u| out[attr::TEXTURE0 + u]),
             }
         } else {
-            let p = self.attrs[attr::POSITION];
+            let p = attrs[attr::POSITION];
             let m = &self.composite;
             let row = |r: usize| (0..4).map(|c| m[r * 4 + c] * p[c]).sum::<f32>();
             let w = row(3);
@@ -600,22 +628,53 @@ impl Geometry {
                 y: row(1) / w,
                 z: row(2) / w,
                 w_inv: 1.0 / w,
-                color: self.attrs[attr::DIFFUSE],
-                specular: self.attrs[attr::SPECULAR],
-                fog: self.attrs[attr::FOG][0],
-                tex: std::array::from_fn(|u| self.attrs[attr::TEXTURE0 + u]),
+                color: attrs[attr::DIFFUSE],
+                specular: attrs[attr::SPECULAR],
+                fog: attrs[attr::FOG][0],
+                tex: std::array::from_fn(|u| attrs[attr::TEXTURE0 + u]),
             }
-        };
-        self.stats.vertices += 1;
-        if self.stats.last_vertices.len() == LAST_VERTICES {
-            self.stats.last_vertices.remove(0);
         }
-        self.stats.last_vertices.push([vertex.x, vertex.y, vertex.z, vertex.w_inv]);
-        if self.stats.last_inputs.len() == LAST_VERTICES {
-            self.stats.last_inputs.remove(0);
+    }
+
+    /// Whether the host renderer transforms the vertices of a primitive
+    /// of type `primitive` (triangles of any kind, a renderer that can,
+    /// no pixel watched, and no vertex program writing its constants,
+    /// which only runs one vertex at a time here).
+    fn gpu_transforms(&mut self, primitive: u32) -> bool {
+        matches!(primitive, prim::TRIANGLES..=prim::POLYGON)
+            && self.watch.is_none()
+            && self.raster.0.as_ref().is_some_and(|r| r.takes_transforms())
+            && !(self.program_mode && self.program.writes_constants())
+    }
+
+    /// A draw of untransformed vertices for the host renderer.
+    fn transform_job(
+        &mut self,
+        raw: &[[[f32; 4]; attr::COUNT]],
+        indices: Vec<u32>,
+        s: &Surface,
+        ram: usize,
+    ) -> crate::host::RasterJob {
+        use crate::host::at;
+        let mut words = self.state_words(s);
+        words[at::SHADER + 12..at::SHADER + 16].copy_from_slice(&[
+            u32::from(self.cull),
+            self.cull_face,
+            self.front_face,
+            u32::from(self.program_mode),
+        ]);
+        let (reads, writes) = self.touches((s.x0, s.x1, s.y0, s.y1), s, ram);
+        crate::host::RasterJob {
+            words,
+            invocations: 0,
+            reads,
+            writes,
+            vertices: Vec::new(),
+            attributes: raw.iter().flatten().flatten().copied().collect(),
+            indices,
+            program: self.program_mode.then(|| self.program.code_shared()),
+            constants: Some(self.program.constants_shared()),
         }
-        self.stats.last_inputs.push((self.attrs[attr::POSITION], self.attrs[attr::TEXTURE0]));
-        self.vertices.push(vertex);
     }
 
     /// Texture stage `u`'s shader mode.
@@ -857,10 +916,34 @@ impl Geometry {
             self.primitive = v;
             self.vertices.clear();
             self.inline.clear();
+            self.raw.clear();
+            self.gpu = self.gpu_transforms(v);
             return;
         }
         if !self.inline.is_empty() {
             self.decode_inline();
+        }
+        if std::mem::take(&mut self.gpu) {
+            let raw = std::mem::take(&mut self.raw);
+            let tris = triangle_indices(self.primitive, raw.len());
+            if !tris.is_empty() {
+                let indices = tris.iter().flatten().map(|&i| i as u32).collect();
+                let job = self.transform_job(&raw, indices, surface, ram.len());
+                let mut raster = self.raster.0.take();
+                let done = raster.as_deref_mut().is_some_and(|r| r.draw(&job, ram));
+                self.raster.0 = raster;
+                if !done {
+                    // Refused: transformed and drawn here after all.
+                    let vs: Vec<Vertex> = raw.iter().map(|a| self.transform(a)).collect();
+                    let mut raster = self.raster.0.take();
+                    self.triangles(&vs, &tris, ram, surface, raster.as_deref_mut());
+                    self.raster.0 = raster;
+                }
+            }
+            self.raw = raw;
+            self.raw.clear();
+            self.primitive = 0;
+            return;
         }
         let vs = std::mem::take(&mut self.vertices);
         let n = vs.len();
@@ -891,31 +974,34 @@ impl Geometry {
                 }
             }
             _ => {
-                let tris: Vec<[usize; 3]> = match self.primitive {
-                    prim::TRIANGLES => (0..n / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
-                    prim::TRIANGLE_STRIP => (2..n)
-                        .map(|i| if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] })
-                        .collect(),
-                    prim::TRIANGLE_FAN | prim::POLYGON => (2..n).map(|i| [0, i - 1, i]).collect(),
-                    prim::QUADS => (0..n / 4)
-                        .flat_map(|q| {
-                            [[4 * q, 4 * q + 1, 4 * q + 2], [4 * q, 4 * q + 2, 4 * q + 3]]
-                        })
-                        .collect(),
-                    prim::QUAD_STRIP => (0..n.saturating_sub(2) / 2)
-                        .flat_map(|q| {
-                            let b = 2 * q;
-                            [[b, b + 1, b + 3], [b, b + 3, b + 2]]
-                        })
-                        .collect(),
-                    _ => Vec::new(),
-                };
+                let tris = triangle_indices(self.primitive, n);
                 let mut raster = self.raster.0.take();
                 self.triangles(&vs, &tris, ram, surface, raster.as_deref_mut());
                 self.raster.0 = raster;
             }
         }
         self.primitive = 0;
+    }
+}
+
+/// The triangles (vertex indices) of a primitive of `n` vertices.
+fn triangle_indices(primitive: u32, n: usize) -> Vec<[usize; 3]> {
+    match primitive {
+        prim::TRIANGLES => (0..n / 3).map(|t| [3 * t, 3 * t + 1, 3 * t + 2]).collect(),
+        prim::TRIANGLE_STRIP => {
+            (2..n).map(|i| if i % 2 == 0 { [i - 2, i - 1, i] } else { [i - 1, i - 2, i] }).collect()
+        }
+        prim::TRIANGLE_FAN | prim::POLYGON => (2..n).map(|i| [0, i - 1, i]).collect(),
+        prim::QUADS => (0..n / 4)
+            .flat_map(|q| [[4 * q, 4 * q + 1, 4 * q + 2], [4 * q, 4 * q + 2, 4 * q + 3]])
+            .collect(),
+        prim::QUAD_STRIP => (0..n.saturating_sub(2) / 2)
+            .flat_map(|q| {
+                let b = 2 * q;
+                [[b, b + 1, b + 3], [b, b + 3, b + 2]]
+            })
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -1288,7 +1374,7 @@ impl Geometry {
             }
         }
         let invocations = across * down * crate::host::RASTER_WORKGROUP;
-        crate::host::RasterJob { words: w, invocations, reads, writes, vertices: Vec::new() }
+        crate::host::RasterJob { words: w, invocations, reads, writes, ..Default::default() }
     }
 
     /// The state a host renderer needs, as the words of a job up to its
@@ -1361,10 +1447,10 @@ impl Geometry {
         }
         crate::host::RasterJob {
             words: self.state_words(s),
-            invocations: 0,
             reads,
             writes,
             vertices,
+            ..Default::default()
         }
     }
 
@@ -1858,6 +1944,8 @@ xbox_state::fields!(Geometry {
     primitive,
     vertices,
     inline,
+    raw,
+    gpu,
     fragment,
     combiners,
     program,
