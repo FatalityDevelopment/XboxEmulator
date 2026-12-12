@@ -195,6 +195,24 @@ fn a_semaphore_release_writes_its_value() {
 }
 
 #[test]
+fn a_report_is_written_done() {
+    let (mut gpu, mut ram) = setup();
+    ram[0x30_0100..0x30_0110].fill(0xFF); // as D3D leaves it: not done
+    let words = [
+        header(0, 0x0000, 1),
+        1,
+        header(0, 0x01A8, 1),
+        2, // the report DMA object: RAM from 0
+        header(0, 0x17D0, 1),
+        1 << 24 | 0x30_0100, // a Z-pass pixel count
+    ];
+    push(&mut gpu, &mut ram, 0, &words);
+    let word = |at: usize| u32::from_le_bytes(ram[at..at + 4].try_into().unwrap());
+    assert_eq!(word(0x30_010C), 0, "done");
+    assert_eq!(word(0x30_0108), xbox_gpu::ZPASS_VISIBLE, "visible");
+}
+
+#[test]
 fn jumps_calls_and_returns() {
     let (mut gpu, mut ram) = setup();
     put(&mut ram, PUSHBUF, 0x100 | 1); // jump to 0x100

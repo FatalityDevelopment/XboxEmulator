@@ -10,10 +10,13 @@
 //! | 0x0198 | SET_CONTEXT_DMA_ZETA |
 //! | 0x019C / 0x01A0 | SET_CONTEXT_DMA_VERTEX_A / B |
 //! | 0x01A4 | SET_CONTEXT_DMA_SEMAPHORE |
+//! | 0x01A8 | SET_CONTEXT_DMA_REPORT (kept in the method record, read by GET_REPORT) |
 //! | 0x0200 / 0x0204 | SET_SURFACE_CLIP_HORIZONTAL / VERTICAL: x or y \| size << 16 |
 //! | 0x0208 | SET_SURFACE_FORMAT: colour format in bits 3–0, zeta (1 Z16, 2 Z24S8) in bits 7–4, type in 11–8 (1 pitch-linear, 2 swizzled: Morton order, x bit first), log2 width and height in 23–16 and 31–24 (a swizzled surface's size) |
 //! | 0x020C | SET_SURFACE_PITCH: colour pitch in bits 15–0, zeta pitch in 31–16 |
 //! | 0x0210 / 0x0214 | SET_SURFACE_COLOR_OFFSET / ZETA_OFFSET |
+//! | 0x17C8 / 0x17CC | CLEAR_REPORT_VALUE / SET_ZPASS_PIXEL_COUNT_ENABLE: nothing to do (pixels are not counted) |
+//! | 0x17D0 | GET_REPORT: offset in bits 23–0, type in 31–24 (1: Z-pass pixels); see [`Kelvin::get_report`] |
 //! | 0x1D6C | SET_SEMAPHORE_OFFSET |
 //! | 0x1D70 | BACK_END_WRITE_SEMAPHORE_RELEASE: writes the dword at the semaphore (drivers wait on it as a fence) |
 //! | 0x1D8C | SET_ZSTENCIL_CLEAR_VALUE (depth << 8 \| stencil for Z24S8) |
@@ -29,6 +32,10 @@ use crate::pgraph::{Geometry, Surface};
 
 /// Kelvin's class.
 pub const KELVIN: u32 = 0x97;
+
+/// The pixel count a Z-pass report gives while pixels are not counted: a
+/// small visible object's worth.
+pub const ZPASS_VISIBLE: u32 = 0x400;
 
 /// Kelvin's surface and clear state.
 #[derive(Debug, Clone, Default)]
@@ -177,6 +184,27 @@ impl Kelvin {
         let dma = self.dma_semaphore;
         (self.semaphore_offset.saturating_add(3) <= dma.limit)
             .then(|| dma.base.wrapping_add(self.semaphore_offset))
+    }
+
+    /// GET_REPORT (0x17D0): writes the 16-byte report at `offset` (bits
+    /// 23–0 of `v`) in the report DMA object `dma`: a timestamp (u64), the
+    /// value (u32), then 0, which tells the driver it is done (D3D fills
+    /// the report with -1 first and polls for it: Halo waits on its
+    /// visibility tests before drawing a frame). Pixels passing the depth
+    /// test are not counted yet: a Z-pass report (type 1) says
+    /// [`ZPASS_VISIBLE`] pixels, so every test finds its object visible.
+    pub(crate) fn get_report(v: u32, dma: DmaObject, ram: &mut [u8]) {
+        let offset = v & 0x00FF_FFFF;
+        if offset.saturating_add(15) > dma.limit {
+            return;
+        }
+        let value = if v >> 24 == 1 { ZPASS_VISIBLE } else { 0 };
+        let at = dma.base.wrapping_add(offset) as usize;
+        if let Some(d) = ram.get_mut(at..at + 16) {
+            d[..8].copy_from_slice(&0u64.to_le_bytes());
+            d[8..12].copy_from_slice(&value.to_le_bytes());
+            d[12..].copy_from_slice(&0u32.to_le_bytes());
+        }
     }
 
     /// Writes `v` at the semaphore: drawing is done by the time a method
