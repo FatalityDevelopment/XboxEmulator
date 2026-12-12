@@ -44,7 +44,8 @@ pub struct Apu {
     regs: Vec<u32>,
     /// The last register writes, for diagnostics: (offset, value).
     pub writes: std::collections::VecDeque<(u32, u32)>,
-    /// Idle voices the front end has yet to be told about.
+    /// Unused: idle voices queued by older save states (kept for their
+    /// format). The voice processor now finds idle voices in its lists.
     idle: std::collections::VecDeque<u32>,
     /// Voices turned off, reported at the next frame.
     stopping: std::collections::VecDeque<u32>,
@@ -97,20 +98,14 @@ impl Apu {
         self.regs[(reg::ISTS / 4) as usize] & ien & !ists::GLOBAL != 0
     }
 
-    /// Runs an audio frame: the voice processor reports an idle voice to
-    /// the front end, if one is waiting and the front end runs, then the
-    /// voices turned off since the last frame.
+    /// Runs an audio frame: the voice processor reports an idle voice in
+    /// its lists to the front end, if it runs, then the voices turned off
+    /// since the last frame.
     pub fn frame(&mut self, ram: &mut [u8]) {
-        if !self.idle.is_empty() || !self.stopping.is_empty() {
-            let mut fe = FrontEnd {
-                regs: &mut self.regs,
-                ram,
-                idle: &mut self.idle,
-                stopping: &mut self.stopping,
-            };
-            fe.trap_idle_voice();
-            fe.finish_stops();
-        }
+        self.idle.clear();
+        let mut fe = FrontEnd { regs: &mut self.regs, ram, stopping: &mut self.stopping };
+        fe.trap_idle_voice();
+        fe.finish_stops();
     }
 
     /// Whether the APU's interrupt line (IRQ 5) is asserted.
@@ -139,13 +134,8 @@ impl Apu {
             }
             o if VP_PIO.contains(&o) => {
                 self.regs[(o / 4) as usize] = value;
-                FrontEnd {
-                    regs: &mut self.regs,
-                    ram,
-                    idle: &mut self.idle,
-                    stopping: &mut self.stopping,
-                }
-                .method(o - VP_PIO.start, value);
+                FrontEnd { regs: &mut self.regs, ram, stopping: &mut self.stopping }
+                    .method(o - VP_PIO.start, value);
             }
 
             _ => self.regs[(offset / 4) as usize] = value,
