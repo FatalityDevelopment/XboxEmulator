@@ -130,6 +130,9 @@ fn print_xbe(xbe: &Xbe) {
         cert.disc_number
     );
     println!("Region      {}", cert.region_names().join(", "));
+    if let Some(xmid) = cert.xmid() {
+        println!("XMID        {xmid}");
+    }
     println!("Kind        {}", xbe.kind().name());
     println!(
         "Image       base {:#010x}  size {:#x}  headers {:#x}",

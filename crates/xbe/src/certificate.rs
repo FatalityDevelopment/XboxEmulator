@@ -92,6 +92,38 @@ impl Certificate {
         )
     }
 
+    /// The manufacturing ID (XMID) the disc's title has in game lists and
+    /// cover collections, e.g. `MS10010W` for Halo 2: the publisher code,
+    /// the title number (three digits), the version's low byte in decimal
+    /// (two digits) and a letter for the regions. `None` when the title ID
+    /// has no letter publisher code or the regions have no letter.
+    ///
+    /// Reference: MobCat's original Xbox title ID list (how the XMID is
+    /// put together).
+    #[must_use]
+    pub fn xmid(&self) -> Option<String> {
+        let publisher = [(self.title_id >> 24) as u8, (self.title_id >> 16) as u8];
+        if !publisher.iter().all(u8::is_ascii_alphanumeric) {
+            return None;
+        }
+        let regions = match self.region & 7 {
+            region::NORTH_AMERICA => 'A',
+            region::JAPAN => 'J',
+            0b011 => 'K',
+            region::REST_OF_WORLD => 'E',
+            0b101 => 'L',
+            0b111 => 'W',
+            _ => return None,
+        };
+        Some(format!(
+            "{}{}{:03}{:02}{regions}",
+            publisher[0] as char,
+            publisher[1] as char,
+            self.title_id & 0xFFFF,
+            self.version & 0xFF
+        ))
+    }
+
     /// The names of the regions in [`Certificate::region`].
     #[must_use]
     pub fn region_names(&self) -> Vec<&'static str> {
@@ -111,6 +143,21 @@ impl Certificate {
 #[cfg(test)]
 mod tests {
     use super::{Certificate, region};
+
+    #[test]
+    fn makes_manufacturing_ids() {
+        let all = region::NORTH_AMERICA | region::JAPAN | region::REST_OF_WORLD;
+        let halo2 = Certificate { version: 0x0A, ..certificate(0x4D53_0064, all) };
+        assert_eq!(halo2.xmid().as_deref(), Some("MS10010W"));
+        let usa =
+            Certificate { version: 0x0101, ..certificate(0x4D53_0001, region::NORTH_AMERICA) };
+        assert_eq!(usa.xmid().as_deref(), Some("MS00101A"));
+        let pal = certificate(0x4D53_0004, region::REST_OF_WORLD | region::MANUFACTURING);
+        assert_eq!(pal.xmid().as_deref(), Some("MS00400E"));
+        // Japan and the rest of the world, but not North America: no letter.
+        assert_eq!(certificate(0x4D53_0004, region::JAPAN | region::REST_OF_WORLD).xmid(), None);
+        assert_eq!(certificate(0x0000_1234, region::NORTH_AMERICA).xmid(), None);
+    }
 
     fn certificate(title_id: u32, region: u32) -> Certificate {
         Certificate {

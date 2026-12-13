@@ -35,6 +35,9 @@ pub struct Machine {
     pub debugger: Debugger,
     /// The disc image in the drive, if any.
     pub disc: Option<String>,
+    /// What the disc's `default.xbe` says about its game, if it could be
+    /// read (Studio finds the game's box cover by its serial).
+    pub game: Option<GameInfo>,
     /// When input held for a number of frames is let go, by controller
     /// port (the frame count).
     pub(crate) input_releases: [Option<u64>; 4],
@@ -50,8 +53,19 @@ impl Machine {
     /// A console under a debugger with nothing set.
     #[must_use]
     pub fn new(xbox: Xbox) -> Self {
-        Self { xbox, debugger: Debugger::new(), disc: None, input_releases: [None; 4] }
+        Self { xbox, debugger: Debugger::new(), disc: None, game: None, input_releases: [None; 4] }
     }
+}
+
+/// A game as Describe reports it, from its disc's `default.xbe` certificate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GameInfo {
+    /// The title's name.
+    pub title: String,
+    /// Its manufacturing ID (`MS00405A`), or else its title ID (`MS-004`).
+    pub serial: String,
+    /// The regions it may run in ("North America, Japan").
+    pub region: String,
 }
 
 /// Work for the emulation thread.
