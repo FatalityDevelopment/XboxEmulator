@@ -313,8 +313,8 @@ pub struct StackArgs {
 /// `xbox_step`.
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct StepArgs {
-    /// `into` (default: instructions) or `over` (run a call to its
-    /// return).
+    /// `into` (default: instructions), `over` (run a call to its return)
+    /// or `out` (run until the current function returns).
     pub kind: Option<String>,
     /// For `into`: how many instructions (default 1).
     pub count: Option<u32>,
@@ -415,6 +415,25 @@ pub struct BreakpointArgs {
     pub hit_count: Option<u64>,
     /// Remove it after it stops the console once.
     pub temporary: Option<bool>,
+    /// Only stop when this expression is true: registers (`eax`, `esp`),
+    /// memory (`u32[0x0012_3456]`, `u8[ram:0x100]`, signed `s16[...]`), C
+    /// operators (`eax == 3 && u16[esi + 4] != 0`).
+    pub condition: Option<String>,
+}
+
+/// `xbox_set_watchpoint`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct WatchArgs {
+    /// Linear address of the range.
+    pub address: String,
+    /// Bytes watched (default 4).
+    pub length: Option<u32>,
+    /// `read`, `write` (default) or `access` (either).
+    pub access: Option<String>,
+    /// Only stop when this expression is true; besides registers and
+    /// memory it can use the access's `address`, `value` and `size`
+    /// (`value == 0x63`).
+    pub condition: Option<String>,
 }
 
 /// `xbox_remove_breakpoint`.
@@ -620,13 +639,14 @@ impl XboxTools {
         ok("running")
     }
 
-    #[tool(description = "Step the paused CPU: into (instructions) or over (run a call to its \
-        return). Returns where it stopped.")]
+    #[tool(description = "Step the paused CPU: into (instructions), over (run a call to its \
+        return) or out (run until the current function returns). Returns where it stopped.")]
     async fn xbox_step(&self, Parameters(args): Parameters<StepArgs>) -> ToolResult {
         let kind = match args.kind.as_deref().unwrap_or("into") {
             "into" => cdp::StepKind::Into,
             "over" => cdp::StepKind::Over,
-            other => return fail(format!("step kind is into or over, not `{other}`")),
+            "out" => cdp::StepKind::Out,
+            other => return fail(format!("step kind is into, over or out, not `{other}`")),
         };
         let request =
             cdp::StepRequest { cpu: CPU.into(), kind: kind.into(), count: args.count.unwrap_or(1) };
@@ -868,6 +888,34 @@ impl XboxTools {
             enabled: true,
             temporary: args.temporary.unwrap_or(false),
             hit_target: args.hit_count.unwrap_or(0),
+            condition: args.condition.unwrap_or_default(),
+            ..Default::default()
+        };
+        let request = cdp::SetBreakpointRequest { breakpoint: Some(breakpoint) };
+        let set = tri!(self, self.breakpoints().set(request).await).into_inner().breakpoint;
+        ok(set.as_ref().map_or_else(|| "set".into(), breakpoint_line))
+    }
+
+    #[tool(description = "Set a watchpoint: pause after an instruction reads or writes a linear \
+        range (use xbox_wait_for_pause; the stop says which instruction, the address and the \
+        value). The console runs instruction by instruction while one is armed: remove it \
+        when done.")]
+    async fn xbox_set_watchpoint(&self, Parameters(args): Parameters<WatchArgs>) -> ToolResult {
+        let kind = match args.access.as_deref().unwrap_or("write") {
+            "read" => cdp::BreakpointKind::Read,
+            "write" => cdp::BreakpointKind::Write,
+            "access" | "read_write" => cdp::BreakpointKind::Access,
+            other => return fail(format!("access is read, write or access, not `{other}`")),
+        };
+        let address = u64::from(tri!(self, text::address(&args.address)));
+        let breakpoint = cdp::Breakpoint {
+            kind: kind.into(),
+            cpu: CPU.into(),
+            address: Some(cdp::Address { space: CPU.into(), address }),
+            length: u64::from(args.length.unwrap_or(4)),
+            condition: args.condition.unwrap_or_default(),
+            action: cdp::BreakpointAction::Pause.into(),
+            enabled: true,
             ..Default::default()
         };
         let request = cdp::SetBreakpointRequest { breakpoint: Some(breakpoint) };
@@ -1116,18 +1164,18 @@ impl XboxTools {
         ok(format!("dropped snapshot {}", args.id))
     }
 
-    #[tool(description = "List breakpoints with their hit counts.")]
+    #[tool(description = "List breakpoints and watchpoints with their hit counts.")]
     async fn xbox_list_breakpoints(&self) -> ToolResult {
         let list = tri!(self, self.breakpoints().list(cdp::ListBreakpointsRequest {}).await)
             .into_inner()
             .breakpoints;
         if list.is_empty() {
-            return ok("no breakpoints");
+            return ok("no breakpoints or watchpoints");
         }
         ok(list.iter().map(breakpoint_line).collect::<Vec<_>>().join("\n"))
     }
 
-    #[tool(description = "Remove a breakpoint by id.")]
+    #[tool(description = "Remove a breakpoint or watchpoint by id.")]
     async fn xbox_remove_breakpoint(&self, Parameters(args): Parameters<IdArgs>) -> ToolResult {
         let request = cdp::RemoveBreakpointRequest { id: args.id };
         tri!(self, self.breakpoints().remove(request).await);

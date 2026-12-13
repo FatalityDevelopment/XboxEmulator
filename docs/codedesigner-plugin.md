@@ -40,8 +40,15 @@ threads (state, wait reason, entry, stack) and call stacks (the EBP
 chain, else a scan for return addresses); the assembler (Intel syntax, the
 integer, x87 and SSE1 instructions, checked against LLVM's encodings).
 
+Breakpoints take conditions (C-like expressions over registers and
+memory: `eax == 3 && u32[esi + 0x10] > 0`); watchpoints (read, write or
+both, on linear ranges) pause after the instruction that made the
+access, with its address, value and PC, and run the console
+instruction by instruction while armed. Step out runs to the caller's
+return address.
+
 Not served yet (Studio greys them out or reports UNIMPLEMENTED):
-watchpoints, conditions and log points, step out, audio,
+log points, audio,
 storage, symbols and modules.
 
 ## The plan

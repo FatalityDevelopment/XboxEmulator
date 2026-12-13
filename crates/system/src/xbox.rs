@@ -183,6 +183,52 @@ impl Xbox {
         self.run_until(cycles, |_| false).map(|_| ())
     }
 
+    /// [`Xbox::run_until`] with watchpoints: the interpreter steps through
+    /// a bus that notes data accesses to `watches` (physical ranges), and
+    /// the run stops after the instruction that made one. Returns whether
+    /// `stop` stopped it, and the access a watch saw.
+    ///
+    /// # Errors
+    ///
+    /// As [`Xbox::run_until`].
+    pub fn run_watching(
+        &mut self,
+        cycles: u64,
+        mut stop: impl FnMut(&Cpu) -> bool,
+        watches: &[crate::watch::Watch],
+    ) -> Result<(bool, Option<crate::watch::Hit>), CpuError> {
+        let end = self.cpu.cycles().saturating_add(cycles);
+        let mut deadline = self.next_deadline();
+        while self.cpu.cycles() < end && !self.powered_off {
+            if self.cpu.cycles() >= deadline {
+                self.fire_events();
+                deadline = self.next_deadline();
+            }
+            if self.cpu.is_halted() && !self.machine.pic.intr() {
+                self.cpu.advance_to(deadline.min(end));
+                continue;
+            }
+            if stop(&self.cpu) {
+                return Ok((true, None));
+            }
+            self.machine.now = self.cpu.cycles();
+            let pc = self.cpu.segment(xbox_cpu::Seg::Cs).base.wrapping_add(self.cpu.eip());
+            let mut bus = crate::watch::Watching { machine: &mut self.machine, watches, hit: None };
+            let stepped = self.cpu.step(&mut bus);
+            let hit = bus.hit.map(|h| crate::watch::Hit { pc, ..h });
+            stepped?;
+            if self.machine.attention {
+                self.machine.attention = false;
+                self.attend();
+                deadline = self.next_deadline();
+            }
+            if hit.is_some() {
+                return Ok((false, hit));
+            }
+        }
+        Ok((false, None))
+    }
+
     /// Like [`Xbox::run`], asking `stop` before each instruction (not while
     /// halted); returns whether it stopped there, before running it. The
     /// interpreter runs everything, so `stop` sees every instruction.
