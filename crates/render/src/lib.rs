@@ -21,6 +21,7 @@
 mod fragment;
 mod front;
 mod graphics;
+mod pipelines;
 mod vertex;
 mod vk;
 

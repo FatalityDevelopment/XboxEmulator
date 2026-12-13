@@ -475,3 +475,15 @@ to the same ones in the same run skips checking and marking them again
 (about 300 pages a draw). Together, the dashboard went from about 30 to
 33 real fps.
 
+### Pipelines build in the background
+
+A driver can take seconds to build one of our big fragment shaders the
+first time it sees it (Halo's opening movie stopped for 20 s on one; its
+cache makes later runs quick). Pipelines are built on a thread of their
+own (`pipelines.rs`): the emulation thread asks whether a draw's pipeline
+is ready (a hash of its fragment key, vertex shader and program) and, when
+it is not, asks for it once and has software draw the draw: the same
+picture, slower, for the frames the build takes. The render thread takes
+the built pipelines in between requests and every 5 ms while idle. A
+pipeline that fails to build is marked broken: its draws stay in software.
+

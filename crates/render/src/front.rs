@@ -20,10 +20,13 @@ use std::{
 
 use xbox_gpu::{ClearJob, RasterJob};
 
+use std::collections::HashSet;
+
 use crate::{
     Error,
-    graphics::{GraphicsRaster, Upload, surface_ranges},
+    graphics::{GraphicsRaster, STATE_WORDS, Upload, surface_ranges},
     merge,
+    pipelines::{Readiness, Ready, VertexKey},
 };
 
 /// Bytes of a page, the unit of uploads.
@@ -43,6 +46,9 @@ enum Request {
     Batch(Vec<Request>),
     Draw(RasterJob, Vec<Upload>, usize),
     Clear(ClearJob, Vec<Upload>, usize),
+    /// Build the pipeline for draws with this state and vertex shader
+    /// (see [`crate::pipelines`]).
+    Build(Vec<u32>, VertexKey),
     /// Finish everything and read these (merged) ranges back.
     Flush(Vec<(u32, u32)>),
     Stats,
@@ -74,6 +80,13 @@ pub(crate) struct Front {
     pending_pages: Vec<u64>,
     /// Draws and clears not sent yet (see [`Request::Batch`]).
     queued: Vec<Request>,
+    /// The pipelines the render thread has built ([`crate::pipelines`]),
+    /// those asked for, the last ready one (most draws use the one before
+    /// theirs) and the last vertex program's hash.
+    ready: Arc<Ready>,
+    requested: HashSet<u64>,
+    last_ready: Option<u64>,
+    last_program: Option<(Arc<Vec<[u32; 4]>>, u64)>,
     /// The last draw's write spans and surfaces, already checked and
     /// pending in this run: a draw to the same ones skips them (most draws
     /// are).
@@ -85,6 +98,7 @@ impl Front {
     /// Starts the render thread with `raster`.
     pub(crate) fn new(raster: GraphicsRaster) -> Self {
         let name = raster.vulkan().name().to_string();
+        let ready = raster.ready();
         let others = raster.vulkan().others().to_vec();
         let (requests, inbox) = sync_channel(QUEUE);
         let (outbox, replies) = sync_channel(4);
@@ -108,7 +122,52 @@ impl Front {
             pending_pages: Vec::new(),
             queued: Vec::new(),
             last_targets: None,
+            ready,
+            requested: HashSet::new(),
+            last_ready: None,
+            last_program: None,
             draws: 0,
+        }
+    }
+
+    /// Whether the renderer has the pipeline for `job`; when it is still
+    /// missing, has it built (once) and says no: software draws it, the
+    /// console goes on (a driver can take seconds over a new shader).
+    fn pipeline_ready(&mut self, job: &RasterJob) -> bool {
+        let state = &job.words[..STATE_WORDS];
+        let vertex = VertexKey::of(!job.attributes.is_empty(), job.program.as_ref());
+        let program = match &vertex {
+            VertexKey::Program(p) => match &self.last_program {
+                Some((last, h)) if Arc::ptr_eq(last, p) => *h,
+                _ => {
+                    let h = crate::pipelines::program_hash(p);
+                    self.last_program = Some((p.clone(), h));
+                    h
+                }
+            },
+            _ => 0,
+        };
+        let kind = match vertex {
+            VertexKey::Screen => 0,
+            VertexKey::Fixed => 1,
+            VertexKey::Program(_) => 2,
+        };
+        let hash = crate::pipelines::pipeline_hash(&crate::fragment::key(state), kind, program);
+        if self.last_ready == Some(hash) {
+            return true;
+        }
+        match self.ready.check(hash) {
+            Readiness::Ready => {
+                self.last_ready = Some(hash);
+                true
+            }
+            Readiness::Broken => false,
+            Readiness::Missing => {
+                if self.requested.insert(hash) {
+                    self.send(Request::Build(state.to_vec(), vertex));
+                }
+                false
+            }
         }
     }
 
@@ -266,6 +325,9 @@ impl Front {
             // Tiles and planes are the compute renderer's.
             return false;
         }
+        if !self.pipeline_ready(&job) {
+            return false;
+        }
         self.track(ram);
         let surfaces = surface_ranges(&job.words);
         let writes = spans(&job.writes);
@@ -420,10 +482,15 @@ fn serve(
     loop {
         let request = match later.pop_front() {
             Some(r) => r,
-            None => {
-                let Ok(r) = inbox.recv() else { return };
-                r
-            }
+            None => loop {
+                // Idle, it still takes in the pipelines built meanwhile:
+                // draws wait for them (in software) without sending any.
+                match inbox.recv_timeout(std::time::Duration::from_millis(5)) {
+                    Ok(r) => break r,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => raster.collect(),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            },
         };
         match request {
             Request::Batch(requests) => later.extend(requests),
@@ -439,6 +506,11 @@ fn serve(
                     && let Err(e) = raster.clear(&job, &uploads, len)
                 {
                     fail(&mut raster, &e);
+                }
+            }
+            Request::Build(state, vertex) => {
+                if !failed.load(Ordering::Acquire) {
+                    raster.request(&state, vertex);
                 }
             }
             Request::Flush(ranges) => {
