@@ -24,6 +24,14 @@ pub(crate) enum Command {
         /// The image to write (must not exist yet).
         out: String,
     },
+    /// Serve the debugger's MCP tools over stdio, as a client of a running
+    /// debug server.
+    Mcp {
+        /// Where the debug server is.
+        attach: Attach,
+        /// Leave out the tools that change the game's state.
+        readonly: bool,
+    },
     /// Measure the CPU's speed.
     Bench {
         /// Millions of instructions to run.
@@ -31,6 +39,15 @@ pub(crate) enum Command {
         /// Run compiled blocks.
         jit: bool,
     },
+}
+
+/// Where `xbox mcp` finds the debug server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Attach {
+    /// At this address.
+    Address(std::net::SocketAddr),
+    /// At the port `xbox run --port-file` wrote here (on loopback).
+    PortFile(String),
 }
 
 /// A debug server's address: `PORT` (on localhost) or `ADDR:PORT`.
@@ -83,6 +100,12 @@ usage:
                     runs the NV2A's push buffer on a thread of its own
                     while the CPU runs on (faster where the host has cores
                     to spare; a few frames may slip a vblank)
+  xbox mcp (--attach [ADDR:]PORT | --port-file p.json) [--readonly]
+                    serve the debugger's MCP tools over stdio, for an AI
+                    assistant, as a client of a running debug server
+                    (`xbox run ... --debug-server`); --readonly leaves out
+                    the tools that change the game (memory, registers,
+                    buttons, cheats)
   xbox mkiso <folder> <game.iso>
                     pack a folder of game files (default.xbe and the rest,
                     as installed to a console's hard disk) into an XISO
@@ -250,6 +273,26 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
                 paths.try_into().map_err(|_| "mkiso needs a folder and an image to write")?;
             Ok(Command::Mkiso { folder, out })
         }
+        "mcp" => {
+            let mut attach = None;
+            let mut readonly = false;
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--attach" => {
+                        let value = args.next().ok_or("--attach needs PORT or ADDR:PORT")?;
+                        attach = Some(Attach::Address(listen_address(&value)?));
+                    }
+                    "--port-file" => {
+                        let value = args.next().ok_or("--port-file needs a file name")?;
+                        attach = Some(Attach::PortFile(value));
+                    }
+                    "--readonly" => readonly = true,
+                    other => return Err(format!("unexpected argument {other}")),
+                }
+            }
+            let attach = attach.ok_or("mcp needs --attach or --port-file")?;
+            Ok(Command::Mcp { attach, readonly })
+        }
         "bench" => {
             let mut millions = 100;
             let mut jit = false;
@@ -275,7 +318,7 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, parse};
+    use super::{Attach, Command, parse};
 
     fn parse_str(s: &str) -> Result<Command, String> {
         parse(s.split_whitespace().map(String::from))
@@ -394,6 +437,18 @@ mod tests {
     #[test]
     fn parses_bench() {
         assert_eq!(parse_str("bench"), Ok(Command::Bench { millions: 100, jit: false }));
+        assert_eq!(
+            parse_str("mcp --attach 7000 --readonly"),
+            Ok(Command::Mcp {
+                attach: Attach::Address(([127, 0, 0, 1], 7000).into()),
+                readonly: true
+            })
+        );
+        assert_eq!(
+            parse_str("mcp --port-file p.json"),
+            Ok(Command::Mcp { attach: Attach::PortFile("p.json".into()), readonly: false })
+        );
+        assert!(parse_str("mcp").is_err());
         assert_eq!(
             parse_str("bench --millions 5 --jit"),
             Ok(Command::Bench { millions: 5, jit: true })

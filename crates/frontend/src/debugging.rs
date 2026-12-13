@@ -1,5 +1,6 @@
 //! `xbox run --debug-server`: the console under a Console Debug Protocol
-//! server, running until the process is stopped.
+//! server, running until the process is stopped; and `xbox mcp`, the MCP
+//! tools as a client of one.
 
 use std::net::SocketAddr;
 
@@ -57,5 +58,36 @@ fn game_on(path: &str) -> Result<Option<GameInfo>, String> {
 pub(crate) fn serve(mut session: Session) -> ! {
     loop {
         session.tick();
+    }
+}
+
+/// `xbox mcp`: serves the MCP tools over stdio until the host closes it.
+pub(crate) fn mcp(attach: &crate::args::Attach, readonly: bool) -> Result<(), String> {
+    let addr = match attach {
+        crate::args::Attach::Address(addr) => addr.to_string(),
+        crate::args::Attach::PortFile(path) => {
+            let text = std::fs::read_to_string(path).map_err(|e| format!("reading {path}: {e}"))?;
+            let port = port_from_json(&text).ok_or_else(|| format!("{path} names no port"))?;
+            format!("127.0.0.1:{port}")
+        }
+    };
+    xbox_mcp::run_stdio(&addr, readonly)
+}
+
+/// The `port` of a port file (the JSON `xbox run --port-file` writes).
+fn port_from_json(text: &str) -> Option<u16> {
+    let rest = &text[text.find("\"port\"")? + 6..];
+    let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn port_files_name_their_port() {
+        let text = xbox_debug_server::port_file(4567);
+        assert_eq!(super::port_from_json(&text), Some(4567));
+        assert_eq!(super::port_from_json("{}"), None);
     }
 }

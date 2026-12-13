@@ -1,0 +1,27 @@
+[package]
+name = "xbox-mcp"
+description = "The Xbox emulator's MCP server: debugger tools for AI assistants, over the Console Debug Protocol"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.88"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xbox-debug-server = { path = "../debug-server" }
+rmcp = { version = "=3.11.0", default-features = false, features = ["server", "macros", "transport-io"] }
+schemars = "1"
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "time", "sync"] }
+tokio-stream = "0.1"
+tonic = "0.14"
+base64 = "0.22"
+
+[dev-dependencies]
+xbox-system = { path = "../system" }
+rmcp = { version = "=3.11.0", default-features = false, features = ["client", "server", "macros", "transport-io"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util"] }
+
+[lints]
+workspace = true
