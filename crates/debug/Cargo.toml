@@ -11,6 +11,7 @@ repository.workspace = true
 regex = "1"
 xbox-cpu = { path = "../cpu" }
 xbox-system = { path = "../system" }
+xbox-xbe = { path = "../xbe" }
 
 [lints]
 workspace = true

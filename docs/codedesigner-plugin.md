@@ -48,6 +48,16 @@ instruction by instruction while armed. Step out runs to the caller's
 return address. Log points (either kind) send a message with
 `{expression}` placeholders filled in and keep running.
 
+Analysis of the program in memory (made when first asked, kept until
+another program loads): Modules (the game's XBE with its sections, the
+kernel), Symbols (the kernel's exports from its export directory, named
+by ordinal; the game's imports, `__imp_Name` at their thunk slots; its
+sections and entry point; the functions a code index finds, `sub_…`),
+call stacks with function names, and comment hints in disassembly
+(branch targets and absolute operands by name and value, the operands
+at EIP worked out from the registers). Trace records instructions run
+(with coverage) or memory accesses to ranges, without pausing.
+
 Not served yet (Studio greys them out or reports UNIMPLEMENTED):
 audio,
 storage, symbols and modules.

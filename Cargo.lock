@@ -2126,6 +2126,7 @@ dependencies = [
  "regex",
  "xbox-cpu",
  "xbox-system",
+ "xbox-xbe",
 ]
 
 [[package]]

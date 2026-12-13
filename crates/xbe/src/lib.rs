@@ -19,6 +19,7 @@
 mod certificate;
 mod error;
 mod header;
+mod kernel;
 mod library;
 mod read;
 mod section;
@@ -27,6 +28,7 @@ mod xbe;
 pub use certificate::{Certificate, region};
 pub use error::XbeError;
 pub use header::{Kind, MAGIC, XBE_BASE};
+pub use kernel::{export_name, is_data_export};
 pub use library::LibraryVersion;
 pub use section::{Section, flags};
 pub use xbe::Xbe;

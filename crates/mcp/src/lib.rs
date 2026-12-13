@@ -38,9 +38,10 @@ use xbox_debug_server::{
         self as cdp, breakpoints_client::BreakpointsClient, cheats_client::CheatsClient,
         code_client::CodeClient, event, execution_client::ExecutionClient,
         input_client::InputClient, media_client::MediaClient, memory_client::MemoryClient,
-        registers_client::RegistersClient, search_client::SearchClient,
-        session_client::SessionClient, snapshots_client::SnapshotsClient,
-        target_client::TargetClient, threads_client::ThreadsClient,
+        modules_client::ModulesClient, registers_client::RegistersClient,
+        search_client::SearchClient, session_client::SessionClient,
+        snapshots_client::SnapshotsClient, symbols_client::SymbolsClient,
+        target_client::TargetClient, threads_client::ThreadsClient, trace_client::TraceClient,
     },
 };
 
@@ -544,6 +545,59 @@ pub struct DiffArgs {
 pub struct SnapshotIdArgs {
     /// The snapshot's id.
     pub id: String,
+}
+
+/// `xbox_symbols`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SymbolsArgs {
+    /// Only names containing this (case ignored); empty for all.
+    pub filter: Option<String>,
+    /// Most symbols (default 100).
+    pub limit: Option<u32>,
+}
+
+/// `xbox_lookup`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct LookupArgs {
+    /// A linear address (`0x...`) or a symbol's name.
+    pub what: String,
+}
+
+/// `xbox_refs_to`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct RefsArgs {
+    /// The linear address (or a symbol's name).
+    pub what: String,
+    /// Where to look (default 0x10000, the game's code).
+    pub address: Option<String>,
+    /// Bytes to look through (default 4 MiB).
+    pub length: Option<String>,
+}
+
+/// `xbox_trace_start`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TraceArgs {
+    /// `access` (the instructions reading or writing the range) or
+    /// `execution` (every instruction run in the range; all when no
+    /// range).
+    pub kind: String,
+    /// Start of the range (linear).
+    pub address: Option<String>,
+    /// Bytes (default 4).
+    pub length: Option<u64>,
+    /// Most records (default 1000).
+    pub limit: Option<u64>,
+}
+
+/// `xbox_trace_stop` and `xbox_trace_records`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TraceIdArgs {
+    /// The trace's id.
+    pub id: String,
+    /// For records: the first to show (default 0).
+    pub offset: Option<u64>,
+    /// For records: how many (default 50).
+    pub limit: Option<u64>,
 }
 
 /// `xbox_add_cheat`.
@@ -1241,6 +1295,193 @@ impl XboxTools {
             return fail(lines.join("\n"));
         }
         ok(format!("cheat {:?} added", args.name))
+    }
+
+    #[tool(description = "Symbols of the program in memory: the kernel's exports, the game's \
+        imports (__imp_Name, the thunk slots), its sections and entry point, and the functions \
+        the code index found (sub_XXXXXXXX). Filter by name.")]
+    async fn xbox_symbols(&self, Parameters(args): Parameters<SymbolsArgs>) -> ToolResult {
+        let request = cdp::ListSymbolsRequest {
+            filter: args.filter.unwrap_or_default(),
+            limit: args.limit.unwrap_or(100),
+        };
+        let symbols = tri!(self, SymbolsClient::new(self.channel.clone()).list(request).await)
+            .into_inner()
+            .symbols;
+        if symbols.is_empty() {
+            return ok("no symbols");
+        }
+        let lines: Vec<String> = symbols
+            .iter()
+            .map(|s| {
+                let kind = cdp::SymbolKind::try_from(s.kind)
+                    .map_or("?", |k| k.as_str_name())
+                    .trim_start_matches("SYMBOL_KIND_")
+                    .to_ascii_lowercase();
+                let at = s.address.as_ref().map_or(0, |a| a.address);
+                format!("{at:08x} {} ({kind}, {} bytes, {})", s.name, s.size, s.source)
+            })
+            .collect();
+        ok(lines.join("\n"))
+    }
+
+    #[tool(description = "What is at an address (the symbol there, or the function or section \
+        holding it, with the offset), or where a name is.")]
+    async fn xbox_lookup(&self, Parameters(args): Parameters<LookupArgs>) -> ToolResult {
+        use cdp::lookup_symbol_request::Key;
+        let key = match text::address(&args.what) {
+            Ok(a) => Key::Address(cdp::Address { space: CPU.into(), address: u64::from(a) }),
+            Err(_) => Key::Name(args.what.clone()),
+        };
+        let request = cdp::LookupSymbolRequest { key: Some(key) };
+        let reply =
+            tri!(self, SymbolsClient::new(self.channel.clone()).lookup(request).await).into_inner();
+        match reply.symbol {
+            Some(s) => {
+                let at = s.address.as_ref().map_or(0, |a| a.address);
+                let offset = text::address(&args.what)
+                    .ok()
+                    .map(|a| u64::from(a).saturating_sub(at))
+                    .filter(|&o| o > 0)
+                    .map(|o| format!("+{o:#x}"))
+                    .unwrap_or_default();
+                ok(format!("{}{offset} ({at:08x}, {} bytes, {})", s.name, s.size, s.source))
+            }
+            None => ok(format!("nothing known at {}", args.what)),
+        }
+    }
+
+    #[tool(description = "The images loaded (the game's XBE, the kernel) and their sections.")]
+    async fn xbox_modules(&self) -> ToolResult {
+        let request = cdp::ListModulesRequest { cpu: CPU.into() };
+        let modules = tri!(self, ModulesClient::new(self.channel.clone()).list(request).await)
+            .into_inner()
+            .modules;
+        let mut lines = Vec::new();
+        for m in &modules {
+            lines.push(m.name.clone());
+            for s in &m.sections {
+                let r = s.range.clone().unwrap_or_default();
+                lines.push(format!(
+                    "  {:10} {:08x}-{:08x}",
+                    s.name,
+                    r.address,
+                    r.address + r.length
+                ));
+            }
+        }
+        ok(if lines.is_empty() { "no modules yet".into() } else { lines.join("\n") })
+    }
+
+    #[tool(description = "Instructions that refer to an address: calls and jumps to it, and \
+        instructions with it as an operand (loads, stores, pointers). Give an address or a \
+        symbol's name.")]
+    async fn xbox_refs_to(&self, Parameters(args): Parameters<RefsArgs>) -> ToolResult {
+        let target = match text::address(&args.what) {
+            Ok(a) => a,
+            Err(_) => {
+                let request = cdp::LookupSymbolRequest {
+                    key: Some(cdp::lookup_symbol_request::Key::Name(args.what.clone())),
+                };
+                let reply =
+                    tri!(self, SymbolsClient::new(self.channel.clone()).lookup(request).await)
+                        .into_inner();
+                match reply.symbol.and_then(|s| s.address) {
+                    Some(a) => a.address as u32,
+                    None => return fail(format!("no symbol {:?}", args.what)),
+                }
+            }
+        };
+        let number = |text: Option<&String>, default| text.map_or(Ok(default), |t| text::number(t));
+        let request = cdp::CodeSearchRequest {
+            cpu: CPU.into(),
+            range: Some(cdp::AddressRange {
+                space: CPU.into(),
+                address: tri!(self, number(args.address.as_ref(), 0x1_0000)),
+                length: tri!(self, number(args.length.as_ref(), 4 << 20)),
+            }),
+            pattern: format!(r"0x{target:x}\b"),
+            regex: true,
+            targets: vec![cdp::AddressRange {
+                space: CPU.into(),
+                address: u64::from(target),
+                length: 1,
+            }],
+            limit: 200,
+        };
+        let reply =
+            tri!(self, CodeClient::new(self.channel.clone()).search(request).await).into_inner();
+        if reply.addresses.is_empty() {
+            return ok(format!("nothing refers to {target:08x} there"));
+        }
+        let mut lines: Vec<String> = reply.addresses.iter().map(|a| format!("{a:08x}")).collect();
+        if reply.truncated {
+            lines.push("(more)".into());
+        }
+        ok(lines.join("\n"))
+    }
+
+    #[tool(description = "Start a trace, recorded without pausing: `access` records each \
+        instruction that reads or writes a range (what touches this value?); `execution` \
+        records each instruction run in a range, with coverage. The console runs instruction by \
+        instruction meanwhile: stop it when done. Returns its id.")]
+    async fn xbox_trace_start(&self, Parameters(args): Parameters<TraceArgs>) -> ToolResult {
+        let kind = match args.kind.as_str() {
+            "access" => cdp::TraceKind::Access,
+            "execution" => cdp::TraceKind::Execution,
+            other => return fail(format!("kind is access or execution, not `{other}`")),
+        };
+        let ranges = match &args.address {
+            Some(a) => vec![cdp::AddressRange {
+                space: CPU.into(),
+                address: u64::from(tri!(self, text::address(a))),
+                length: args.length.unwrap_or(4),
+            }],
+            None => Vec::new(),
+        };
+        let request = cdp::StartTraceRequest {
+            kind: kind.into(),
+            cpus: Vec::new(),
+            ranges,
+            limit: args.limit.unwrap_or(1000),
+        };
+        let reply =
+            tri!(self, TraceClient::new(self.channel.clone()).start(request).await).into_inner();
+        ok(format!("trace {} started", reply.id))
+    }
+
+    #[tool(description = "Stop a trace; says how many records it kept.")]
+    async fn xbox_trace_stop(&self, Parameters(args): Parameters<TraceIdArgs>) -> ToolResult {
+        let request = cdp::StopTraceRequest { id: args.id.clone() };
+        let reply =
+            tri!(self, TraceClient::new(self.channel.clone()).stop(request).await).into_inner();
+        ok(format!("trace {} stopped: {} records", args.id, reply.records))
+    }
+
+    #[tool(description = "A trace's records: each instruction (and for access traces the \
+        address, value and whether it wrote).")]
+    async fn xbox_trace_records(&self, Parameters(args): Parameters<TraceIdArgs>) -> ToolResult {
+        let request = cdp::TraceRecordsRequest {
+            id: args.id,
+            offset: args.offset.unwrap_or(0),
+            limit: args.limit.unwrap_or(50),
+        };
+        let mut stream =
+            tri!(self, TraceClient::new(self.channel.clone()).records(request).await).into_inner();
+        let mut lines = Vec::new();
+        while let Some(record) = stream.next().await {
+            let r = tri!(self, record);
+            let access = r.access.map_or_else(String::new, |a| {
+                format!(
+                    "  {} {:08x} = {:x}",
+                    if a.write { "write" } else { "read" },
+                    a.address.map_or(0, |x| x.address),
+                    a.value.and_then(|v| v.u64).unwrap_or_default()
+                )
+            });
+            lines.push(format!("#{} frame {} pc {:08x}{access}", r.index, r.frame, r.pc));
+        }
+        ok(if lines.is_empty() { "no records".into() } else { lines.join("\n") })
     }
 
     #[tool(description = "The cheats: id, whether on, and the code.")]
