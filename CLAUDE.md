@@ -50,7 +50,10 @@ An original Xbox emulator written in Rust. The crates (see
   notifiers, idle-voice traps once per 0.67 ms audio frame, FEMEMDATA),
   the interrupt status and enable; the AC-link and codec come up at once.
   Playing voices, the GP/EP DSPs and sound to come.
-- `crates/usb` — `xbox-usb`: two OHCI controllers and the XID gamepad.
+- `crates/usb` ✱ — `xbox-usb`: the two OHCI host controllers (USB0 with
+  the console's 4-port hub on root port 1, the controller ports on its
+  ports 3, 4, 1, 2), the controller's hub and the XID gamepad ("Duke").
+  `--window` maps the keyboard to controller 1.
 - `crates/nic` — `xbox-nic`: the nForce Ethernet controller.
 - `crates/hv` ✱ — `xbox-hv`: the hypervisor backend's host side: the
   Windows Hypervisor Platform (a partition, guest memory, the processor's

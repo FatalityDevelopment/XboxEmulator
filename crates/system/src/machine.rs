@@ -22,6 +22,7 @@ use xbox_apu::ac97::{ACI_SIZE, Aci};
 use xbox_apu::{APU_SIZE, Apu};
 use xbox_cpu::Bus;
 use xbox_gpu::{Nv2a, REGISTERS_SIZE};
+use xbox_usb::{OHCI_SIZE, Ohci, PLAYER_PORTS, PadState};
 
 use crate::atapi::{Atapi, Medium};
 use crate::disk::Disk;
@@ -54,6 +55,10 @@ pub const NV2A_BASE: u32 = 0xFD00_0000;
 pub const APU_BASE: u32 = 0xFE80_0000;
 /// The AC'97 controller's registers.
 pub const ACI_BASE: u32 = 0xFEC0_0000;
+/// The USB host controllers' registers (USB0, USB1).
+pub(crate) const USB_BASES: [u32; 2] = [0xFED0_0000, 0xFED0_8000];
+/// The USB controllers' interrupt inputs.
+const USB_IRQS: [u8; 2] = [crate::irq::USB0, crate::irq::USB1];
 
 /// Accesses to things that are not modelled yet.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,6 +84,10 @@ pub struct Machine {
     pub apu: Apu,
     /// The AC'97 controller.
     pub aci: Aci,
+    /// The USB host controllers: USB0 (the controller ports) and USB1.
+    pub usb: [Ohci; 2],
+    /// When the next USB frame (a millisecond) is due, in CPU cycles.
+    pub(crate) next_usb_frame: u64,
     /// The interrupt controllers.
     pub pic: Pic,
     /// The interval timer.
@@ -140,6 +149,8 @@ impl Machine {
             nv2a_base: NV2A_BASE,
             apu: Apu::new(),
             aci: Aci::new(),
+            usb: [Ohci::usb0(), Ohci::usb1()],
+            next_usb_frame: crate::xbox::USB_FRAME_CYCLES,
             mcpx,
             pic: Pic::default(),
             pit: Pit::default(),
@@ -348,7 +359,9 @@ impl Machine {
         let gpu = addr.wrapping_sub(self.nv2a_base) < REGISTERS_SIZE;
         let apu = addr.wrapping_sub(APU_BASE) < APU_SIZE;
         let aci = addr.wrapping_sub(ACI_BASE) < ACI_SIZE;
-        (in_aperture || gpu || apu || aci || addr >= FLASH_BASE).then(|| self.slow_read8(addr))
+        let usb = Self::usb_at(addr).is_some();
+        (in_aperture || gpu || apu || aci || usb || addr >= FLASH_BASE)
+            .then(|| self.slow_read8(addr))
     }
 
     /// Writes a byte for a debugger: RAM and the aperture only (flash is
@@ -372,6 +385,46 @@ impl Machine {
     pub(crate) fn apu_frame(&mut self) {
         self.apu.frame(&mut self.ram);
         self.update_apu_irq();
+    }
+
+    /// Runs a USB frame on both controllers.
+    pub(crate) fn usb_frame(&mut self) {
+        for usb in &mut self.usb {
+            usb.frame(&mut self.ram);
+        }
+        self.update_usb_irqs();
+    }
+
+    /// Drives IRQ 1 and 9 from the USB controllers' interrupt lines.
+    fn update_usb_irqs(&mut self) {
+        for (usb, irq) in self.usb.iter().zip(USB_IRQS) {
+            self.pic.set_irq(irq, usb.irq());
+        }
+    }
+
+    /// The USB controller whose registers `addr` is in, and the offset.
+    fn usb_at(addr: u32) -> Option<(usize, u32)> {
+        USB_BASES
+            .iter()
+            .position(|&b| addr.wrapping_sub(b) < OHCI_SIZE)
+            .map(|i| (i, addr - USB_BASES[i]))
+    }
+
+    /// Plugs a controller into controller port `player` (1–4).
+    pub fn plug_pad(&mut self, player: usize) {
+        if let Some(&port) = PLAYER_PORTS.get(player.wrapping_sub(1)) {
+            if !self.usb[0].has_pad(port) {
+                self.usb[0].plug_pad(port);
+                self.update_usb_irqs();
+            }
+        }
+    }
+
+    /// What the player on controller port `player` (1–4) holds.
+    pub fn set_pad(&mut self, player: usize, state: PadState) {
+        if let Some(&port) = PLAYER_PORTS.get(player.wrapping_sub(1)) {
+            self.usb[0].set_pad(port, state);
+        }
     }
 
     /// Drives IRQ 5 from the APU's interrupt line.
@@ -466,6 +519,9 @@ impl Machine {
         if aci < ACI_SIZE {
             return self.aci.read8(aci);
         }
+        if let Some((i, o)) = Self::usb_at(addr) {
+            return (self.usb[i].read32(o) >> (8 * (o & 3))) as u8;
+        }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
             let at = (addr - APERTURE_BASE) as usize % self.ram.len();
             self.settle(at as u32, 1);
@@ -501,6 +557,12 @@ impl Machine {
         let aci = addr.wrapping_sub(ACI_BASE);
         if aci < ACI_SIZE {
             return self.aci.write8(aci, v);
+        }
+        if let Some((i, o)) = Self::usb_at(addr) {
+            // The byte in its place, the others 0: right for the registers
+            // written a bit at a time (write 1 to set or clear).
+            self.usb[i].write32(o, u32::from(v) << (8 * (o & 3)));
+            return self.update_usb_irqs();
         }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
             let at = (addr - APERTURE_BASE) as usize % self.ram.len();
@@ -663,6 +725,10 @@ impl Bus for Machine {
                 None if addr.wrapping_sub(ACI_BASE) < ACI_SIZE && addr & 3 == 0 => {
                     self.aci.read32(addr - ACI_BASE)
                 }
+                None if addr & 3 == 0 && Self::usb_at(addr).is_some() => {
+                    let (i, o) = Self::usb_at(addr).expect("checked");
+                    self.usb[i].read32(o)
+                }
                 None => u32::from_le_bytes(std::array::from_fn(|i| {
                     self.slow_read8(addr.wrapping_add(i as u32))
                 })),
@@ -702,6 +768,10 @@ impl Bus for Machine {
                 }
                 if addr.wrapping_sub(ACI_BASE) < ACI_SIZE && addr & 3 == 0 {
                     return self.aci.write32(addr - ACI_BASE, value);
+                }
+                if let Some((i, o)) = Self::usb_at(addr).filter(|_| addr & 3 == 0) {
+                    self.usb[i].write32(o, value);
+                    return self.update_usb_irqs();
                 }
                 for (i, b) in value.to_le_bytes().into_iter().enumerate() {
                     self.write8(addr.wrapping_add(i as u32), b);
@@ -812,6 +882,11 @@ impl Machine {
             self.aci.save(w);
         });
         w.section("nv2a", |w| self.gpu.with(|g| g.save(w)));
+        w.section("usb", |w| {
+            self.next_usb_frame.save(w);
+            self.usb[0].save(w);
+            self.usb[1].save(w);
+        });
     }
 
     pub(crate) fn load_state(
@@ -850,7 +925,20 @@ impl Machine {
             self.apu.load(r)?;
             self.aci.load(r)
         })?;
-        r.section("nv2a", |r| self.gpu.get().load(r))
+        r.section("nv2a", |r| self.gpu.get().load(r))?;
+        // States from before USB have none: the controllers start afresh.
+        if r.remaining() == 0 {
+            self.usb = [Ohci::usb0(), Ohci::usb1()];
+            self.next_usb_frame = 0;
+            return Ok(());
+        }
+        r.section("usb", |r| {
+            self.next_usb_frame.load(r)?;
+            self.usb[0].load(r)?;
+            self.usb[1].load(r)
+        })?;
+        self.update_usb_irqs();
+        Ok(())
     }
 }
 

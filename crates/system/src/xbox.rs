@@ -27,6 +27,10 @@ pub mod irq {
     pub const GPU: u8 = 3;
     /// The APU.
     pub const APU: u8 = 5;
+    /// USB0 (the controller ports).
+    pub const USB0: u8 = 1;
+    /// USB1.
+    pub const USB1: u8 = 9;
 }
 
 /// CPU cycles to PIT ticks.
@@ -65,6 +69,8 @@ pub const FRAME_CYCLES: u64 = CPU_HZ / 60;
 const VBLANK_CYCLES: u64 = FRAME_CYCLES;
 /// The APU's audio frame.
 const APU_FRAME_CYCLES: u64 = xbox_apu::FRAME_CYCLES;
+/// A USB frame: a millisecond.
+pub(crate) const USB_FRAME_CYCLES: u64 = CPU_HZ / 1000;
 
 impl Xbox {
     /// A console in its reset state.
@@ -114,7 +120,7 @@ impl Xbox {
     /// The next device deadline, in CPU cycles.
     pub(crate) fn next_deadline(&self) -> u64 {
         let timer = self.machine.pit.next_irq0(self.timer_seen).map_or(u64::MAX, from_pit);
-        timer.min(self.next_vblank).min(self.next_apu_frame)
+        timer.min(self.next_vblank).min(self.next_apu_frame).min(self.machine.next_usb_frame)
     }
 
     /// Fires the device events that are due. Missed timer periods collapse
@@ -136,6 +142,12 @@ impl Xbox {
             self.machine.apu_frame();
             self.next_apu_frame +=
                 APU_FRAME_CYCLES * ((cycles - self.next_apu_frame) / APU_FRAME_CYCLES + 1);
+        }
+        let usb = self.machine.next_usb_frame;
+        if cycles >= usb {
+            self.machine.usb_frame();
+            self.machine.next_usb_frame =
+                usb + USB_FRAME_CYCLES * ((cycles - usb) / USB_FRAME_CYCLES + 1);
         }
         // The PTIMER alarm is checked at event granularity.
         if !self.machine.gpu.away() {
