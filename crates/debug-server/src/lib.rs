@@ -23,7 +23,7 @@ pub mod proto {
     tonic::include_proto!("consoledbg.v1");
 }
 
-pub use server::{MAX_MESSAGE_BYTES, Machine, Server};
+pub use server::{GameInfo, MAX_MESSAGE_BYTES, Machine, Server};
 pub use session::Session;
 
 /// The port file a debugger reads to find the server: its port, the

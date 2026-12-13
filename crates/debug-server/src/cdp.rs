@@ -262,7 +262,16 @@ fn describe(m: &Machine) -> cdp::TargetDescription {
             manufacturer: "Microsoft".into(),
             variant: if ram > 64 << 20 { "development kit" } else { "retail" }.into(),
         }),
-        game: m.disc.as_ref().map(|path| cdp::Game { path: path.clone(), ..cdp::Game::default() }),
+        game: m.disc.as_ref().map(|path| {
+            let info = m.game.clone().unwrap_or_default();
+            cdp::Game {
+                path: path.clone(),
+                title: info.title,
+                serial: info.serial,
+                region: info.region,
+                ..cdp::Game::default()
+            }
+        }),
         cpus: vec![cdp::Cpu {
             id: CPU.into(),
             name: "Pentium III".into(),
