@@ -12,6 +12,7 @@
 //! do too.
 
 mod cdp;
+mod input;
 mod server;
 mod session;
 mod states;

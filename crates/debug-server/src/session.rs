@@ -52,5 +52,6 @@ impl Session {
             FRAME_CYCLES
         };
         m.debugger.run(&mut m.xbox, slice);
+        crate::input::release_due(m);
     }
 }
