@@ -1,0 +1,15 @@
+[package]
+name = "xbox-cds"
+description = "Code Designer Script (CDS) for the Xbox: the patch language with x86 instructions, compiled to raw cheat codes and patch bytes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+xbox-cpu = { path = "../cpu" }
+serde_json = "1"
+
+[lints]
+workspace = true

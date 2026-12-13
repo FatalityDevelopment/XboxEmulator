@@ -34,6 +34,9 @@ fn main() -> ExitCode {
         Command::Run(o) => run::run(&o),
         Command::Mkiso { folder, out } => mkiso(&folder, &out),
         Command::Mcp { attach, readonly } => debugging::mcp(&attach, readonly),
+        Command::Cds { compile, path, json, labels } => {
+            cds(compile, &path, json, labels.as_deref())
+        }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -167,4 +170,50 @@ fn print_xbe(xbe: &Xbe) {
             println!("  {:<8} {}.{}.{}{debug}", l.name, l.major, l.minor, l.build);
         }
     }
+}
+
+/// `xbox cds`: compiles a script, printing its diagnostics (and codes).
+fn cds(compile: bool, path: &str, json: bool, labels: Option<&str>) -> Result<(), String> {
+    let labels =
+        labels.map(|dir| xbox_cds::load_labels(std::path::Path::new(dir))).unwrap_or_default();
+    let compiled = if path == "-" {
+        // An editor's unsaved text: includes are relative to the working folder.
+        use std::io::Read;
+        let mut source = String::new();
+        std::io::stdin()
+            .read_to_string(&mut source)
+            .map_err(|e| format!("reading standard input: {e}"))?;
+        let options = xbox_cds::Options { base_dir: std::env::current_dir().ok(), labels };
+        xbox_cds::compile(&source, &options)
+    } else {
+        xbox_cds::compile_file(std::path::Path::new(path), labels)
+            .map_err(|e| format!("{path}: {e}"))?
+    };
+    if json {
+        let mut value = compiled.to_json();
+        if !compile {
+            for key in ["codes", "words", "sidecars"] {
+                if let Some(object) = value.as_object_mut() {
+                    object.remove(key);
+                }
+            }
+        }
+        println!("{value}");
+    } else {
+        for d in &compiled.diagnostics {
+            let severity = match d.severity {
+                xbox_cds::Severity::Error => "error",
+                xbox_cds::Severity::Warning => "warning",
+            };
+            let code = d.code.as_deref().map(|c| format!(" {c}")).unwrap_or_default();
+            eprintln!("{path}:{}:{}: {severity}{code}: {}", d.line, d.column, d.message);
+        }
+        if compile {
+            print!("{}", compiled.code_text());
+        }
+    }
+    if compiled.has_errors() {
+        return Err(format!("{path} has errors"));
+    }
+    Ok(())
 }

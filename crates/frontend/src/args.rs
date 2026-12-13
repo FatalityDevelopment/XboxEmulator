@@ -32,6 +32,18 @@ pub(crate) enum Command {
         /// Leave out the tools that change the game's state.
         readonly: bool,
     },
+    /// Compile a Code Designer Script: `check` reports its diagnostics,
+    /// `compile` also prints its raw codes.
+    Cds {
+        /// `compile` rather than `check`.
+        compile: bool,
+        /// The script, or `-` for standard input.
+        path: String,
+        /// Print the result as JSON (for Code Designer Studio).
+        json: bool,
+        /// A folder of Studio label sets the script's `:refs` may name.
+        labels: Option<String>,
+    },
     /// Measure the CPU's speed.
     Bench {
         /// Millions of instructions to run.
@@ -106,6 +118,10 @@ usage:
                     (`xbox run ... --debug-server`); --readonly leaves out
                     the tools that change the game (memory, registers,
                     buttons, cheats)
+  xbox cds check|compile <file | -> [--json] [--labels <dir>]
+                    compile a Code Designer Script (x86 patches): check
+                    reports its errors, compile prints its raw cheat codes
+                    (xbox-raw); --json as Code Designer Studio reads it
   xbox mkiso <folder> <game.iso>
                     pack a folder of game files (default.xbe and the rest,
                     as installed to a console's hard disk) into an XISO
@@ -293,6 +309,26 @@ pub(crate) fn parse(mut args: impl Iterator<Item = String>) -> Result<Command, S
             let attach = attach.ok_or("mcp needs --attach or --port-file")?;
             Ok(Command::Mcp { attach, readonly })
         }
+        "cds" => {
+            let usage = "usage: xbox cds check|compile <file | -> [--json] [--labels <dir>]";
+            let compile = match args.next().as_deref() {
+                Some("check") => false,
+                Some("compile") => true,
+                _ => return Err(usage.into()),
+            };
+            let (mut path, mut json, mut labels) = (None, false, None);
+            while let Some(arg) = args.next() {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    "--labels" => labels = Some(args.next().ok_or("--labels needs a folder")?),
+                    flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
+                    _ if path.is_some() => return Err(format!("unexpected argument {arg}")),
+                    _ => path = Some(arg),
+                }
+            }
+            let path = path.ok_or(usage)?;
+            Ok(Command::Cds { compile, path, json, labels })
+        }
         "bench" => {
             let mut millions = 100;
             let mut jit = false;
@@ -449,6 +485,16 @@ mod tests {
             Ok(Command::Mcp { attach: Attach::PortFile("p.json".into()), readonly: false })
         );
         assert!(parse_str("mcp").is_err());
+        assert_eq!(
+            parse_str("cds compile - --json --labels l"),
+            Ok(Command::Cds {
+                compile: true,
+                path: "-".into(),
+                json: true,
+                labels: Some("l".into())
+            })
+        );
+        assert!(parse_str("cds build x.cds").is_err());
         assert_eq!(
             parse_str("bench --millions 5 --jit"),
             Ok(Command::Bench { millions: 5, jit: true })

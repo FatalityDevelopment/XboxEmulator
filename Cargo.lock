@@ -2086,6 +2086,7 @@ name = "xbox"
 version = "0.1.0"
 dependencies = [
  "minifb",
+ "xbox-cds",
  "xbox-cpu",
  "xbox-debug-server",
  "xbox-disc",
@@ -2100,6 +2101,14 @@ name = "xbox-apu"
 version = "0.1.0"
 dependencies = [
  "xbox-state",
+]
+
+[[package]]
+name = "xbox-cds"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "xbox-cpu",
 ]
 
 [[package]]
