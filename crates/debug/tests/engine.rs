@@ -228,6 +228,7 @@ fn point(kind: PointKind, address: u32, length: u32, condition: &str) -> PointSp
         temporary: false,
         hit_target: 0,
         condition: condition.into(),
+        log: None,
         label: String::new(),
     }
 }
@@ -274,4 +275,31 @@ fn conditions_pick_the_hit() {
         d.set_point(point(PointKind::Execute, 0, 1, "value == 1")).is_err(),
         "watchpoints only"
     );
+}
+
+#[test]
+fn log_points_log_and_run_on() {
+    let mut x = storing();
+    let mut d = Debugger::new();
+    let spec = PointSpec {
+        log: Some("ax={eax & 0xFFFF}".into()),
+        ..point(PointKind::Write, 0x500, 2, "")
+    };
+    let w = d.set_point(spec).unwrap();
+    d.run(&mut x, 200);
+    assert!(d.paused().is_none(), "log points do not stop");
+    let logs: Vec<String> = d
+        .take_events()
+        .into_iter()
+        .filter_map(|e| match e {
+            xbox_debug::Event::Logged { id, message, access, .. } if id == w.id => {
+                assert!(access.is_some());
+                Some(message)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(logs.len() > 2, "{logs:?}");
+    assert_eq!(&logs[..2], ["ax=0x1", "ax=0x2"]);
+    assert_eq!(d.breakpoints()[0].hits, logs.len() as u64);
 }

@@ -45,10 +45,11 @@ memory: `eax == 3 && u32[esi + 0x10] > 0`); watchpoints (read, write or
 both, on linear ranges) pause after the instruction that made the
 access, with its address, value and PC, and run the console
 instruction by instruction while armed. Step out runs to the caller's
-return address.
+return address. Log points (either kind) send a message with
+`{expression}` placeholders filled in and keep running.
 
 Not served yet (Studio greys them out or reports UNIMPLEMENTED):
-log points, audio,
+audio,
 storage, symbols and modules.
 
 ## The plan

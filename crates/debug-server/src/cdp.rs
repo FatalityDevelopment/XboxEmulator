@@ -54,10 +54,11 @@ const SERVICES: [&str; 14] = [
 ];
 
 /// Optional features implemented (the protocol's capability names).
-const CAPABILITIES: [&str; 23] = [
+const CAPABILITIES: [&str; 24] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.condition",
+    "breakpoints.log",
     "execution.step-over",
     "execution.step-out",
     "execution.run-to",
@@ -152,18 +153,22 @@ fn pause_info(pause: &Pause) -> cdp::PauseInfo {
         cpu: CPU.into(),
         pcs: [(CPU.to_string(), u64::from(pause.pc))].into(),
         breakpoint_id: pause.breakpoint,
-        access: pause.access.map(|a| cdp::MemoryAccess {
-            address: Some(cdp::Address { space: CPU.into(), address: u64::from(a.address) }),
-            length: u32::from(a.size),
-            write: a.write,
-            value: Some(cdp::Value {
-                bytes: a.value.to_le_bytes()[..usize::from(a.size)].to_vec(),
-                u64: Some(u64::from(a.value)),
-            }),
-            cpu: CPU.into(),
-            pc: u64::from(a.pc),
-        }),
+        access: pause.access.as_ref().map(memory_access),
         message: pause.message.clone(),
+    }
+}
+
+fn memory_access(a: &debug::Access) -> cdp::MemoryAccess {
+    cdp::MemoryAccess {
+        address: Some(cdp::Address { space: CPU.into(), address: u64::from(a.address) }),
+        length: u32::from(a.size),
+        write: a.write,
+        value: Some(cdp::Value {
+            bytes: a.value.to_le_bytes()[..usize::from(a.size)].to_vec(),
+            u64: Some(u64::from(a.value)),
+        }),
+        cpu: CPU.into(),
+        pc: u64::from(a.pc),
     }
 }
 
@@ -172,6 +177,15 @@ pub(crate) fn event_kind(e: &Event) -> event::Kind {
     match e {
         Event::Paused(pause) => event::Kind::Paused(pause_info(pause)),
         Event::Resumed => event::Kind::Resumed(cdp::Resumed {}),
+        Event::Logged { id, pc, message, access } => {
+            event::Kind::BreakpointLogged(cdp::BreakpointLogged {
+                breakpoint_id: *id,
+                cpu: CPU.into(),
+                pc: u64::from(*pc),
+                message: message.clone(),
+                access: access.as_ref().map(memory_access),
+            })
+        }
     }
 }
 
@@ -189,13 +203,18 @@ fn breakpoint(b: &debug::Breakpoint) -> cdp::Breakpoint {
         address: Some(cdp::Address { space: CPU.into(), address: u64::from(b.address) }),
         length: b.length.into(),
         condition: b.condition.clone(),
-        action: cdp::BreakpointAction::Pause.into(),
+        action: if b.log.is_some() {
+            cdp::BreakpointAction::Log
+        } else {
+            cdp::BreakpointAction::Pause
+        }
+        .into(),
+        log_format: b.log.clone().unwrap_or_default(),
         enabled: b.enabled,
         temporary: b.temporary,
         hits: b.hits,
         hit_target: b.hit_target,
         label: b.label.clone(),
-        ..cdp::Breakpoint::default()
     }
 }
 
@@ -558,9 +577,7 @@ impl Breakpoints for Cdp {
             cdp::BreakpointKind::Write => debug::PointKind::Write,
             cdp::BreakpointKind::Access => debug::PointKind::Access,
         };
-        if b.action() == cdp::BreakpointAction::Log {
-            return Err(Status::unimplemented("log points"));
-        }
+        let log = (b.action() == cdp::BreakpointAction::Log).then(|| b.log_format.clone());
         let at = b.address.clone().ok_or_else(|| Status::invalid_argument("no address"))?;
         if !at.space.is_empty() && at.space != CPU {
             return Err(Status::invalid_argument(
@@ -574,6 +591,7 @@ impl Breakpoints for Cdp {
             temporary: b.temporary,
             hit_target: b.hit_target,
             condition: b.condition,
+            log,
             label: b.label,
         };
         let set = self

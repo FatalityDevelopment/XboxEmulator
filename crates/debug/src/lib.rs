@@ -106,6 +106,18 @@ pub enum Event {
     Paused(Pause),
     /// The console resumed.
     Resumed,
+    /// A log point was hit: the pause that did not happen.
+    Logged {
+        /// The breakpoint.
+        id: u64,
+        /// Where the CPU was (the instruction about to run for a
+        /// breakpoint, the one that made the access for a watchpoint).
+        pc: u32,
+        /// The formatted message.
+        message: String,
+        /// The access, for a watchpoint.
+        access: Option<Access>,
+    },
 }
 
 /// A breakpoint (execute) or watchpoint (read, write, access).
@@ -121,6 +133,9 @@ pub struct Breakpoint {
     pub length: u32,
     /// Stop only when this expression is true (empty: always).
     pub condition: String,
+    /// A log point's message (`{expression}` placeholders): it logs and
+    /// keeps running instead of stopping.
+    pub log: Option<String>,
     /// Whether it is armed.
     pub enabled: bool,
     /// Removed after its first stop.
@@ -221,8 +236,47 @@ pub struct PointSpec {
     pub hit_target: u64,
     /// Stop only when true (empty: always).
     pub condition: String,
+    /// Log this message and keep running instead of stopping.
+    pub log: Option<String>,
     /// A name for lists.
     pub label: String,
+}
+
+/// A log point's message: each `{expression}` replaced by its value in
+/// hex (`{?}` when it cannot be read); an empty format says what was hit.
+fn format_log(format: &str, env: &mut Env<'_>) -> String {
+    if format.is_empty() {
+        return match env.access {
+            None => format!("hit at 0x{:08X}", pc(env.x)),
+            Some(a) => format!(
+                "{} of {} bytes at 0x{:08X} = 0x{:X} by 0x{:08X}",
+                if a.write { "write" } else { "read" },
+                a.size,
+                a.address,
+                a.value,
+                a.pc
+            ),
+        };
+    }
+    let mut out = String::with_capacity(format.len());
+    let mut rest = format;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let Some(close) = rest[open..].find('}') else {
+            rest = &rest[open..];
+            break;
+        };
+        let text = &rest[open + 1..open + close];
+        match expr::Expr::parse(text).map(|e| e.eval(env)) {
+            Ok(Ok(v)) if v < 0 => out.push_str(&format!("-0x{:X}", v.unsigned_abs())),
+            Ok(Ok(v)) => out.push_str(&format!("0x{v:X}")),
+            Ok(Err(_)) => out.push_str("{?}"),
+            Err(_) => out.push_str(&rest[open..=open + close]),
+        }
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Physical pages a linear range is on, as watches for `id`.
@@ -407,6 +461,11 @@ impl Debugger {
         for id in ids {
             match self.condition_holds(x, id, None) {
                 Ok(false) => {}
+                Ok(true) if self.log_of(id).is_some() => {
+                    if self.count_hit(id).is_some() {
+                        self.log(x, id, at, None);
+                    }
+                }
                 Ok(true) => {
                     if let Some(temporary) = self.count_hit(id) {
                         stop = Some((id, temporary));
@@ -447,6 +506,10 @@ impl Debugger {
             }
         }
         let Some(temporary) = self.count_hit(hit.id) else { return };
+        if self.log_of(hit.id).is_some() {
+            self.log(x, hit.id, hit.pc, Some(access));
+            return;
+        }
         if temporary {
             self.remove_breakpoint(hit.id);
         }
@@ -457,6 +520,18 @@ impl Debugger {
         if let Some(Event::Paused(p)) = self.events.last_mut() {
             p.access = Some(access);
         }
+    }
+
+    /// A log point's format, if breakpoint `id` is one.
+    fn log_of(&self, id: u64) -> Option<&str> {
+        self.breakpoints.iter().find(|b| b.id == id)?.log.as_deref()
+    }
+
+    /// Logs breakpoint `id`'s message.
+    fn log(&mut self, x: &mut Xbox, id: u64, at: u32, access: Option<Access>) {
+        let format = self.log_of(id).unwrap_or_default().to_owned();
+        let message = format_log(&format, &mut Env { x, access });
+        self.events.push(Event::Logged { id, pc: at, message, access });
     }
 
     /// Runs until the current function returns (to its caller's return
@@ -537,6 +612,7 @@ impl Debugger {
             temporary,
             hit_target,
             condition: String::new(),
+            log: None,
             label,
         };
         self.set_point(spec).expect("no condition to parse")
@@ -569,6 +645,7 @@ impl Debugger {
             address: spec.address,
             length: if spec.kind == PointKind::Execute { 1 } else { spec.length.max(1) },
             condition: spec.condition.trim().to_string(),
+            log: spec.log,
             enabled: true,
             temporary: spec.temporary,
             hits: 0,
