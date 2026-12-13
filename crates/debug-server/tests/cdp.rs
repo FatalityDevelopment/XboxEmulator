@@ -328,6 +328,19 @@ async fn searches_cheats_snapshots_and_threads() {
         .unwrap()
         .into_inner();
     assert_eq!(found.addresses, [CODE + 3, CODE + 4]);
+
+    let assembled = code
+        .assemble(cdp::AssembleRequest {
+            address: 0x1_0000,
+            source: "top: inc eax\njmp top\nbad op".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(assembled.data, [0x40, 0xE9, 0xFA, 0xFF, 0xFF, 0xFF]);
+    assert_eq!(assembled.errors[0].line, 3);
+    assert_eq!(assembled.line_addresses[&2], 0x1_0001);
 }
 
 #[tokio::test]

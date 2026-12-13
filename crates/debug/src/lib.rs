@@ -28,6 +28,7 @@ pub use registers::{
     EFLAGS_FIELDS, GROUPS, Kind, REGISTERS, RegisterInfo, read_register, register, register_u64,
     write_register,
 };
+pub use xbox_cpu::{Listing, assemble_lines};
 
 use xbox_system::{CPU_HZ, FRAME_CYCLES, Xbox};
 
