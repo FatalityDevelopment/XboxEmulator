@@ -276,6 +276,7 @@ impl Machine {
 
     /// RAM changed behind the CPU model's back (the hypervisor ran the
     /// guest): compiled code goes.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn ram_changed(&mut self) {
         self.ram_replaced = true;
     }
@@ -288,6 +289,7 @@ impl Machine {
 
     /// The RAM the NV2A's renderer may hold results for (page-aligned
     /// runs): none unless it is holding.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn held_pages(&mut self) -> Option<Vec<(u32, u32)>> {
         if !std::mem::take(&mut self.gpu_ran) {
             return None;
@@ -572,6 +574,7 @@ impl Machine {
 
     /// What the NV2A's thread calls when it is done (the hypervisor stops
     /// the CPU, so the run loop sees it at once).
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn set_gpu_notify(&mut self, f: Option<crate::gpu_thread::Notify>) {
         self.gpu.set_notify(f);
     }
