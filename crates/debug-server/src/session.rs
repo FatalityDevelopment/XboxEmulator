@@ -9,8 +9,11 @@ use xbox_system::FRAME_CYCLES;
 use crate::{Machine, Server};
 
 /// Slices per frame while a client is active: its requests wait at most
-/// this fraction of a frame of emulated time.
-const SLICES_PER_FRAME: u64 = 64;
+/// this fraction of a frame of emulated time. Each slice costs a trip in
+/// and out of the hypervisor and restarts its idle detection: at 64 a
+/// client polling a few times a second (Studio's live views) cost a third
+/// of the frame rate, at 8 under a tenth.
+const SLICES_PER_FRAME: u64 = 8;
 /// A client counts as active this long after its last request; without
 /// one a whole frame runs in one go.
 const ACTIVE_WINDOW: Duration = Duration::from_millis(250);
@@ -37,7 +40,7 @@ impl Session {
     }
 
     /// Serves requests and runs a slice of emulation: a whole frame while
-    /// no client is active, a 64th of one while one is. While paused it
+    /// no client is active, an eighth of one while one is. While paused it
     /// waits a little for requests instead. Call it in a loop.
     pub fn tick(&mut self) {
         self.server.serve(&mut self.machine);
