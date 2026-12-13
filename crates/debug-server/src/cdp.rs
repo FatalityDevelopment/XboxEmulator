@@ -16,6 +16,7 @@ use crate::{
         code_server::{Code, CodeServer},
         event,
         execution_server::{Execution, ExecutionServer},
+        input_server::InputServer,
         media_server::{Media, MediaServer},
         memory_server::{Memory, MemoryServer},
         registers_server::{Registers, RegistersServer},
@@ -30,7 +31,7 @@ use crate::{
 const VERSION: &str = "1.0";
 
 /// The services served, for `Hello`.
-const SERVICES: [&str; 9] = [
+const SERVICES: [&str; 10] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -39,11 +40,12 @@ const SERVICES: [&str; 9] = [
     "consoledbg.v1.Registers",
     "consoledbg.v1.Code",
     "consoledbg.v1.Media",
+    "consoledbg.v1.Input",
     "consoledbg.v1.State",
 ];
 
 /// Optional features implemented (the protocol's capability names).
-const CAPABILITIES: [&str; 12] = [
+const CAPABILITIES: [&str; 13] = [
     "breakpoints.exec",
     "execution.step-over",
     "execution.run-to",
@@ -54,6 +56,7 @@ const CAPABILITIES: [&str; 12] = [
     "code.disassemble",
     "media.screenshot",
     "media.frames.png",
+    "input.inject",
     "state.save",
     "state.load",
 ];
@@ -94,6 +97,7 @@ impl Cdp {
             .add_service(limited!(RegistersServer, self.clone()))
             .add_service(limited!(CodeServer, self.clone()))
             .add_service(limited!(MediaServer, self.clone()))
+            .add_service(limited!(InputServer, self.clone()))
             .add_service(limited!(StateServer, self));
         routes.routes()
     }
@@ -291,6 +295,7 @@ fn describe(m: &Machine) -> cdp::TargetDescription {
             aspect_y: 3,
             ..cdp::Screen::default()
         }],
+        input_ports: crate::input::input_ports(m),
         capabilities: CAPABILITIES.iter().map(|&c| c.into()).collect(),
         revision: 1,
         ..cdp::TargetDescription::default()

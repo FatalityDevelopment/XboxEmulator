@@ -35,6 +35,9 @@ pub struct Machine {
     pub debugger: Debugger,
     /// The disc image in the drive, if any.
     pub disc: Option<String>,
+    /// When input held for a number of frames is let go, by controller
+    /// port (the frame count).
+    pub(crate) input_releases: [Option<u64>; 4],
 }
 
 impl std::fmt::Debug for Machine {
@@ -47,7 +50,7 @@ impl Machine {
     /// A console under a debugger with nothing set.
     #[must_use]
     pub fn new(xbox: Xbox) -> Self {
-        Self { xbox, debugger: Debugger::new(), disc: None }
+        Self { xbox, debugger: Debugger::new(), disc: None, input_releases: [None; 4] }
     }
 }
 

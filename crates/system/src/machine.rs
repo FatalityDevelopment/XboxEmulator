@@ -88,6 +88,11 @@ pub struct Machine {
     pub usb: [Ohci; 2],
     /// When the next USB frame (a millisecond) is due, in CPU cycles.
     pub(crate) next_usb_frame: u64,
+    /// What the host's own input holds on each controller port (the
+    /// window's keyboard), and what a debugger puts on top of it (and
+    /// whether it replaces it): the pads get the two together.
+    host_pads: [PadState; 4],
+    injected_pads: [Option<(PadState, bool)>; 4],
     /// The interrupt controllers.
     pub pic: Pic,
     /// The interval timer.
@@ -151,6 +156,8 @@ impl Machine {
             aci: Aci::new(),
             usb: [Ohci::usb0(), Ohci::usb1()],
             next_usb_frame: crate::xbox::USB_FRAME_CYCLES,
+            host_pads: [PadState::default(); 4],
+            injected_pads: [None; 4],
             mcpx,
             pic: Pic::default(),
             pit: Pit::default(),
@@ -420,11 +427,53 @@ impl Machine {
         }
     }
 
-    /// What the player on controller port `player` (1–4) holds.
+    /// Whether controller port `player` (1–4) has a controller.
+    #[must_use]
+    pub fn has_pad(&self, player: usize) -> bool {
+        PLAYER_PORTS.get(player.wrapping_sub(1)).is_some_and(|&port| self.usb[0].has_pad(port))
+    }
+
+    /// What the host's own input (the window's keyboard) holds on
+    /// controller port `player` (1–4).
     pub fn set_pad(&mut self, player: usize, state: PadState) {
-        if let Some(&port) = PLAYER_PORTS.get(player.wrapping_sub(1)) {
-            self.usb[0].set_pad(port, state);
+        if let Some(held) = self.host_pads.get_mut(player.wrapping_sub(1)) {
+            *held = state;
+            self.update_pad(player);
         }
+    }
+
+    /// What a debugger holds on controller port `player` (1–4), on top of
+    /// the host's input or (`exclusive`) instead of it; `None` lets go.
+    pub fn inject_pad(&mut self, player: usize, state: Option<(PadState, bool)>) {
+        if let Some(held) = self.injected_pads.get_mut(player.wrapping_sub(1)) {
+            *held = state;
+            self.update_pad(player);
+        }
+    }
+
+    /// Gives the controller on port `player` the host's and the debugger's
+    /// input together: buttons pressed in either (the harder press), the
+    /// debugger's sticks where it moves them.
+    fn update_pad(&mut self, player: usize) {
+        let (Some(&port), Some(&host), Some(&injected)) = (
+            PLAYER_PORTS.get(player.wrapping_sub(1)),
+            self.host_pads.get(player.wrapping_sub(1)),
+            self.injected_pads.get(player.wrapping_sub(1)),
+        ) else {
+            return;
+        };
+        let state = match injected {
+            None => host,
+            Some((s, true)) => s,
+            Some((s, false)) => PadState {
+                buttons: host.buttons | s.buttons,
+                analog: std::array::from_fn(|i| host.analog[i].max(s.analog[i])),
+                sticks: std::array::from_fn(|i| {
+                    if s.sticks[i] != 0 { s.sticks[i] } else { host.sticks[i] }
+                }),
+            },
+        };
+        self.usb[0].set_pad(port, state);
     }
 
     /// Drives IRQ 5 from the APU's interrupt line.
