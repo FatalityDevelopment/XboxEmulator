@@ -9,7 +9,9 @@
 //! room before each command. Commands run at once here ([`vp`]), so the
 //! FIFO is always empty and the register always reports all of it free.
 //! The interrupt status (`0x1000`, write 1 to clear) and enable (`0x1004`)
-//! drive the APU's interrupt line ([`Apu::irq`]). No sound is made yet.
+//! drive the APU's interrupt line ([`Apu::irq`]). The GP DSP is not run:
+//! a stand-in answers its program's command mailbox ([`gp`]). No sound is
+//! made yet.
 //!
 //! Reference: xboxdevwiki "APU"; xemu's `hw/xbox/mcpx/apu` for the
 //! register layout (behaviour only).
@@ -17,6 +19,7 @@
 //! The AC'97 controller beside it is [`ac97::Aci`].
 
 pub mod ac97;
+mod gp;
 pub mod vp;
 
 use vp::{FrontEnd, ists, reg};
@@ -103,6 +106,7 @@ impl Apu {
     /// since the last frame.
     pub fn frame(&mut self, ram: &mut [u8]) {
         self.idle.clear();
+        gp::answer_mailbox(|r| self.regs[(r / 4) as usize], ram);
         let mut fe = FrontEnd { regs: &mut self.regs, ram, stopping: &mut self.stopping };
         fe.trap_idle_voice();
         fe.finish_stops();
