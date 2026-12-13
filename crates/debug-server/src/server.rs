@@ -41,6 +41,14 @@ pub struct Machine {
     /// When input held for a number of frames is let go, by controller
     /// port (the frame count).
     pub(crate) input_releases: [Option<u64>; 4],
+    /// The cheats, run once a frame.
+    pub cheats: xbox_debug::cheats::Cheats,
+    /// The frame the cheats last ran in.
+    pub(crate) cheat_frame: u64,
+    /// The memory search under way, if any.
+    pub(crate) search: Option<xbox_debug::search::Search>,
+    /// Copies of memory to compare.
+    pub(crate) snapshots: xbox_debug::search::Snapshots,
 }
 
 impl std::fmt::Debug for Machine {
@@ -53,7 +61,17 @@ impl Machine {
     /// A console under a debugger with nothing set.
     #[must_use]
     pub fn new(xbox: Xbox) -> Self {
-        Self { xbox, debugger: Debugger::new(), disc: None, game: None, input_releases: [None; 4] }
+        Self {
+            xbox,
+            debugger: Debugger::new(),
+            disc: None,
+            game: None,
+            input_releases: [None; 4],
+            cheats: xbox_debug::cheats::Cheats::default(),
+            cheat_frame: 0,
+            search: None,
+            snapshots: xbox_debug::search::Snapshots::default(),
+        }
     }
 }
 

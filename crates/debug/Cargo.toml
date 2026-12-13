@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+regex = "1"
 xbox-cpu = { path = "../cpu" }
 xbox-system = { path = "../system" }
 

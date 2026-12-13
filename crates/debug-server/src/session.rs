@@ -53,5 +53,8 @@ impl Session {
         };
         m.debugger.run(&mut m.xbox, slice);
         crate::input::release_due(m);
+        // The cheats run once a frame, as a cheat device's handler does at
+        // each vertical blank.
+        crate::analysis::run_cheats(m);
     }
 }
