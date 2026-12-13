@@ -3,7 +3,8 @@ name = "xbox"
 description = "Command-line frontend for the Xbox emulator"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# xbox-mcp (rmcp) needs 1.88.
+rust-version = "1.88"
 license.workspace = true
 repository.workspace = true
 
@@ -11,6 +12,7 @@ repository.workspace = true
 xbox-cpu = { path = "../cpu" }
 xbox-debug-server = { path = "../debug-server" }
 xbox-disc = { path = "../disc" }
+xbox-mcp = { path = "../mcp" }
 xbox-system = { path = "../system" }
 xbox-xbe = { path = "../xbe" }
 minifb = "0.29"

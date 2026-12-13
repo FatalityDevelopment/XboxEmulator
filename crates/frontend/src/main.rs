@@ -33,6 +33,7 @@ fn main() -> ExitCode {
         Command::Disasm(o) => disasm::disasm(&o),
         Command::Run(o) => run::run(&o),
         Command::Mkiso { folder, out } => mkiso(&folder, &out),
+        Command::Mcp { attach, readonly } => debugging::mcp(&attach, readonly),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -320,7 +320,7 @@ fn emulate(mut console: Console, cycles: Option<u64>, worker: &Worker) -> Outcom
 
 /// RGB bytes as the window's `0RGB` words.
 fn words(rgb: &[u8]) -> Vec<u32> {
-    rgb.chunks_exact(3).map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect()
+    rgb.as_chunks::<3>().0.iter().map(|c| u32::from_be_bytes([0, c[0], c[1], c[2]])).collect()
 }
 
 fn save(x: &mut Xbox, path: &PathBuf) -> Result<String, String> {

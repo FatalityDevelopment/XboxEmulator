@@ -76,7 +76,9 @@ An original Xbox emulator written in Rust. The crates (see
   slots, files or inline); requests run as jobs on the
   emulation thread, as in NdsEmulator. Code Designer Studio drives it
   through its `packs/xbox` pack (see `docs/codedesigner-plugin.md`).
-- `crates/mcp` — `xbox-mcp`: the MCP server, a client of the debug server.
+- `crates/mcp` ✱ — `xbox-mcp`: the MCP server (`xbox mcp --attach PORT`),
+  a client of the debug server: debugger, search and cheat tools for AI
+  assistants (ported from NdsEmulator's).
 - `crates/frontend` ✱ — the `xbox` CLI (`info`, `run`, `disasm`, `bench`);
   `run --window` shows the picture live (`minifb`, as in Ps2Emulator).
 
@@ -150,6 +152,7 @@ cargo run --release -p xbox -- run --flash flash.bin ... --jit --no-idle-skip   
 cargo run --release -p xbox -- run --flash flash.bin ... --jit --window   # the picture live in a window until closed (F1/F3 save/load state, Escape quits); also with --debug-server
 cargo run --release -p xbox -- run --flash flash.bin ... --renderer software   # draw in software only (default auto: big draws on the GPU through Vulkan when a device is usable; XBOX_GPU_DEVICE=part-of-name picks one)
 cargo run --release -p xbox -- run --flash flash.bin --debug-server 0 [--port-file p.json] [--paused]   # CDP debug server, runs until killed
+cargo run --release -p xbox -- mcp --attach PORT [--readonly]   # MCP tools over stdio, a client of that server (or --port-file p.json)
 python tools/testflash/build.py                            # rebuild tests/flash/demo.bin (our own demo flash: draws a moving pattern)
 scripts/disasm-roundtrip.py                                # disassembler vs llvm-objdump: must be 0 mismatched
 scripts/x86-encode.py 'add eax, ebx' [--code16]            # x86 encodings for tests (LLVM)
