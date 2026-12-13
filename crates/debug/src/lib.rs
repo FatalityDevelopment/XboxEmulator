@@ -1,7 +1,9 @@
 //! The Xbox emulator's debugger engine: what a remote debugger needs,
 //! without networking. Execution control (pause, resume, step into and
 //! over, run to, frame advance), execute breakpoints, memory spaces,
-//! registers and disassembly over an [`Xbox`].
+//! registers and disassembly over an [`Xbox`]; memory searches, pointer
+//! chains and snapshots ([`search`]), cheats run each frame ([`cheats`]),
+//! and the kernel's threads and call stacks ([`threads`]).
 //!
 //! It costs nothing when unused: the debugger runs the console in slices,
 //! and only checks breakpoints before each instruction while any are set.
@@ -10,13 +12,22 @@
 //! Protocol over this; the engine's names follow the protocol's (space and
 //! register ids, pause reasons) so the server only translates types.
 
+pub mod cheats;
 mod code;
 mod memory;
 mod registers;
+pub mod search;
+pub mod threads;
 
-pub use code::{Flow, Instruction, disassemble};
+pub use code::{
+    CodePattern, Flow, Instruction, MAX_CODE_SEARCH, disassemble, disassemble_bytes,
+    disassemble_in, search as search_code,
+};
 pub use memory::{ReadResult, SPACES, SpaceInfo, read, size, write};
-pub use registers::{EFLAGS_FIELDS, Kind, REGISTERS, RegisterInfo, read_register, write_register};
+pub use registers::{
+    EFLAGS_FIELDS, GROUPS, Kind, REGISTERS, RegisterInfo, read_register, register, register_u64,
+    write_register,
+};
 
 use xbox_system::{CPU_HZ, FRAME_CYCLES, Xbox};
 
@@ -86,6 +97,13 @@ pub struct Breakpoint {
 #[must_use]
 pub fn emulated_ns(x: &Xbox) -> u64 {
     (u128::from(x.cycles()) * 1_000_000_000 / u128::from(CPU_HZ)) as u64
+}
+
+/// Whether the CPU runs 32-bit code now (its code segment's default
+/// size), as disassembly decodes it.
+#[must_use]
+pub fn code32(x: &Xbox) -> bool {
+    x.cpu.segment(xbox_cpu::Seg::Cs).big
 }
 
 /// The linear address of the next instruction.

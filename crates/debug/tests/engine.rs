@@ -144,10 +144,20 @@ fn memory_spaces() {
 #[test]
 fn registers_and_disassembly() {
     let mut x = counting();
-    assert!(write_register(&mut x, "ebx", 0x1234));
-    assert_eq!(read_register(&x, "ebx"), Some(0x1234));
-    assert_eq!(read_register(&x, "cs"), Some(0xF000));
+    assert!(write_register(&mut x, "ebx", &[0x34, 0x12]));
+    assert_eq!(read_register(&x, "ebx"), Some(vec![0x34, 0x12, 0, 0]));
+    assert_eq!(read_register(&x, "cs"), Some(vec![0x00, 0xF0]));
     assert!(read_register(&x, "xmm9").is_none());
+    assert!(!write_register(&mut x, "cr2", &[1]), "read-only");
+    // The wide ones: XMM (128 bits) and ST0 (80 bits).
+    let xmm: Vec<u8> = (1..=16).collect();
+    assert!(write_register(&mut x, "xmm3", &xmm));
+    assert_eq!(read_register(&x, "xmm3"), Some(xmm));
+    let st = [1, 2, 3, 4, 5, 6, 7, 0x80, 0xFF, 0x3F];
+    assert!(write_register(&mut x, "st0", &st));
+    assert_eq!(read_register(&x, "st0").as_deref(), Some(&st[..]));
+    assert!(write_register(&mut x, "dr7", &[0x55]));
+    assert_eq!(read_register(&x, "dr7"), Some(vec![0x55, 0, 0, 0]));
     let mut d = Debugger::new();
     d.run_to(CODE);
     d.run(&mut x, 1000);

@@ -65,26 +65,51 @@ fn physical(x: &mut Xbox, space: &str, addr: u64) -> Option<u32> {
 }
 
 /// Reads `len` bytes at `addr` of `space`; `None` for an unknown space.
+///
+/// A page at a time: one translation per page, and RAM copied in one go
+/// (a search reads tens of megabytes); anything else a byte at a time.
 pub fn read(x: &mut Xbox, space: &str, addr: u64, len: usize) -> Option<ReadResult> {
     if !SPACES.iter().any(|s| s.id == space) {
         return None;
     }
     let mut data = vec![0; len];
     let mut holes: Vec<(u64, u64)> = Vec::new();
-    for (i, byte) in data.iter_mut().enumerate() {
-        let at = addr + i as u64;
-        let value = if space == "eeprom" {
-            x.machine.smbus.eeprom().get(at as usize).copied()
+    let hole = |holes: &mut Vec<(u64, u64)>, offset: u64, n: u64| match holes.last_mut() {
+        Some((start, m)) if *start + *m == offset => *m += n,
+        _ => holes.push((offset, n)),
+    };
+    let mut done = 0usize;
+    while done < len {
+        let at = addr + done as u64;
+        // Up to the end of the page (the space's addresses are linear for
+        // `x86`, so a page is the unit a translation holds for).
+        let n = ((0x1000 - (at & 0xFFF)) as usize).min(len - done);
+        let out = &mut data[done..done + n];
+        if space == "eeprom" {
+            for (i, byte) in out.iter_mut().enumerate() {
+                match x.machine.smbus.eeprom().get(at as usize + i) {
+                    Some(&v) => *byte = v,
+                    None => hole(&mut holes, (done + i) as u64, 1),
+                }
+            }
         } else {
-            physical(x, space, at).and_then(|p| x.machine.peek(p))
-        };
-        match value {
-            Some(v) => *byte = v,
-            None => match holes.last_mut() {
-                Some((start, n)) if *start + *n == i as u64 => *n += 1,
-                _ => holes.push((i as u64, 1)),
-            },
+            match physical(x, space, at) {
+                None => hole(&mut holes, done as u64, n as u64),
+                Some(p) => {
+                    if let Some(ram) = x.machine.peek_ram(p, n as u32) {
+                        out.copy_from_slice(ram);
+                    } else {
+                        for (i, byte) in out.iter_mut().enumerate() {
+                            match x.machine.peek(p.wrapping_add(i as u32)) {
+                                Some(v) => *byte = v,
+                                None => hole(&mut holes, (done + i) as u64, 1),
+                            }
+                        }
+                    }
+                }
+            }
         }
+        done += n;
     }
     Some((data, holes))
 }

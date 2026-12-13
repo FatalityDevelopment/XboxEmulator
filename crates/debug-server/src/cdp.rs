@@ -6,6 +6,11 @@ use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tokio_stream::{Stream, StreamExt, wrappers::BroadcastStream};
 use tonic::{Request, Response, Status};
 use xbox_debug::{self as debug, CPU, Event, Flow, Kind, Pause, PauseReason};
+
+use crate::proto::{
+    cheats_server::CheatsServer, search_server::SearchServer, snapshots_server::SnapshotsServer,
+    threads_server::ThreadsServer,
+};
 use xbox_system::FRAME_CYCLES;
 
 use crate::{
@@ -31,7 +36,7 @@ use crate::{
 const VERSION: &str = "1.0";
 
 /// The services served, for `Hello`.
-const SERVICES: [&str; 10] = [
+const SERVICES: [&str; 14] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -42,10 +47,14 @@ const SERVICES: [&str; 10] = [
     "consoledbg.v1.Media",
     "consoledbg.v1.Input",
     "consoledbg.v1.State",
+    "consoledbg.v1.Search",
+    "consoledbg.v1.Snapshots",
+    "consoledbg.v1.Cheats",
+    "consoledbg.v1.Threads",
 ];
 
 /// Optional features implemented (the protocol's capability names).
-const CAPABILITIES: [&str; 13] = [
+const CAPABILITIES: [&str; 19] = [
     "breakpoints.exec",
     "execution.step-over",
     "execution.run-to",
@@ -54,6 +63,12 @@ const CAPABILITIES: [&str; 13] = [
     "memory.peek",
     "memory.translate",
     "code.disassemble",
+    "code.search",
+    "search",
+    "snapshots",
+    "snapshots.history",
+    "threads",
+    "call-stack",
     "media.screenshot",
     "media.frames.png",
     "input.inject",
@@ -98,7 +113,11 @@ impl Cdp {
             .add_service(limited!(CodeServer, self.clone()))
             .add_service(limited!(MediaServer, self.clone()))
             .add_service(limited!(InputServer, self.clone()))
-            .add_service(limited!(StateServer, self));
+            .add_service(limited!(StateServer, self.clone()))
+            .add_service(limited!(SearchServer, self.clone()))
+            .add_service(limited!(SnapshotsServer, self.clone()))
+            .add_service(limited!(CheatsServer, self.clone()))
+            .add_service(limited!(ThreadsServer, self));
         routes.routes()
     }
 }
@@ -191,6 +210,7 @@ fn settle(m: &mut Machine) -> cdp::PauseInfo {
     let mut left = WAIT_FRAMES;
     while m.debugger.paused().is_none() && left > 0 {
         m.debugger.run(&mut m.xbox, FRAME_CYCLES);
+        crate::analysis::run_cheats(m);
         left -= 1;
     }
     m.debugger.pause(&m.xbox);
@@ -204,14 +224,7 @@ fn emulated_ns(m: &Machine) -> u64 {
 
 /// Describe's register groups.
 fn register_groups() -> Vec<cdp::RegisterGroup> {
-    let names = [
-        ("gpr", "General"),
-        ("pc", "Program counter"),
-        ("flags", "Flags"),
-        ("segments", "Segments"),
-        ("control", "Control"),
-    ];
-    names
+    debug::GROUPS
         .iter()
         .map(|&(id, name)| cdp::RegisterGroup {
             id: id.into(),
@@ -229,10 +242,11 @@ fn register_groups() -> Vec<cdp::RegisterGroup> {
                         Kind::Sp => cdp::RegisterKind::StackPointer,
                         Kind::Flags => cdp::RegisterKind::Flags,
                         Kind::Control => cdp::RegisterKind::Control,
+                        Kind::Float => cdp::RegisterKind::Float,
+                        Kind::Vector => cdp::RegisterKind::Vector,
                     }
                     .into(),
-                    // CR2 only reports the last page fault's address.
-                    writable: r.id != "cr2",
+                    writable: r.writable,
                     fields: if r.id == "eflags" {
                         debug::EFLAGS_FIELDS
                             .iter()
@@ -306,6 +320,7 @@ fn describe(m: &Machine) -> cdp::TargetDescription {
         }],
         input_ports: crate::input::input_ports(m),
         capabilities: CAPABILITIES.iter().map(|&c| c.into()).collect(),
+        cheat_formats: debug::cheats::FORMATS.iter().map(|&f| f.into()).collect(),
         revision: 1,
         ..cdp::TargetDescription::default()
     }
@@ -649,9 +664,9 @@ impl Registers for Cdp {
                     .iter()
                     .filter(|r| groups.is_empty() || groups.iter().any(|g| g == r.group))
                     .filter_map(|r| {
-                        let v = debug::read_register(&m.xbox, r.id)?;
-                        let bytes = v.to_le_bytes()[..(r.bits / 8) as usize].to_vec();
-                        Some((r.id.to_string(), cdp::Value { bytes, u64: Some(u64::from(v)) }))
+                        let bytes = debug::read_register(&m.xbox, r.id)?;
+                        let u64 = debug::register_u64(&bytes);
+                        Some((r.id.to_string(), cdp::Value { bytes, u64 }))
                     })
                     .collect()
             })
@@ -666,22 +681,20 @@ impl Registers for Cdp {
         let request = request.into_inner();
         cpu(&request.cpu)?;
         let value = request.value.ok_or_else(|| Status::invalid_argument("no value"))?;
-        let v = match value.u64 {
-            Some(v) => v,
-            None if value.bytes.len() <= 8 => {
-                let mut b = [0; 8];
-                b[..value.bytes.len()].copy_from_slice(&value.bytes);
-                u64::from_le_bytes(b)
-            }
-            None => return Err(Status::invalid_argument("registers are at most 32-bit")),
-        };
-        let v = u32::try_from(v).map_err(|_| Status::invalid_argument("registers are 32-bit"))?;
         let id = request.register;
-        if id == "cr2" {
-            return Err(Status::invalid_argument("cr2 is read-only"));
+        let info =
+            debug::register(&id).ok_or_else(|| Status::not_found(format!("no register {id:?}")))?;
+        if !info.writable {
+            return Err(Status::invalid_argument(format!("{id} is read-only")));
         }
+        let width = (info.bits as usize).div_ceil(8);
+        let bytes = match value.u64 {
+            Some(v) if value.bytes.is_empty() => v.to_le_bytes()[..width.min(8)].to_vec(),
+            _ if value.bytes.len() <= width => value.bytes,
+            _ => return Err(Status::invalid_argument(format!("{id} is {} bits", info.bits))),
+        };
         let shown = id.clone();
-        if self.host.call(move |m| debug::write_register(&mut m.xbox, &id, v)).await? {
+        if self.host.call(move |m| debug::write_register(&mut m.xbox, &id, &bytes)).await? {
             Ok(Response::new(cdp::WriteRegisterReply {}))
         } else {
             Err(Status::not_found(format!("no register {shown:?}")))
@@ -697,21 +710,49 @@ impl Code for Cdp {
     ) -> Reply<cdp::DisassembleReply> {
         let request = request.into_inner();
         cpu(&request.cpu)?;
+        let at = request.address.unwrap_or_default();
+        let space = if at.space.is_empty() { CPU.to_string() } else { at.space };
         if !request.data.is_empty() {
-            return Err(Status::unimplemented("disassembling given bytes"));
+            let address = linear(at.address)?;
+            let data = request.data;
+            let code32 = self.host.call(|m| debug::code32(&m.xbox)).await?;
+            let instructions =
+                debug::disassemble_bytes(&data, address, code32).iter().map(instruction).collect();
+            return Ok(Response::new(cdp::DisassembleReply { instructions }));
         }
-        let at = request.address.ok_or_else(|| Status::invalid_argument("no address"))?;
-        if !at.space.is_empty() && at.space != CPU {
-            return Err(Status::invalid_argument("code is in the x86 space"));
-        }
-        let address = linear(at.address)?;
         let count = request.count.clamp(1, 4096) as usize;
-        let instructions = self
-            .host
-            .call(move |m| {
-                debug::disassemble(&mut m.xbox, address, count).iter().map(instruction).collect()
-            })
-            .await?;
+        let before = request.before.min(1024) as usize;
+        let instructions =
+            self.host
+                .call(move |m| {
+                    let mut out = Vec::new();
+                    if before > 0 {
+                        // x86 cannot be decoded backwards: decode from far enough
+                        // back that the stream lines up again by `address`, and
+                        // keep the instructions that end there.
+                        let back = (before * 15) as u64;
+                        let from = at.address.saturating_sub(back);
+                        let early = debug::disassemble_in(&mut m.xbox, &space, from, before * 15)
+                            .unwrap_or_default();
+                        let lined: Vec<_> = early
+                            .into_iter()
+                            .take_while(|i| u64::from(i.address) < at.address)
+                            .collect();
+                        let skip = lined.len().saturating_sub(before);
+                        out.extend(lined.into_iter().skip(skip));
+                        if out.last().is_some_and(|i| {
+                            u64::from(i.address) + i.bytes.len() as u64 != at.address
+                        }) {
+                            // It did not line up: show none rather than wrong ones.
+                            out.clear();
+                        }
+                    }
+                    let rest = debug::disassemble_in(&mut m.xbox, &space, at.address, count)
+                        .ok_or_else(|| Status::not_found(format!("no memory space {space:?}")))?;
+                    out.extend(rest);
+                    Ok::<_, Status>(out.iter().map(instruction).collect())
+                })
+                .await??;
         Ok(Response::new(cdp::DisassembleReply { instructions }))
     }
 
@@ -719,8 +760,35 @@ impl Code for Cdp {
         Err(Status::unimplemented("the assembler"))
     }
 
-    async fn search(&self, _: Request<cdp::CodeSearchRequest>) -> Reply<cdp::CodeSearchReply> {
-        Err(Status::unimplemented("code search"))
+    async fn search(
+        &self,
+        request: Request<cdp::CodeSearchRequest>,
+    ) -> Reply<cdp::CodeSearchReply> {
+        let r = request.into_inner();
+        cpu(&r.cpu)?;
+        let range = r.range.ok_or_else(|| Status::invalid_argument("no range"))?;
+        let pattern =
+            debug::CodePattern::new(&r.pattern, r.regex).map_err(Status::invalid_argument)?;
+        let targets: Vec<_> =
+            r.targets.iter().map(|t| t.address..t.address.saturating_add(t.length)).collect();
+        let limit = if r.limit == 0 { 10_000 } else { r.limit as usize };
+        let space = if range.space.is_empty() { CPU.to_string() } else { range.space };
+        let (addresses, truncated) = self
+            .host
+            .call(move |m| {
+                debug::search_code(
+                    &mut m.xbox,
+                    &space,
+                    range.address,
+                    range.length,
+                    &pattern,
+                    &targets,
+                    limit,
+                )
+            })
+            .await?
+            .map_err(Status::invalid_argument)?;
+        Ok(Response::new(cdp::CodeSearchReply { addresses, truncated }))
     }
 }
 

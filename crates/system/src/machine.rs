@@ -121,6 +121,9 @@ pub struct Machine {
     /// All of RAM changed behind the CPU's back (a loader, a save state):
     /// compiled code must go.
     ram_replaced: bool,
+    /// RAM a debugger wrote (address, length) since the JIT last asked:
+    /// code there is compiled again (cheats and patches).
+    debug_written: Vec<(u32, u32)>,
     /// The NV2A's renderer may hold results for RAM (`Nv2a::holding`, as
     /// of its last register write): accesses through the bus check their
     /// pages, and bring the results back first (see [`Machine::settle`]).
@@ -173,6 +176,7 @@ impl Machine {
             now: 0,
             attention: false,
             ram_replaced: false,
+            debug_written: Vec::new(),
             gpu_holding: false,
             gpu_ran: false,
             held_seen: 0,
@@ -376,7 +380,10 @@ impl Machine {
     pub fn poke(&mut self, addr: u32, v: u8) -> bool {
         self.settle(addr, 1);
         if let Some(b) = self.ram.get_mut(addr as usize) {
-            *b = v;
+            if *b != v {
+                *b = v;
+                self.debug_wrote(addr, 1);
+            }
             return true;
         }
         if (APERTURE_BASE..APERTURE_END).contains(&addr) && !self.ram.is_empty() {
@@ -386,6 +393,35 @@ impl Machine {
             return true;
         }
         false
+    }
+
+    /// Notes a debugger's write to RAM for the JIT, merging it with the
+    /// last one when they touch (a run of byte writes is one range).
+    fn debug_wrote(&mut self, addr: u32, len: u32) {
+        if let Some((a, n)) = self.debug_written.last_mut() {
+            if addr >= *a && addr <= *a + *n {
+                *n = (*n).max(addr + len - *a);
+                return;
+            }
+        }
+        if self.debug_written.len() >= 4096 {
+            // Too many to track: recompile everything.
+            self.debug_written.clear();
+            self.ram_replaced = true;
+            return;
+        }
+        self.debug_written.push((addr, len));
+    }
+
+    /// RAM `addr..addr + len` for a debugger's bulk read, with every draw
+    /// in it; `None` past the end of RAM.
+    pub fn peek_ram(&mut self, addr: u32, len: u32) -> Option<&[u8]> {
+        let end = (addr as usize).checked_add(len as usize)?;
+        if end > self.ram.len() {
+            return None;
+        }
+        self.settle(addr, len);
+        Some(&self.ram[addr as usize..end])
     }
 
     /// Runs an APU audio frame.
@@ -737,6 +773,9 @@ impl Bus for Machine {
             f(0, self.ram.len() as u32);
         }
         for (addr, len) in self.ide.written.drain(..) {
+            f(addr, len);
+        }
+        for (addr, len) in self.debug_written.drain(..) {
             f(addr, len);
         }
     }

@@ -6,11 +6,12 @@
 //! lives on the emulation thread. A handler queues a job and awaits its
 //! result, which the emulation thread runs between slices of emulation
 //! ([`Session::tick`]). Served: Target, Session, Execution, Breakpoints,
-//! Memory, Registers, Code and Media; methods for features not here yet
-//! (watchpoints, the assembler, frame streams, audio) answer
-//! UNIMPLEMENTED, and services not served (Input, Storage and the rest)
-//! do too.
+//! Memory, Registers, Code, Media, Input, State, Search, Snapshots, Cheats
+//! and Threads; methods for features not here yet (watchpoints, the
+//! assembler, audio) answer UNIMPLEMENTED, and services not served
+//! (Storage and the rest) do too.
 
+mod analysis;
 mod cdp;
 mod input;
 mod server;

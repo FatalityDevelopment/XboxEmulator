@@ -16,10 +16,12 @@ use tonic::Code;
 use xbox_debug_server::{
     Machine, Session,
     proto::{
-        self as cdp, breakpoints_client::BreakpointsClient, code_client::CodeClient, event,
-        execution_client::ExecutionClient, media_client::MediaClient, memory_client::MemoryClient,
-        registers_client::RegistersClient, session_client::SessionClient,
-        state_client::StateClient, target_client::TargetClient,
+        self as cdp, breakpoints_client::BreakpointsClient, cheats_client::CheatsClient,
+        code_client::CodeClient, event, execution_client::ExecutionClient,
+        media_client::MediaClient, memory_client::MemoryClient, registers_client::RegistersClient,
+        search_client::SearchClient, session_client::SessionClient,
+        snapshots_client::SnapshotsClient, state_client::StateClient, target_client::TargetClient,
+        threads_client::ThreadsClient,
     },
 };
 use xbox_system::{Machine as Console, Xbox};
@@ -225,6 +227,107 @@ async fn a_client_debugs_the_console() {
 
     let watch = memory.watch(cdp::WatchMemoryRequest::default()).await.unwrap_err();
     assert_eq!(watch.code(), Code::Unimplemented);
+}
+
+#[tokio::test]
+async fn searches_cheats_snapshots_and_threads() {
+    let console = Running::start();
+    let url = console.url();
+    let mut target = TargetClient::connect(url.clone()).await.unwrap();
+    let mut search = SearchClient::connect(url.clone()).await.unwrap();
+    let mut cheats = CheatsClient::connect(url.clone()).await.unwrap();
+    let mut snapshots = SnapshotsClient::connect(url.clone()).await.unwrap();
+    let mut threads = ThreadsClient::connect(url.clone()).await.unwrap();
+    let mut memory = MemoryClient::connect(url.clone()).await.unwrap();
+    let mut execution = ExecutionClient::connect(url.clone()).await.unwrap();
+    let mut code = CodeClient::connect(url).await.unwrap();
+
+    let d = target.describe(cdp::DescribeRequest {}).await.unwrap().into_inner();
+    for c in ["search", "snapshots", "threads", "call-stack", "code.search"] {
+        assert!(d.capabilities.iter().any(|x| x == c), "{c}");
+    }
+    assert_eq!(d.cheat_formats, ["xbox-raw"]);
+    let groups: Vec<&str> = d.cpus[0].register_groups.iter().map(|g| g.id.as_str()).collect();
+    assert!(groups.contains(&"sse") && groups.contains(&"x87"), "{groups:?}");
+
+    let ram = |address| Some(cdp::Address { space: "ram".into(), address });
+    memory
+        .write(cdp::WriteMemoryRequest { address: ram(0x2000), data: 1234u32.to_le_bytes().into() })
+        .await
+        .unwrap();
+    let range = cdp::AddressRange { space: "ram".into(), address: 0, length: 0x10000 };
+    let started = search
+        .start(cdp::StartSearchRequest {
+            ranges: vec![range.clone()],
+            r#type: cdp::ScanValueType::U32.into(),
+            comparison: cdp::ScanComparison::Equal.into(),
+            value: Some(cdp::Value { bytes: Vec::new(), u64: Some(1234) }),
+            aligned: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(started.results, 1);
+
+    // A cheat changes it once a frame.
+    let added = cheats
+        .add(cdp::AddCheatRequest {
+            cheat: Some(cdp::Cheat {
+                name: "set".into(),
+                format: "xbox-raw".into(),
+                code: "20002000 00000063".into(),
+                enabled: true,
+                ..Default::default()
+            }),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(added.errors.is_empty() && added.cheat.is_some());
+    let snap = snapshots
+        .take(cdp::TakeSnapshotRequest { ranges: vec![range], name: "before".into() })
+        .await
+        .unwrap()
+        .into_inner();
+    execution.frame_advance(cdp::FrameAdvanceRequest { count: 1 }).await.unwrap();
+    let next = search
+        .next(cdp::NextSearchRequest {
+            comparison: cdp::ScanComparison::Changed.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(next.results, 1);
+    let found = search
+        .results(cdp::SearchResultsRequest { offset: 0, limit: 10 })
+        .await
+        .unwrap()
+        .into_inner()
+        .results;
+    assert_eq!(found[0].value.as_ref().unwrap().u64, Some(0x63));
+    let diff = snapshots
+        .diff(cdp::DiffSnapshotsRequest { from: snap.id, to: String::new(), limit: 10 })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(diff.changes[0].range.as_ref().unwrap().address, 0x2000);
+
+    // Before the kernel there are no threads.
+    let listed = threads.list(cdp::ListThreadsRequest::default()).await.unwrap().into_inner();
+    assert!(listed.threads.is_empty());
+
+    let found = code
+        .search(cdp::CodeSearchRequest {
+            range: Some(cdp::AddressRange { space: "x86".into(), address: CODE, length: 7 }),
+            pattern: "inc ax".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(found.addresses, [CODE + 3, CODE + 4]);
 }
 
 #[tokio::test]

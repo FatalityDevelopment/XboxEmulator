@@ -26,9 +26,22 @@ Code Designer Studio (`../CodeDesignerStudio`) has an Xbox pack
    Run and Debug pauses, steps, sets breakpoints in the Disassembly margin,
    and shows registers and memory.
 
+Also served: every register Studio can show (the general, segment with
+bases, control and debug registers, the x87 stack and its words, MMX,
+XMM and MXCSR); disassembly from any memory space (`ram` and `physical`
+too) or of given bytes, with instructions before the address for
+scrolling up; code search (text or regular expression, and branch
+targets); value searches over the game's memory (the CPU's linear
+space from 0x10000; a whole-space range narrows to it), pointer chains
+and snapshots with diffs and history; cheats in `xbox-raw` (CodeBreaker's
+raw layout on linear addresses: writes, increments, slides, copies,
+pointer writes, bitwise and conditions), run once a frame; the kernel's
+threads (state, wait reason, entry, stack) and call stacks (the EBP
+chain, else a scan for return addresses).
+
 Not served yet (Studio greys them out or reports UNIMPLEMENTED):
-watchpoints, conditions and log points, step out, the assembler, code
-search, input, audio, storage, searches and snapshots.
+watchpoints, conditions and log points, step out, the assembler, audio,
+storage, symbols and modules.
 
 ## The plan
 
