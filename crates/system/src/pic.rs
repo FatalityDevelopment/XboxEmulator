@@ -119,7 +119,7 @@ impl Chip {
 
 /// The master's level-triggered inputs: IRQ 3 (the NV2A) and IRQ 5 (the
 /// APU).
-const LEVEL_TRIGGERED: u8 = 1 << 3 | 1 << 5;
+const LEVEL_TRIGGERED: u8 = 1 << 1 | 1 << 3 | 1 << 5;
 
 /// The cascaded pair.
 #[derive(Debug, Clone, Default)]

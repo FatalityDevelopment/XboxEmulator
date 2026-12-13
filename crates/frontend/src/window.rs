@@ -14,11 +14,16 @@
 //!
 //! F1 saves the whole console to the save state file and F3 loads it; the
 //! worker does it between frames.
+//!
+//! The keyboard is the controller in port 1 ([`pad`]): W A S D the left
+//! stick, the arrows the right one, K L J I the A B X Y buttons, U and O
+//! Black and White, Q and E the left and right triggers, Enter Start,
+//! Backspace Back, T F G H the d-pad, Z and X the stick presses.
 
 use std::{
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
         mpsc::{Receiver, SyncSender, sync_channel},
     },
@@ -28,6 +33,7 @@ use std::{
 
 use minifb::{Key, KeyRepeat, ScaleMode, Window, WindowOptions};
 use xbox_debug_server::Session;
+use xbox_system::usb::{PadState, analog, buttons};
 use xbox_system::{FRAME_CYCLES, Xbox};
 
 /// The window's size before the console sets a display mode.
@@ -110,18 +116,28 @@ pub(crate) fn run(
     window.set_target_fps(60);
     println!("save state: F1 saves, F3 loads ({}); Escape quits", state.display());
 
+    println!(
+        "controller 1: WASD/arrows sticks, K L J I = A B X Y, U O = Black White, \
+         Q E = triggers, Enter Start, Backspace Back, TFGH d-pad, Z X stick presses"
+    );
     let stop = Arc::new(AtomicBool::new(false));
     let requested = Arc::new(AtomicU8::new(request::NONE));
+    let pad = Arc::new(Mutex::new(PadState::default()));
     let (sender, receiver) = sync_channel(1);
     let worker = {
-        let worker =
-            Worker { stop: Arc::clone(&stop), request: Arc::clone(&requested), state, sender };
+        let worker = Worker {
+            stop: Arc::clone(&stop),
+            request: Arc::clone(&requested),
+            state,
+            sender,
+            pad: Arc::clone(&pad),
+        };
         thread::Builder::new()
             .name("console".into())
             .spawn(move || emulate(console, cycles, &worker))
             .map_err(|e| format!("cannot start the console's thread: {e}"))?
     };
-    let shown = show(&mut window, &requested, &receiver, &worker);
+    let shown = show(&mut window, &requested, &pad, &receiver, &worker);
     stop.store(true, Ordering::Relaxed);
     let outcome = worker.join().map_err(|_| "the console's thread panicked".to_string())?;
     shown.map(|()| outcome)
@@ -132,6 +148,7 @@ pub(crate) fn run(
 fn show(
     window: &mut Window,
     requested: &AtomicU8,
+    pad: &Mutex<PadState>,
     receiver: &Receiver<Update>,
     worker: &thread::JoinHandle<Outcome>,
 ) -> Result<(), String> {
@@ -146,6 +163,10 @@ fn show(
             requested.store(request::SAVE, Ordering::Relaxed);
         } else if window.is_key_pressed(Key::F3, KeyRepeat::No) {
             requested.store(request::LOAD, Ordering::Relaxed);
+        }
+        let held = keyboard_pad(|k| window.is_key_down(k));
+        if let Ok(mut p) = pad.lock() {
+            *p = held;
         }
         if let Some(update) = receiver.try_iter().last() {
             if let Some(picture) = update.picture {
@@ -182,6 +203,55 @@ struct Worker {
     /// The save state file.
     state: PathBuf,
     sender: SyncSender<Update>,
+    /// What the keyboard holds, for controller port 1.
+    pad: Arc<Mutex<PadState>>,
+}
+
+/// The keyboard as a controller (see the module docs); `down` says whether
+/// a key is held.
+fn keyboard_pad(down: impl Fn(Key) -> bool) -> PadState {
+    const FULL: i16 = i16::MAX;
+    let axis = |minus: Key, plus: Key| match (down(minus), down(plus)) {
+        (true, false) => -FULL,
+        (false, true) => FULL,
+        _ => 0,
+    };
+    let digital = [
+        (Key::T, buttons::UP),
+        (Key::G, buttons::DOWN),
+        (Key::F, buttons::LEFT),
+        (Key::H, buttons::RIGHT),
+        (Key::Enter, buttons::START),
+        (Key::Backspace, buttons::BACK),
+        (Key::Z, buttons::LEFT_STICK),
+        (Key::X, buttons::RIGHT_STICK),
+    ];
+    let pressed = [
+        (Key::K, analog::A),
+        (Key::L, analog::B),
+        (Key::J, analog::X),
+        (Key::I, analog::Y),
+        (Key::U, analog::BLACK),
+        (Key::O, analog::WHITE),
+        (Key::Q, analog::LEFT_TRIGGER),
+        (Key::E, analog::RIGHT_TRIGGER),
+    ];
+    let mut state = PadState {
+        buttons: digital.iter().filter(|(k, _)| down(*k)).fold(0, |b, (_, bit)| b | bit),
+        analog: [0; 8],
+        sticks: [
+            axis(Key::A, Key::D),
+            axis(Key::S, Key::W),
+            axis(Key::Left, Key::Right),
+            axis(Key::Down, Key::Up),
+        ],
+    };
+    for (k, i) in pressed {
+        if down(k) {
+            state.analog[i] = 0xFF;
+        }
+    }
+    state
 }
 
 /// The worker: runs a frame at a time, no faster than a real console,
@@ -198,10 +268,15 @@ fn emulate(mut console: Console, cycles: Option<u64>, worker: &Worker) -> Outcom
             request::SAVE => report(save(console.xbox_mut(), &worker.state)),
             request::LOAD => {
                 report(load(console.xbox_mut(), &worker.state));
+                // A state saved without a controller in port 1 gets one.
+                console.xbox_mut().machine.plug_pad(1);
                 // The loaded console's time starts now.
                 due = Instant::now();
             }
             _ => {}
+        }
+        if let Ok(p) = worker.pad.lock() {
+            console.xbox_mut().machine.set_pad(1, *p);
         }
         match &mut console {
             Console::Plain(x) => {

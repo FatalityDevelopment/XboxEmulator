@@ -121,6 +121,8 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     };
     machine = machine.with_dvd(disc);
     let mut x = Xbox::new(machine);
+    // A controller in port 1 (the window's keyboard, the debugger's input).
+    x.machine.plug_pad(1);
     x.cpu.set_jit(o.jit);
     x.machine.set_gpu_thread(o.gpu_thread);
     match o.hv {
@@ -145,6 +147,7 @@ pub(crate) fn run(o: &Options) -> Result<(), String> {
     if let Some(path) = &o.load_state {
         let state = std::fs::read(path).map_err(|e| format!("reading {path}: {e}"))?;
         x.load_state(&state).map_err(|e| format!("{path}: {e}"))?;
+        x.machine.plug_pad(1);
     }
     if let Some(addr) = o.debug_server {
         let session = crate::debugging::start(x, addr, o)?;

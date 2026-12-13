@@ -1815,6 +1815,14 @@ dependencies = [
  "xbox-gpu",
  "xbox-hv",
  "xbox-state",
+ "xbox-usb",
+]
+
+[[package]]
+name = "xbox-usb"
+version = "0.1.0"
+dependencies = [
+ "xbox-state",
 ]
 
 [[package]]

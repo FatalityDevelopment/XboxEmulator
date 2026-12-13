@@ -1,0 +1,14 @@
+[package]
+name = "xbox-usb"
+description = "USB for the Xbox emulator: the MCPX's OHCI host controllers, the controller's hub and the XID gamepad"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+xbox-state = { path = "../state" }

@@ -36,3 +36,4 @@ pub use state::{MAGIC as STATE_MAGIC, StateError, VERSION as STATE_VERSION};
 pub use xbox::{CPU_HZ, FRAME_CYCLES, Xbox, irq};
 pub use xbox_cpu as cpu;
 pub use xbox_gpu as gpu;
+pub use xbox_usb as usb;

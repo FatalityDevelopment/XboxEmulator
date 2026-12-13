@@ -13,6 +13,7 @@ xbox-cpu = { path = "../cpu" }
 xbox-disc = { path = "../disc" }
 xbox-apu = { path = "../apu" }
 xbox-gpu = { path = "../gpu" }
+xbox-usb = { path = "../usb" }
 
 [target.'cfg(windows)'.dependencies]
 xbox-hv = { path = "../hv" }
