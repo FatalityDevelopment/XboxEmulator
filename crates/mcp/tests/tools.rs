@@ -182,6 +182,22 @@ async fn tools_drive_the_emulator() {
         call(&client, "xbox_enable_cheat", json!({ "id": "lives", "enabled": false })).await;
     assert_eq!(text, "cheat \"lives\" off");
 
+    let (text, error) = call(
+        &client,
+        "xbox_trace_start",
+        json!({ "kind": "execution", "address": "0xFFFF0003", "length": 4, "limit": 10 }),
+    )
+    .await;
+    assert!(!error, "{text}");
+    let id = text.split_whitespace().nth(1).unwrap().to_string();
+    call(&client, "xbox_frame_advance", json!({})).await;
+    let (text, _) = call(&client, "xbox_trace_stop", json!({ "id": id })).await;
+    assert!(text.ends_with("10 records"), "{text}");
+    let (records, _) = call(&client, "xbox_trace_records", json!({ "id": id, "limit": 2 })).await;
+    assert!(records.starts_with("#0 frame") && records.contains("pc ffff000"), "{records}");
+    let (modules, _) = call(&client, "xbox_modules", json!({})).await;
+    assert_eq!(modules, "no modules yet");
+
     let (threads, _) = call(&client, "xbox_threads", json!({})).await;
     assert!(threads.starts_with("no threads"), "{threads}");
     let (shot, error) = call(&client, "xbox_screenshot", json!({})).await;

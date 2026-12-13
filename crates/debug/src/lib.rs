@@ -12,13 +12,16 @@
 //! Protocol over this; the engine's names follow the protocol's (space and
 //! register ids, pause reasons) so the server only translates types.
 
+pub mod analysis;
 pub mod cheats;
 mod code;
 mod expr;
+pub mod hints;
 mod memory;
 mod registers;
 pub mod search;
 pub mod threads;
+pub mod trace;
 
 pub use code::{
     CodePattern, Flow, Instruction, MAX_CODE_SEARCH, disassemble, disassemble_bytes,
@@ -185,7 +188,12 @@ pub struct Debugger {
     conditions: std::collections::HashMap<u64, expr::Expr>,
     /// Step out: run until EIP is this return address with ESP above this.
     step_out: Option<(u32, u32)>,
+    /// The trace, if one was started.
+    trace: Option<trace::Trace>,
 }
+
+/// The watch id an access trace's ranges use.
+const TRACE_WATCH: u64 = u64::MAX;
 
 /// What a condition reads: registers by id, memory (a linear address, or
 /// `space:address`), and a watchpoint's `address`, `value` and `size`.
@@ -369,16 +377,46 @@ impl Debugger {
             for b in self.breakpoints.iter().filter(|b| b.enabled) {
                 watches_for(x, b, &mut watches);
             }
-            let watching = self.run_to.is_some()
+            if let Some(t) =
+                self.trace.as_ref().filter(|t| t.running && t.kind == trace::TraceKind::Access)
+            {
+                for &(lo, hi) in &t.ranges {
+                    let b = Breakpoint {
+                        id: TRACE_WATCH,
+                        kind: PointKind::Access,
+                        address: lo,
+                        length: hi - lo,
+                        condition: String::new(),
+                        log: None,
+                        enabled: true,
+                        temporary: false,
+                        hits: 0,
+                        hit_target: 0,
+                        label: String::new(),
+                    };
+                    watches_for(x, &b, &mut watches);
+                }
+            }
+            let tracing = self
+                .trace
+                .as_ref()
+                .is_some_and(|t| t.running && t.kind == trace::TraceKind::Execution);
+            let watching = tracing
+                || self.run_to.is_some()
                 || self.step_out.is_some()
                 || self.breakpoints.iter().any(|b| b.enabled && b.kind == PointKind::Execute);
+            let frame = x.frames();
             let (bps, run_to, step_out, skip_once) =
                 (&self.breakpoints, self.run_to, self.step_out, &mut self.skip_once);
+            let mut exec_trace = self.trace.as_mut().filter(|_| tracing);
             let stop = |cpu: &xbox_cpu::Cpu| {
+                let pc = cpu.segment(xbox_cpu::Seg::Cs).base.wrapping_add(cpu.eip());
+                if let Some(t) = exec_trace.as_deref_mut() {
+                    t.instruction(pc, frame);
+                }
                 if std::mem::take(skip_once) {
                     return false;
                 }
-                let pc = cpu.segment(xbox_cpu::Seg::Cs).base.wrapping_add(cpu.eip());
                 run_to.is_some_and(|(a, _)| a == pc)
                     || step_out
                         .is_some_and(|(ret, esp)| ret == pc && cpu.reg(xbox_cpu::reg::ESP) > esp)
@@ -400,6 +438,19 @@ impl Debugger {
                 Err(error) => {
                     self.stop(x, PauseReason::Exception, None, error.to_string());
                     return;
+                }
+                Ok((_, Some(hit))) if hit.id == TRACE_WATCH => {
+                    let access = Access {
+                        address: hit.linear,
+                        size: hit.size,
+                        value: hit.value,
+                        write: hit.write,
+                        pc: hit.pc,
+                    };
+                    let frame = x.frames();
+                    if let Some(t) = self.trace.as_mut() {
+                        t.access(access, frame);
+                    }
                 }
                 Ok((_, Some(hit))) => self.watched(x, hit),
                 Ok((true, None)) => self.hit(x),
@@ -520,6 +571,33 @@ impl Debugger {
         if let Some(Event::Paused(p)) = self.events.last_mut() {
             p.access = Some(access);
         }
+    }
+
+    /// Starts a trace (ending any other); returns its id.
+    pub fn start_trace(
+        &mut self,
+        kind: trace::TraceKind,
+        ranges: Vec<(u32, u32)>,
+        limit: usize,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.trace = Some(trace::Trace::new(id, kind, ranges, limit));
+        id
+    }
+
+    /// Stops trace `id`; how many records it kept, or `None` for no such
+    /// trace.
+    pub fn stop_trace(&mut self, id: u64) -> Option<usize> {
+        let t = self.trace.as_mut().filter(|t| t.id == id)?;
+        t.running = false;
+        Some(t.records.len())
+    }
+
+    /// Trace `id`.
+    #[must_use]
+    pub fn trace(&self, id: u64) -> Option<&trace::Trace> {
+        self.trace.as_ref().filter(|t| t.id == id)
     }
 
     /// A log point's format, if breakpoint `id` is one.

@@ -132,7 +132,7 @@ impl ImageHeader {
     }
 
     /// Whether `address` is inside the loaded image.
-    fn in_image(&self, address: u32) -> bool {
+    pub(crate) fn in_image(&self, address: u32) -> bool {
         address.wrapping_sub(self.base) < self.size_of_image
     }
 

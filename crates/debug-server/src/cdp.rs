@@ -8,8 +8,9 @@ use tonic::{Request, Response, Status};
 use xbox_debug::{self as debug, CPU, Event, Flow, Kind, Pause, PauseReason};
 
 use crate::proto::{
-    cheats_server::CheatsServer, search_server::SearchServer, snapshots_server::SnapshotsServer,
-    threads_server::ThreadsServer,
+    cheats_server::CheatsServer, modules_server::ModulesServer, search_server::SearchServer,
+    snapshots_server::SnapshotsServer, symbols_server::SymbolsServer,
+    threads_server::ThreadsServer, trace_server::TraceServer,
 };
 use xbox_system::FRAME_CYCLES;
 
@@ -36,7 +37,7 @@ use crate::{
 const VERSION: &str = "1.0";
 
 /// The services served, for `Hello`.
-const SERVICES: [&str; 14] = [
+const SERVICES: [&str; 17] = [
     "consoledbg.v1.Target",
     "consoledbg.v1.Session",
     "consoledbg.v1.Execution",
@@ -51,10 +52,13 @@ const SERVICES: [&str; 14] = [
     "consoledbg.v1.Snapshots",
     "consoledbg.v1.Cheats",
     "consoledbg.v1.Threads",
+    "consoledbg.v1.Symbols",
+    "consoledbg.v1.Modules",
+    "consoledbg.v1.Trace",
 ];
 
 /// Optional features implemented (the protocol's capability names).
-const CAPABILITIES: [&str; 24] = [
+const CAPABILITIES: [&str; 29] = [
     "breakpoints.exec",
     "breakpoints.memory",
     "breakpoints.condition",
@@ -69,6 +73,11 @@ const CAPABILITIES: [&str; 24] = [
     "code.disassemble",
     "code.search",
     "code.assemble",
+    "code.hints",
+    "symbols",
+    "modules",
+    "trace.execution",
+    "trace.access",
     "search",
     "snapshots",
     "snapshots.history",
@@ -122,7 +131,10 @@ impl Cdp {
             .add_service(limited!(SearchServer, self.clone()))
             .add_service(limited!(SnapshotsServer, self.clone()))
             .add_service(limited!(CheatsServer, self.clone()))
-            .add_service(limited!(ThreadsServer, self));
+            .add_service(limited!(ThreadsServer, self.clone()))
+            .add_service(limited!(SymbolsServer, self.clone()))
+            .add_service(limited!(ModulesServer, self.clone()))
+            .add_service(limited!(TraceServer, self));
         routes.routes()
     }
 }
@@ -774,6 +786,11 @@ impl Code for Cdp {
     ) -> Reply<cdp::DisassembleReply> {
         let request = request.into_inner();
         cpu(&request.cpu)?;
+        let level = match request.hints() {
+            cdp::HintLevel::None => debug::hints::HintLevel::None,
+            cdp::HintLevel::Addresses => debug::hints::HintLevel::Addresses,
+            cdp::HintLevel::Full => debug::hints::HintLevel::Full,
+        };
         let at = request.address.unwrap_or_default();
         let space = if at.space.is_empty() { CPU.to_string() } else { at.space };
         if !request.data.is_empty() {
@@ -814,7 +831,16 @@ impl Code for Cdp {
                     let rest = debug::disassemble_in(&mut m.xbox, &space, at.address, count)
                         .ok_or_else(|| Status::not_found(format!("no memory space {space:?}")))?;
                     out.extend(rest);
-                    Ok::<_, Status>(out.iter().map(instruction).collect())
+                    let mut list: Vec<cdp::Instruction> = out.iter().map(instruction).collect();
+                    if level != debug::hints::HintLevel::None {
+                        crate::program::ensure_program(m);
+                        let program = m.program.as_ref().map(|(_, p)| p);
+                        let hints = debug::hints::hints(&mut m.xbox, program, &out, level);
+                        for (i, hint) in list.iter_mut().zip(hints) {
+                            i.hint = hint;
+                        }
+                    }
+                    Ok::<_, Status>(list)
                 })
                 .await??;
         Ok(Response::new(cdp::DisassembleReply { instructions }))

@@ -37,8 +37,38 @@ impl Xbe {
     /// An [`XbeError`] when the file is not an XBE, is truncated, or its
     /// pointers or keys do not make sense.
     pub fn new(data: Vec<u8>) -> Result<Self, XbeError> {
+        Self::parse(data, true)
+    }
+
+    /// Opens the headers of an XBE as the kernel loaded them (the first
+    /// `size_of_headers` bytes at its base): the same checks, but the
+    /// sections' data is not there, so [`Xbe::section_data`] is empty and
+    /// [`Xbe::read_virtual`] sees only the headers; and the entry point and
+    /// thunk address may be plain (the kernel decodes them when loading;
+    /// [`Xbe::kind`] is then `Retail`, not known).
+    ///
+    /// # Errors
+    ///
+    /// As [`Xbe::new`], less the sections' file data.
+    pub fn from_headers(data: Vec<u8>) -> Result<Self, XbeError> {
+        Self::parse(data, false)
+    }
+
+    fn parse(data: Vec<u8>, whole_file: bool) -> Result<Self, XbeError> {
         let header = ImageHeader::parse(&data)?;
-        let (kind, entry_point, kernel_thunk) = header.decode()?;
+        let (kind, entry_point, kernel_thunk) = match header.decode() {
+            Ok(decoded) => decoded,
+            // The kernel decodes both in place when it loads the program:
+            // headers read from memory hold them plain.
+            Err(_)
+                if !whole_file
+                    && header.in_image(header.entry_encoded)
+                    && header.in_image(header.thunk_encoded) =>
+            {
+                (Kind::Retail, header.entry_encoded, header.thunk_encoded)
+            }
+            Err(e) => return Err(e),
+        };
         let headers = |what, address, len| {
             header_slice(&data, &header, address, len)
                 .ok_or(XbeError::OutsideHeaders { what, address })
@@ -60,7 +90,11 @@ impl Xbe {
             section.name = ascii(&name[..name.len().min(MAX_SECTION_NAME)]);
             let start = section.raw_address as usize;
             if start.checked_add(section.raw_size as usize).is_none_or(|end| end > data.len()) {
-                return Err(XbeError::SectionOutsideFile { index });
+                if whole_file {
+                    return Err(XbeError::SectionOutsideFile { index });
+                }
+                section.raw_size = 0;
+                section.raw_address = 0;
             }
             sections.push(section);
         }

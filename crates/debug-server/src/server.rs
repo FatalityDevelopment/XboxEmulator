@@ -49,6 +49,9 @@ pub struct Machine {
     pub(crate) search: Option<xbox_debug::search::Search>,
     /// Copies of memory to compare.
     pub(crate) snapshots: xbox_debug::search::Snapshots,
+    /// The analysis of the program in memory, with the XBE header stamp
+    /// it was made for.
+    pub(crate) program: Option<(Option<[u8; 24]>, xbox_debug::analysis::Program)>,
 }
 
 impl std::fmt::Debug for Machine {
@@ -71,6 +74,7 @@ impl Machine {
             cheat_frame: 0,
             search: None,
             snapshots: xbox_debug::search::Snapshots::default(),
+            program: None,
         }
     }
 }

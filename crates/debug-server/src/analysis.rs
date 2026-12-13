@@ -565,15 +565,25 @@ impl Threads for Cdp {
             .host
             .call(move |m| {
                 let frames = threads::call_stack(&mut m.xbox, thread);
+                let program = crate::program::program(m);
+                let named: Vec<_> = frames
+                    .iter()
+                    .map(|f| {
+                        let function = program.function_at(f.pc).map(|f| f.start);
+                        let name = program.describe(f.pc).unwrap_or_default();
+                        (function, name)
+                    })
+                    .collect();
                 frames
                     .windows(2)
                     .map(|w| (w[0], w[1].sp.saturating_sub(w[0].sp)))
                     .chain(frames.last().map(|&f| (f, 0)))
-                    .map(|(f, size)| cdp::StackFrame {
+                    .zip(named)
+                    .map(|((f, size), (function, name))| cdp::StackFrame {
                         pc: f.pc.into(),
                         sp: f.sp.into(),
-                        function: None,
-                        function_name: String::new(),
+                        function: function.map(u64::from),
+                        function_name: name,
                         frame_size: size,
                     })
                     .collect()

@@ -303,3 +303,25 @@ fn log_points_log_and_run_on() {
     assert_eq!(&logs[..2], ["ax=0x1", "ax=0x2"]);
     assert_eq!(d.breakpoints()[0].hits, logs.len() as u64);
 }
+
+#[test]
+fn traces_record_without_stopping() {
+    use xbox_debug::trace::TraceKind;
+    let mut x = storing();
+    let mut d = Debugger::new();
+    let id = d.start_trace(TraceKind::Access, vec![(0x500, 0x502)], 3);
+    d.run(&mut x, 300);
+    assert!(d.paused().is_none());
+    let t = d.trace(id).unwrap();
+    assert_eq!(t.records.len(), 3, "the limit");
+    assert_eq!(t.records[1].access.unwrap().value, 2);
+    assert_eq!(t.records[1].pc, CODE + 4);
+    assert_eq!(d.stop_trace(id), Some(3));
+
+    let id = d.start_trace(TraceKind::Execution, vec![(CODE + 3, CODE + 7)], 0);
+    d.run(&mut x, 100);
+    let t = d.trace(id).unwrap();
+    assert!(t.records.iter().all(|r| r.pc == CODE + 3 || r.pc == CODE + 4), "only the range");
+    let (inc, store) = (t.coverage[&(CODE + 3)], t.coverage[&(CODE + 4)]);
+    assert!(inc > 10 && inc.abs_diff(store) <= 1, "{inc} {store}");
+}
