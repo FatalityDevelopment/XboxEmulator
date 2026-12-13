@@ -144,7 +144,7 @@ fn the_graphics_pipeline_puts_pixels_where_software_does() {
     }
     for swizzled in [false, true] {
         let mut ram = vec![0u8; 1 << 16];
-        assert!(r.draw(vertex_job([1.0, 0.0, 0.0, 1.0], swizzled), &mut ram));
+        assert!(draw_when_ready(&mut r, &vertex_job([1.0, 0.0, 0.0, 1.0], swizzled), &mut ram));
         r.flush(&mut ram);
         eprintln!("{}", r.stats());
         eprintln!("first bytes {:02x?}", &ram[..16]);
@@ -221,7 +221,7 @@ fn the_graphics_pipeline_reads_vertex_arrays_from_ram() {
         constants: Some(std::sync::Arc::new(constants)),
         ..RasterJob::default()
     };
-    assert!(r.draw(job, &mut ram));
+    assert!(draw_when_ready(&mut r, &job, &mut ram));
     r.flush(&mut ram);
     let at = |x: usize, y: usize| {
         let o = (y * WIDTH as usize + x) * 4;
@@ -231,4 +231,17 @@ fn the_graphics_pipeline_reads_vertex_arrays_from_ram() {
     assert_eq!(at(1, 1), 0xFF00_FF00);
     assert_eq!(at(12, 2), 0xFF00_FF00);
     assert_eq!(at(14, 14), 0);
+}
+
+/// Draws `job` once its pipeline is built: the renderer refuses a draw
+/// (software would draw it) while its pipeline builds in the background.
+fn draw_when_ready(r: &mut VulkanRaster, job: &RasterJob, ram: &mut [u8]) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(10) {
+        if r.draw(job.clone(), ram) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    false
 }

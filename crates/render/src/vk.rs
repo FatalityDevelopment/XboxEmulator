@@ -1221,93 +1221,21 @@ impl Vulkan {
         vertex: &[u32],
         fragment: &[u32],
     ) -> Result<GraphicsPipeline, Error> {
+        self.pipeline_builder().build(vertex, fragment)
+    }
+
+    /// A builder of graphics pipelines that other threads can use while
+    /// this one submits work.
+    ///
+    /// # Panics
+    ///
+    /// If the device was opened without graphics pipelines.
+    pub(crate) fn pipeline_builder(&self) -> PipelineBuilder {
         let graphics = self.graphics.as_ref().expect("graphics pipelines");
-        let device = &self.shared.device;
-        let dynamic = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::STENCIL_COMPARE_MASK,
-            vk::DynamicState::STENCIL_WRITE_MASK,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::DEPTH_TEST_ENABLE,
-            vk::DynamicState::DEPTH_WRITE_ENABLE,
-            vk::DynamicState::DEPTH_COMPARE_OP,
-            vk::DynamicState::STENCIL_TEST_ENABLE,
-            vk::DynamicState::STENCIL_OP,
-            vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
-            vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
-            vk::DynamicState::COLOR_WRITE_MASK_EXT,
-            vk::DynamicState::CULL_MODE,
-            vk::DynamicState::FRONT_FACE,
-        ];
-        let formats = [vk::Format::R8G8B8A8_UNORM];
-        let mut rendering = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&formats)
-            .depth_attachment_format(graphics.depth_format)
-            .stencil_attachment_format(graphics.depth_format);
-        let input = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-        let viewport =
-            vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default()
-            .depth_clamp_enable(true)
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
-            .line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
-            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
-        let attachments = [vk::PipelineColorBlendAttachmentState::default()
-            .color_write_mask(vk::ColorComponentFlags::RGBA)];
-        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
-        let dynamic_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-        // SAFETY: valid create infos; the SPIR-V comes from naga, which
-        // validated it. The modules are destroyed right here, the pipeline
-        // in `GraphicsPipeline::drop`.
-        unsafe {
-            let vertex_module = device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(vertex), None)
-                .map_err(failed("vkCreateShaderModule"))?;
-            let fragment_module = match device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(fragment), None)
-            {
-                Ok(module) => module,
-                Err(e) => {
-                    device.destroy_shader_module(vertex_module, None);
-                    return Err(failed("vkCreateShaderModule")(e));
-                }
-            };
-            let stages = [
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::VERTEX)
-                    .module(vertex_module)
-                    .name(c"main"),
-                vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::FRAGMENT)
-                    .module(fragment_module)
-                    .name(c"main"),
-            ];
-            let info = vk::GraphicsPipelineCreateInfo::default()
-                .stages(&stages)
-                .vertex_input_state(&vertex_input)
-                .input_assembly_state(&input)
-                .viewport_state(&viewport)
-                .rasterization_state(&raster)
-                .multisample_state(&multisample)
-                .depth_stencil_state(&depth)
-                .color_blend_state(&blend)
-                .dynamic_state(&dynamic_info)
-                .layout(graphics.layout)
-                .push_next(&mut rendering);
-            let created =
-                device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
-            device.destroy_shader_module(vertex_module, None);
-            device.destroy_shader_module(fragment_module, None);
-            let pipeline = created.map_err(|(_, e)| failed("vkCreateGraphicsPipelines")(e))?[0];
-            Ok(GraphicsPipeline { shared: self.shared.clone(), pipeline })
+        PipelineBuilder {
+            shared: self.shared.clone(),
+            layout: graphics.layout,
+            depth_format: graphics.depth_format,
         }
     }
 
@@ -2070,5 +1998,132 @@ mod tests {
         assert_eq!(Memory::Readback.pick(&types, 0b111), Some(1));
         assert_eq!(Memory::Readback.pick(&types, 0b101), None);
         assert_eq!(Memory::Device.pick(&types, 0b110), None);
+    }
+}
+
+/// Builds graphics pipelines for [`Vulkan`]'s graphics layout from any
+/// thread ([`Vulkan::pipeline_builder`]): a driver can take seconds over a
+/// big shader, and the render thread need not wait for it. It must not
+/// outlive the [`Vulkan`] it came from (the layout is that one's).
+#[derive(Clone)]
+pub(crate) struct PipelineBuilder {
+    shared: Arc<Shared>,
+    layout: vk::PipelineLayout,
+    depth_format: vk::Format,
+}
+
+// SAFETY: the handles are plain Vulkan handles; creating pipelines and
+// shader modules needs no external synchronization of the device or the
+// layout, so any thread may do it while another submits work.
+unsafe impl Send for PipelineBuilder {}
+// SAFETY: as for `Send`: `build` only reads the handles.
+unsafe impl Sync for PipelineBuilder {}
+
+impl std::fmt::Debug for PipelineBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipelineBuilder").finish_non_exhaustive()
+    }
+}
+
+impl PipelineBuilder {
+    /// A graphics pipeline from SPIR-V vertex and fragment shaders: the
+    /// graphics layout, dynamic rendering into an RGBA8 colour and the
+    /// depth format, most state dynamic.
+    ///
+    /// # Errors
+    ///
+    /// If Vulkan refuses a shader module or the pipeline.
+    pub(crate) fn build(
+        &self,
+        vertex: &[u32],
+        fragment: &[u32],
+    ) -> Result<GraphicsPipeline, Error> {
+        let device = &self.shared.device;
+        let dynamic = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_COMPARE_MASK,
+            vk::DynamicState::STENCIL_WRITE_MASK,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::DEPTH_TEST_ENABLE,
+            vk::DynamicState::DEPTH_WRITE_ENABLE,
+            vk::DynamicState::DEPTH_COMPARE_OP,
+            vk::DynamicState::STENCIL_TEST_ENABLE,
+            vk::DynamicState::STENCIL_OP,
+            vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+            vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+            vk::DynamicState::COLOR_WRITE_MASK_EXT,
+            vk::DynamicState::CULL_MODE,
+            vk::DynamicState::FRONT_FACE,
+        ];
+        let formats = [vk::Format::R8G8B8A8_UNORM];
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&formats)
+            .depth_attachment_format(self.depth_format)
+            .stencil_attachment_format(self.depth_format);
+        let input = vk::PipelineInputAssemblyStateCreateInfo::default()
+            .topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let viewport =
+            vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(true)
+            .polygon_mode(vk::PolygonMode::FILL)
+            .cull_mode(vk::CullModeFlags::NONE)
+            .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
+            .line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(vk::SampleCountFlags::TYPE_1);
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default();
+        let attachments = [vk::PipelineColorBlendAttachmentState::default()
+            .color_write_mask(vk::ColorComponentFlags::RGBA)];
+        let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&attachments);
+        let dynamic_info = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
+        // SAFETY: valid create infos; the SPIR-V comes from naga, which
+        // validated it. The modules are destroyed right here, the pipeline
+        // in `GraphicsPipeline::drop`.
+        unsafe {
+            let vertex_module = device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(vertex), None)
+                .map_err(failed("vkCreateShaderModule"))?;
+            let fragment_module = match device
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(fragment), None)
+            {
+                Ok(module) => module,
+                Err(e) => {
+                    device.destroy_shader_module(vertex_module, None);
+                    return Err(failed("vkCreateShaderModule")(e));
+                }
+            };
+            let stages = [
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::VERTEX)
+                    .module(vertex_module)
+                    .name(c"main"),
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::FRAGMENT)
+                    .module(fragment_module)
+                    .name(c"main"),
+            ];
+            let info = vk::GraphicsPipelineCreateInfo::default()
+                .stages(&stages)
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input)
+                .viewport_state(&viewport)
+                .rasterization_state(&raster)
+                .multisample_state(&multisample)
+                .depth_stencil_state(&depth)
+                .color_blend_state(&blend)
+                .dynamic_state(&dynamic_info)
+                .layout(self.layout)
+                .push_next(&mut rendering);
+            let created =
+                device.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
+            device.destroy_shader_module(vertex_module, None);
+            device.destroy_shader_module(fragment_module, None);
+            let pipeline = created.map_err(|(_, e)| failed("vkCreateGraphicsPipelines")(e))?[0];
+            Ok(GraphicsPipeline { shared: self.shared.clone(), pipeline })
+        }
     }
 }

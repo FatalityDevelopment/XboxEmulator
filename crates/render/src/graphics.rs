@@ -20,6 +20,9 @@
 //! compared with a shadow of what the copy holds and uploaded when they
 //! differ, and what draws wrote comes back at a flush.
 
+use std::sync::Arc;
+
+use crate::pipelines::{Builder, Ready, VertexKey};
 use std::{
     collections::HashMap,
     time::{Duration, Instant},
@@ -41,7 +44,7 @@ const STAGING_MIN: usize = 1 << 20;
 /// Bytes of a vertex record; states and vertex runs are aligned to it.
 const RECORD: usize = VERTEX_FLOATS * 4;
 /// Words of a draw's state.
-const STATE_WORDS: usize = 384;
+pub(crate) const STATE_WORDS: usize = 384;
 /// Draws held back at most before a submission (sooner if the device is
 /// idle).
 const BATCH: usize = 64;
@@ -68,17 +71,6 @@ pub(crate) fn surface_ranges(state: &[u32]) -> [(u64, u64); 2] {
     let rows = (state[at::SURFACE + 8] as i32).max(0) as u32 + 1;
     let range = |k: SurfaceKey| if k.width().is_some() { k.range(rows) } else { (0, 0) };
     [range(c), if z.format != 0 { range(z) } else { (0, 0) }]
-}
-
-/// Which vertex shader a draw needs.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum VertexKey {
-    /// Vertices already in screen space (`gfx_vertex.wgsl`).
-    Screen,
-    /// The fixed-function transform.
-    Fixed,
-    /// A vertex program (its instructions).
-    Program(std::sync::Arc<Vec<[u32; 4]>>),
 }
 
 /// Which surface, and how its pixels are laid out in RAM.
@@ -232,6 +224,13 @@ impl Batch {
 
 /// The NV2A's pixel pipeline on Vulkan's graphics pipeline.
 pub(crate) struct GraphicsRaster {
+    /// Builds pipelines on its own thread (first: it goes before the
+    /// device it builds on).
+    builder: Builder,
+    /// What is built, for the emulation thread.
+    ready: Arc<Ready>,
+    /// Pipelines asked of the builder and not back yet.
+    pending: std::collections::HashSet<Vec<u32>>,
     vulkan: Vulkan,
     vertex: Vec<u32>,
     /// Pipelines by fragment shader key, and in order of creation.
@@ -281,8 +280,12 @@ impl GraphicsRaster {
             vulkan.pipeline_with_images(spirv::COLOR_STORE, 1, 1, SURFACE_IMMEDIATES)?;
         let zeta_load = vulkan.pipeline(spirv::ZETA_LOAD, 2, SURFACE_IMMEDIATES)?;
         let zeta_store = vulkan.pipeline(spirv::ZETA_STORE, 2, SURFACE_IMMEDIATES)?;
+        let vertex = words(spirv::VERTEX);
         Ok(Self {
-            vertex: words(spirv::VERTEX),
+            builder: Builder::new(vulkan.pipeline_builder(), vertex.clone()),
+            ready: Arc::new(Ready::default()),
+            pending: std::collections::HashSet::new(),
+            vertex,
             vulkan,
             shaders: HashMap::new(),
             pipelines: Vec::new(),
@@ -522,9 +525,14 @@ impl GraphicsRaster {
         Ok(())
     }
 
-    /// The pipeline for `state`'s fragment shader, built if need be; `None`
-    /// if it cannot be built.
-    fn pipeline(&mut self, state: &[u32], vertex: &VertexKey) -> Option<usize> {
+    /// What the emulation thread asks before sending a draw (see
+    /// [`crate::pipelines`]).
+    pub(crate) fn ready(&self) -> Arc<Ready> {
+        self.ready.clone()
+    }
+
+    /// A pipeline's key: its fragment key and its vertex shader.
+    fn pipeline_key(state: &[u32], vertex: &VertexKey) -> Vec<u32> {
         let mut key = crate::fragment::key(state);
         match vertex {
             VertexKey::Screen => key.push(0),
@@ -534,6 +542,49 @@ impl GraphicsRaster {
                 key.extend(p.iter().flatten());
             }
         }
+        key
+    }
+
+    /// Takes in the pipelines the builder finished.
+    pub(crate) fn collect(&mut self) {
+        while let Some(built) = self.builder.finished().next() {
+            self.pending.remove(&built.key);
+            self.compile += built.took;
+            match built.pipeline {
+                Ok(p) => {
+                    self.pipelines.push(p);
+                    self.shaders.insert(built.key, self.pipelines.len() - 1);
+                    self.ready.mark_ready(built.hash);
+                }
+                Err(e) => {
+                    eprintln!("vulkan renderer: a shader failed ({e}); software draws it");
+                    self.broken.insert(built.key);
+                    self.ready.mark_broken(built.hash);
+                }
+            }
+        }
+    }
+
+    /// Has the pipeline for draws with `state` and `vertex` built, unless
+    /// it is or is on its way.
+    pub(crate) fn request(&mut self, state: &[u32], vertex: VertexKey) {
+        self.collect();
+        let key = Self::pipeline_key(state, &vertex);
+        let hash = crate::pipelines::hash_for(&crate::fragment::key(state), &vertex);
+        if self.shaders.contains_key(&key) {
+            self.ready.mark_ready(hash);
+        } else if self.broken.contains(&key) {
+            self.ready.mark_broken(hash);
+        } else if self.pending.insert(key.clone()) {
+            self.builder.request(key, hash, state, vertex);
+        }
+    }
+
+    /// The pipeline for `state`'s fragment shader, built here if need be
+    /// (the emulation thread sends only draws whose pipeline is built,
+    /// so this is rare); `None` if it cannot be built.
+    fn pipeline(&mut self, state: &[u32], vertex: &VertexKey) -> Option<usize> {
+        let key = Self::pipeline_key(state, vertex);
         if let Some(&i) = self.shaders.get(&key) {
             return Some(i);
         }
@@ -700,15 +751,12 @@ impl GraphicsRaster {
         if !transform && job.vertices.is_empty() || job.words.len() < STATE_WORDS {
             return Ok(false);
         }
+        self.collect();
         let start = Instant::now();
         self.mirror(ram_len)?;
         self.apply(uploads)?;
         let state = &job.words[..STATE_WORDS];
-        let vertex = match (transform, &job.program) {
-            (false, _) => VertexKey::Screen,
-            (true, Some(p)) => VertexKey::Program(p.clone()),
-            (true, None) => VertexKey::Fixed,
-        };
+        let vertex = VertexKey::of(transform, job.program.as_ref());
         let Some(pipeline) = self.pipeline(state, &vertex) else { return Ok(false) };
         let w = |i: usize| state[at::SURFACE + i] as i32;
         let clip = (w(5).max(0), w(6).max(0), w(7), w(8));
