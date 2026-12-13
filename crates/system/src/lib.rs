@@ -23,6 +23,7 @@ mod pit;
 mod ram;
 pub mod smbus;
 mod state;
+mod watch;
 mod xbox;
 
 pub use gpu_thread::GpuSlot;
@@ -33,6 +34,7 @@ pub use machine::{
 pub use pic::Pic;
 pub use pit::{PIT_HZ, Pit};
 pub use state::{MAGIC as STATE_MAGIC, StateError, VERSION as STATE_VERSION};
+pub use watch::{Hit as WatchHit, Watch};
 pub use xbox::{CPU_HZ, FRAME_CYCLES, Xbox, irq};
 pub use xbox_cpu as cpu;
 pub use xbox_gpu as gpu;

@@ -1,7 +1,8 @@
 //! The debugger engine on a console booting test programs from flash.
 
 use xbox_debug::{
-    Debugger, Flow, PauseReason, disassemble, pc, read, read_register, write, write_register,
+    Access, Debugger, Flow, PauseReason, PointKind, PointSpec, disassemble, pc, read,
+    read_register, write, write_register,
 };
 use xbox_system::{Machine, Xbox};
 
@@ -207,4 +208,70 @@ fn with_the_jit_breakpoints_stop_where_the_interpreter_does() {
     assert_eq!(state(interpreted), state(compiled));
     assert!(compiled.4 > 0, "blocks ran");
     assert_eq!(interpreted.4, 0);
+}
+
+/// mov ax, 0; then forever: inc ax; mov [0x500], ax.
+fn storing() -> Xbox {
+    xbox(&[
+        &[0xb8, 0x00, 0x00], // mov ax, 0
+        &[0x40],             // inc ax
+        &[0xa3, 0x00, 0x05], // mov word ptr [0x500], ax
+        &[0xeb, 0xfa],       // jmp to the inc
+    ])
+}
+
+fn point(kind: PointKind, address: u32, length: u32, condition: &str) -> PointSpec {
+    PointSpec {
+        kind,
+        address,
+        length,
+        temporary: false,
+        hit_target: 0,
+        condition: condition.into(),
+        label: String::new(),
+    }
+}
+
+#[test]
+fn watchpoints_pause_after_the_access() {
+    let mut x = storing();
+    let mut d = Debugger::new();
+    let w = d.set_point(point(PointKind::Write, 0x500, 2, "")).unwrap();
+    d.run(&mut x, 10_000);
+    let p = d.paused().expect("paused").clone();
+    assert_eq!((p.reason, p.breakpoint), (PauseReason::Watchpoint, Some(w.id)));
+    assert_eq!(
+        p.access,
+        Some(Access { address: 0x500, size: 2, value: 1, write: true, pc: CODE + 4 })
+    );
+    assert_eq!(p.pc, CODE + 7, "after the store");
+    // A read watchpoint on it sees nothing: the program only writes.
+    d.remove_breakpoint(w.id);
+    d.set_point(point(PointKind::Read, 0x500, 2, "")).unwrap();
+    d.resume();
+    d.run(&mut x, 2_000);
+    assert!(d.paused().is_none());
+}
+
+#[test]
+fn conditions_pick_the_hit() {
+    let mut x = storing();
+    let mut d = Debugger::new();
+    d.set_point(point(PointKind::Write, 0x500, 2, "value == 5")).unwrap();
+    d.run(&mut x, 10_000);
+    assert_eq!(d.paused().unwrap().access.unwrap().value, 5);
+    let mut x = storing();
+    let mut d = Debugger::new();
+    let b = d.set_point(point(PointKind::Execute, CODE + 4, 1, "(eax & 0xFFFF) == 3")).unwrap();
+    d.run(&mut x, 10_000);
+    let p = d.paused().unwrap();
+    assert_eq!((p.reason, p.breakpoint), (PauseReason::Breakpoint, Some(b.id)));
+    assert_eq!(x.cpu.reg(0) & 0xFFFF, 3);
+    assert_eq!(d.breakpoints()[0].hits, 1, "the false ones are not hits");
+    assert!(d.set_point(point(PointKind::Execute, 0, 1, "r0 == 1")).is_err());
+    assert!(d.set_point(point(PointKind::Execute, 0, 1, "u8[vram:0] == 1")).is_err());
+    assert!(
+        d.set_point(point(PointKind::Execute, 0, 1, "value == 1")).is_err(),
+        "watchpoints only"
+    );
 }

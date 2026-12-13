@@ -112,6 +112,20 @@ async fn tools_drive_the_emulator() {
     let id = list.split_whitespace().next().unwrap().to_string();
     call(&client, "xbox_remove_breakpoint", json!({ "id": id.parse::<u64>().unwrap() })).await;
 
+    let (text, error) = call(
+        &client,
+        "xbox_set_breakpoint",
+        json!({ "address": "0xFFFF0003", "condition": "eax == " }),
+    )
+    .await;
+    assert!(error && text.contains("InvalidArgument"), "{text}");
+    let (text, error) =
+        call(&client, "xbox_set_watchpoint", json!({ "address": "0x500", "access": "write" }))
+            .await;
+    assert!(!error && text.contains("write watchpoint on 00000500+4"), "{text}");
+    let id = text.split_whitespace().next().unwrap().parse::<u64>().unwrap();
+    call(&client, "xbox_remove_breakpoint", json!({ "id": id })).await;
+
     let (stack, error) = call(&client, "xbox_call_stack", json!({})).await;
     assert!(!error && stack.starts_with("#0 pc ffff0004"), "{stack}");
     let (step, _) = call(&client, "xbox_step", json!({ "count": 2 })).await;

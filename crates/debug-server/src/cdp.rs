@@ -54,9 +54,12 @@ const SERVICES: [&str; 14] = [
 ];
 
 /// Optional features implemented (the protocol's capability names).
-const CAPABILITIES: [&str; 20] = [
+const CAPABILITIES: [&str; 23] = [
     "breakpoints.exec",
+    "breakpoints.memory",
+    "breakpoints.condition",
     "execution.step-over",
+    "execution.step-out",
     "execution.run-to",
     "execution.frame-advance",
     "execution.reset",
@@ -138,6 +141,7 @@ fn pause_info(pause: &Pause) -> cdp::PauseInfo {
     let reason = match pause.reason {
         PauseReason::Requested => cdp::PauseReason::Requested,
         PauseReason::Breakpoint => cdp::PauseReason::Breakpoint,
+        PauseReason::Watchpoint => cdp::PauseReason::Watchpoint,
         PauseReason::Step => cdp::PauseReason::Step,
         PauseReason::RunTo => cdp::PauseReason::RunTo,
         PauseReason::FrameAdvance => cdp::PauseReason::FrameAdvance,
@@ -148,7 +152,17 @@ fn pause_info(pause: &Pause) -> cdp::PauseInfo {
         cpu: CPU.into(),
         pcs: [(CPU.to_string(), u64::from(pause.pc))].into(),
         breakpoint_id: pause.breakpoint,
-        access: None,
+        access: pause.access.map(|a| cdp::MemoryAccess {
+            address: Some(cdp::Address { space: CPU.into(), address: u64::from(a.address) }),
+            length: u32::from(a.size),
+            write: a.write,
+            value: Some(cdp::Value {
+                bytes: a.value.to_le_bytes()[..usize::from(a.size)].to_vec(),
+                u64: Some(u64::from(a.value)),
+            }),
+            cpu: CPU.into(),
+            pc: u64::from(a.pc),
+        }),
         message: pause.message.clone(),
     }
 }
@@ -162,12 +176,19 @@ pub(crate) fn event_kind(e: &Event) -> event::Kind {
 }
 
 fn breakpoint(b: &debug::Breakpoint) -> cdp::Breakpoint {
+    let kind = match b.kind {
+        debug::PointKind::Execute => cdp::BreakpointKind::Execute,
+        debug::PointKind::Read => cdp::BreakpointKind::Read,
+        debug::PointKind::Write => cdp::BreakpointKind::Write,
+        debug::PointKind::Access => cdp::BreakpointKind::Access,
+    };
     cdp::Breakpoint {
         id: b.id,
-        kind: cdp::BreakpointKind::Execute.into(),
+        kind: kind.into(),
         cpu: CPU.into(),
         address: Some(cdp::Address { space: CPU.into(), address: u64::from(b.address) }),
-        length: 1,
+        length: b.length.into(),
+        condition: b.condition.clone(),
         action: cdp::BreakpointAction::Pause.into(),
         enabled: b.enabled,
         temporary: b.temporary,
@@ -467,7 +488,16 @@ impl Execution for Cdp {
         let over = match request.kind() {
             cdp::StepKind::Unspecified | cdp::StepKind::Into => false,
             cdp::StepKind::Over => true,
-            cdp::StepKind::Out => return Err(Status::unimplemented("step out")),
+            cdp::StepKind::Out => {
+                let pause = self
+                    .host
+                    .call(|m| {
+                        m.debugger.step_out(&mut m.xbox).map_err(Status::failed_precondition)?;
+                        Ok::<_, Status>(settle(m))
+                    })
+                    .await??;
+                return Ok(Response::new(cdp::StepReply { pause: Some(pause) }));
+            }
         };
         let pause = self
             .host
@@ -520,23 +550,38 @@ impl Breakpoints for Cdp {
             .breakpoint
             .ok_or_else(|| Status::invalid_argument("no breakpoint"))?;
         cpu(&b.cpu)?;
-        match b.kind() {
-            cdp::BreakpointKind::Unspecified | cdp::BreakpointKind::Execute => {}
-            _ => return Err(Status::unimplemented("watchpoints")),
+        let kind = match b.kind() {
+            cdp::BreakpointKind::Unspecified | cdp::BreakpointKind::Execute => {
+                debug::PointKind::Execute
+            }
+            cdp::BreakpointKind::Read => debug::PointKind::Read,
+            cdp::BreakpointKind::Write => debug::PointKind::Write,
+            cdp::BreakpointKind::Access => debug::PointKind::Access,
+        };
+        if b.action() == cdp::BreakpointAction::Log {
+            return Err(Status::unimplemented("log points"));
         }
-        if !b.condition.is_empty() || b.action() == cdp::BreakpointAction::Log {
-            return Err(Status::unimplemented("conditions and log points"));
-        }
-        let at = b.address.ok_or_else(|| Status::invalid_argument("no address"))?;
+        let at = b.address.clone().ok_or_else(|| Status::invalid_argument("no address"))?;
         if !at.space.is_empty() && at.space != CPU {
-            return Err(Status::invalid_argument("execute breakpoints are in the x86 space"));
+            return Err(Status::invalid_argument(
+                "breakpoints and watchpoints are on linear (x86) addresses",
+            ));
         }
-        let address = linear(at.address)?;
+        let spec = debug::PointSpec {
+            kind,
+            address: linear(at.address)?,
+            length: u32::try_from(b.length.clamp(1, 0x1_0000)).unwrap_or(4),
+            temporary: b.temporary,
+            hit_target: b.hit_target,
+            condition: b.condition,
+            label: b.label,
+        };
         let set = self
             .host
             // A new breakpoint is armed (SetEnabled disarms it).
-            .call(move |m| m.debugger.set_breakpoint(address, b.temporary, b.hit_target, b.label))
-            .await?;
+            .call(move |m| m.debugger.set_point(spec))
+            .await?
+            .map_err(Status::invalid_argument)?;
         Ok(Response::new(cdp::SetBreakpointReply { breakpoint: Some(breakpoint(&set)) }))
     }
 
