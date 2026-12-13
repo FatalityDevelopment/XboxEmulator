@@ -51,6 +51,7 @@ struct Worker {
     recv: Receiver<Box<Nv2a>>,
     /// Set by the thread when it sends the chip back.
     back: Arc<AtomicBool>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     notify: Arc<std::sync::Mutex<Option<Notify>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -196,6 +197,7 @@ impl GpuSlot {
     }
 
     /// What to call when the chip comes back.
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn set_notify(&mut self, f: Option<Notify>) {
         if let Some(w) = &self.worker
             && let Ok(mut n) = w.notify.lock()
