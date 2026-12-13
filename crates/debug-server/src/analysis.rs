@@ -589,7 +589,7 @@ pub(crate) fn run_cheats(m: &mut crate::Machine) {
     if frame != m.cheat_frame {
         m.cheat_frame = frame;
         if m.cheats.any_enabled() {
-            m.cheats.run(&mut m.xbox);
+            m.cheats.run(&mut m.xbox, frame);
         }
     }
 }

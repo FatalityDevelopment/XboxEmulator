@@ -28,6 +28,8 @@
 //! - `E`: `Ennnvvvv caaaaaaa`: the same over the next n lines, 16 bits (c's
 //!   top bit 0) or 8 bits (`Ennn00vv` with c's top bit 1) at A, c's
 //!   comparison as `D`'s.
+//! - `C`: `Cnnn0000 0000mmmm`: run the next n lines only on frames whose
+//!   count has none of m's bits set (m = N - 1 runs them every Nth frame).
 //!
 //! Lines that are not two 8-digit hex words (titles, notes) are skipped.
 
@@ -98,7 +100,7 @@ pub fn parse(format: &str, text: &str) -> Result<Code, Errors> {
         // Anything else is a title or a note.
         if let Some((a, b)) = code_line(line) {
             let kind = a >> 28;
-            if matches!(kind, 0x8..=0xC | 0xF) {
+            if matches!(kind, 0x8..=0xB | 0xF) {
                 errors.insert(i as u32 + 1, format!("no code type {kind:X}"));
             }
             lines.push((a, b));
@@ -122,8 +124,8 @@ fn holds(c: u32, now: u32, v: u32) -> bool {
 }
 
 impl Code {
-    /// Runs the code once.
-    pub fn run(&self, bus: &mut impl CheatBus) {
+    /// Runs the code once, in frame `frame` (for `C` codes).
+    pub fn run(&self, bus: &mut impl CheatBus, frame: u64) {
         let lines = &self.lines;
         let mut i = 0;
         while i < lines.len() {
@@ -219,6 +221,12 @@ impl Code {
                             _ => old ^ value,
                         };
                         bus.write(bytes, addr, new);
+                    }
+                }
+                0xC => {
+                    let count = ((a >> 16) & 0xFFF) as usize;
+                    if frame & u64::from(v & 0xFFFF) != 0 {
+                        i += count;
                     }
                 }
                 0xD => {
@@ -340,9 +348,9 @@ impl Cheats {
     }
 
     /// Runs the enabled cheats (once a frame).
-    pub fn run(&self, bus: &mut impl CheatBus) {
+    pub fn run(&self, bus: &mut impl CheatBus, frame: u64) {
         for cheat in self.list.iter().filter(|c| c.enabled) {
-            cheat.code.run(bus);
+            cheat.code.run(bus, frame);
         }
     }
 }
@@ -372,7 +380,7 @@ mod tests {
     }
 
     fn run(text: &str, ram: &mut Ram) {
-        parse("xbox-raw", text).unwrap().run(ram);
+        parse("xbox-raw", text).unwrap().run(ram, 0);
     }
 
     fn word(ram: &mut Ram, at: u32) -> u32 {
@@ -438,12 +446,22 @@ mod tests {
         cheats.add("", "a", "", "00000010 00000002", true).unwrap();
         assert_eq!(cheats.list().len(), 1);
         let mut ram = Ram(vec![0; 0x100]);
-        cheats.run(&mut ram);
+        cheats.run(&mut ram, 0);
         assert_eq!(ram.0[0x10], 2);
         let errors = cheats.add("", "b", "xbox-raw", "note\nF0000000 00000000", true).unwrap_err();
         assert_eq!(errors.keys().copied().collect::<Vec<_>>(), [2]);
         assert!(cheats.set_enabled("a", false));
         assert!(!cheats.any_enabled());
         assert!(cheats.remove("a"));
+    }
+
+    #[test]
+    fn timers_run_every_nth_frame() {
+        let code = parse("xbox-raw", "C0010000 00000003\n30000001 00000010").unwrap();
+        let mut ram = Ram(vec![0; 0x100]);
+        for frame in 0..8 {
+            code.run(&mut ram, frame);
+        }
+        assert_eq!(ram.0[0x10], 2, "frames 0 and 4");
     }
 }
