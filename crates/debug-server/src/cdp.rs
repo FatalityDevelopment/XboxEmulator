@@ -54,7 +54,7 @@ const SERVICES: [&str; 14] = [
 ];
 
 /// Optional features implemented (the protocol's capability names).
-const CAPABILITIES: [&str; 19] = [
+const CAPABILITIES: [&str; 20] = [
     "breakpoints.exec",
     "execution.step-over",
     "execution.run-to",
@@ -64,6 +64,7 @@ const CAPABILITIES: [&str; 19] = [
     "memory.translate",
     "code.disassemble",
     "code.search",
+    "code.assemble",
     "search",
     "snapshots",
     "snapshots.history",
@@ -756,8 +757,24 @@ impl Code for Cdp {
         Ok(Response::new(cdp::DisassembleReply { instructions }))
     }
 
-    async fn assemble(&self, _: Request<cdp::AssembleRequest>) -> Reply<cdp::AssembleReply> {
-        Err(Status::unimplemented("the assembler"))
+    async fn assemble(&self, request: Request<cdp::AssembleRequest>) -> Reply<cdp::AssembleReply> {
+        let r = request.into_inner();
+        if !r.isa.is_empty() && r.isa != "x86" {
+            return Err(Status::invalid_argument(format!("no isa {:?} (x86)", r.isa)));
+        }
+        let address = linear(r.address)?;
+        let symbols =
+            r.symbols.iter().map(|(name, &a)| (name.to_ascii_lowercase(), a as u32)).collect();
+        let listing = debug::assemble_lines(&r.source, address, &symbols);
+        Ok(Response::new(cdp::AssembleReply {
+            data: listing.bytes,
+            errors: listing
+                .errors
+                .into_iter()
+                .map(|(line, message)| cdp::AssembleError { line, column: 1, message })
+                .collect(),
+            line_addresses: listing.lines.into_iter().map(|(l, a)| (l, u64::from(a))).collect(),
+        }))
     }
 
     async fn search(

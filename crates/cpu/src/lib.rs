@@ -25,6 +25,7 @@
 
 mod alu;
 mod arch;
+pub mod asm;
 mod bus;
 mod cpu;
 mod cpuid;
@@ -45,6 +46,7 @@ mod system;
 mod x87;
 
 pub use arch::{Arch, X87};
+pub use asm::{AsmError, Listing, assemble, assemble_lines};
 pub use bus::Bus;
 pub use cpu::{Cpu, cr0, cr4, reg};
 pub use disasm::{Disassembly, disassemble};

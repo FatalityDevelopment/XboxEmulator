@@ -37,10 +37,11 @@ and snapshots with diffs and history; cheats in `xbox-raw` (CodeBreaker's
 raw layout on linear addresses: writes, increments, slides, copies,
 pointer writes, bitwise and conditions), run once a frame; the kernel's
 threads (state, wait reason, entry, stack) and call stacks (the EBP
-chain, else a scan for return addresses).
+chain, else a scan for return addresses); the assembler (Intel syntax, the
+integer, x87 and SSE1 instructions, checked against LLVM's encodings).
 
 Not served yet (Studio greys them out or reports UNIMPLEMENTED):
-watchpoints, conditions and log points, step out, the assembler, audio,
+watchpoints, conditions and log points, step out, audio,
 storage, symbols and modules.
 
 ## The plan
