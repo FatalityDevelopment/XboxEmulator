@@ -13,12 +13,16 @@
 //!    `align`) and x86 instructions in Intel syntax (`xbox_cpu::asm`).
 //!    Labels are named `:label` (or bare) in operands.
 //!
+//! Between them, [`lower`] turns CDS's statements into x86 (`setreg`,
+//! `mem[...] op= value`, `pointer`, run-time `if`/`while`/`repeat`,
+//! functions and calls), cheat codes (`freeze`, `cond`, `timer`) and
+//! sidecars (`assert`, `breakpoint`, `watchpoint`, `log`).
+//!
 //! Patch bytes become raw writes (`0` 8-bit, `1` 16-bit, `2` 32-bit, on
 //! linear addresses below 0x1000_0000); a line of two 8-digit hex words is
-//! a code kept as written. Run-time `if`/`while` and the other statements
-//! the sister dialects lower to code are not in this dialect yet: they are
-//! reported, and the instructions do the same job.
+//! a code kept as written.
 
+mod lower;
 mod preprocess;
 pub mod stdlib;
 mod text;
@@ -89,6 +93,8 @@ pub struct Compiled {
     pub diagnostics: Vec<Diagnostic>,
     /// The script's own labels (`scope` ones as `Scope.label`), lower-case.
     pub labels: HashMap<String, u32>,
+    /// Asserts, breakpoints, watchpoints and logs.
+    pub sidecars: Vec<Sidecar>,
 }
 
 impl Compiled {
@@ -124,27 +130,6 @@ pub fn compile(source: &str, options: &Options) -> Compiled {
     compile_with(source, options, &read_file)
 }
 
-/// Statements of the sister dialects this one does not have yet.
-const NOT_YET: [&str; 17] = [
-    "if",
-    "else",
-    "endif",
-    "while",
-    "endwhile",
-    "repeat",
-    "endrepeat",
-    "function",
-    "return",
-    "setreg",
-    "pointer",
-    "freeze",
-    "cond",
-    "endcond",
-    "timer",
-    "endtimer",
-    "mem",
-];
-
 /// What a pass made.
 #[derive(Default)]
 struct Output {
@@ -153,6 +138,114 @@ struct Output {
     /// Codes written as codes.
     cheats: Vec<(u32, u32, Line)>,
     labels: HashMap<String, u32>,
+    sidecars: Vec<(Sidecar, Line)>,
+}
+
+/// A watchpoint's access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Access {
+    /// Loads.
+    Read,
+    /// Stores.
+    Write,
+    /// Both.
+    ReadWrite,
+}
+
+/// An assert's comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AssertOp {
+    /// `==`
+    Equal,
+    /// `!=`
+    NotEqual,
+    /// `<`: memory below the value.
+    Less,
+    /// `>`: memory above the value.
+    Greater,
+}
+
+/// What a script asks the debugger for besides its codes.
+#[allow(missing_docs)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sidecar {
+    Assert { address: u32, op: AssertOp, value: u32, line: usize },
+    Breakpoint { address: u32, line: usize },
+    Watchpoint { address: u32, size: u32, access: Access, line: usize },
+    Log { message: String, line: usize },
+}
+
+/// A `.sidecar kind rest` line (from `assert`, `breakpoint`, `watchpoint`,
+/// `log`, `print`), at `at`.
+fn sidecar(
+    text: &str,
+    at: u32,
+    placed: bool,
+    known: &HashMap<String, u32>,
+    external: &HashMap<String, u32>,
+) -> Result<Sidecar, String> {
+    let kind = first_word(text);
+    let rest = text[kind.len()..].trim();
+    let value = |t: &str| evaluate(t, known, external).map(|v| v as u32);
+    match kind {
+        "log" | "print" => string_bytes(rest)
+            .map(|b| Sidecar::Log { message: String::from_utf8_lossy(&b).into_owned(), line: 0 })
+            .ok_or_else(|| format!("{kind} \"text\".")),
+        "breakpoint" if rest.is_empty() => {
+            if placed {
+                Ok(Sidecar::Breakpoint { address: at, line: 0 })
+            } else {
+                Err("breakpoint without an address before the first address directive.".into())
+            }
+        }
+        "breakpoint" => Ok(Sidecar::Breakpoint { address: value(rest)?, line: 0 }),
+        "watchpoint" => {
+            let mut parts: Vec<&str> = rest.split_whitespace().collect();
+            let access = match parts.first().map(|p| p.to_lowercase()).as_deref() {
+                Some("read") => Some(Access::Read),
+                Some("write") => Some(Access::Write),
+                Some("rw") => Some(Access::ReadWrite),
+                _ => None,
+            };
+            if access.is_some() {
+                parts.remove(0);
+            }
+            let address = match parts.len() {
+                1 | 2 => value(parts[0])?,
+                _ => return Err("watchpoint [read|write|rw] address [size].".into()),
+            };
+            let size = parts
+                .get(1)
+                .and_then(|s| s.parse().ok())
+                .filter(|s| matches!(s, 1 | 2 | 4))
+                .unwrap_or(4);
+            Ok(Sidecar::Watchpoint {
+                address,
+                size,
+                access: access.unwrap_or(Access::Write),
+                line: 0,
+            })
+        }
+        _ => {
+            let usage = "assert mem[address] OP value, OP = == != < >.";
+            let inner = rest.strip_prefix("mem").ok_or(usage)?;
+            let inner =
+                inner.strip_prefix(|c| c == '.').map_or(inner, |r| r.get(1..).unwrap_or(""));
+            let inner = inner.strip_prefix('[').ok_or(usage)?;
+            let (address, tail) = inner.split_once(']').ok_or(usage)?;
+            let tail = tail.trim();
+            let (op, v) = [
+                ("==", AssertOp::Equal),
+                ("!=", AssertOp::NotEqual),
+                ("<", AssertOp::Less),
+                (">", AssertOp::Greater),
+            ]
+            .iter()
+            .find_map(|(t, op)| tail.strip_prefix(t).map(|v| (*op, v)))
+            .ok_or(usage)?;
+            Ok(Sidecar::Assert { address: value(address)?, op, value: value(v)?, line: 0 })
+        }
+    }
 }
 
 /// A value: a number, a label (`:name` or bare), or a sum of them.
@@ -305,13 +398,24 @@ fn pass(
                 }
                 _ => fail("CDS0013", format!("align {rest}: a power of two")),
             },
-            w if NOT_YET.contains(&w) => fail(
-                "CDS0050",
-                format!(
-                    "`{w}` is not in the Xbox dialect yet: write it with x86 instructions \
-                     (cmp and a conditional jump, mov to memory)"
-                ),
-            ),
+            ".equ" => {
+                let args = text::split_arguments(rest);
+                match (&args[..], args.get(1).map(|v| evaluate(v, known, external))) {
+                    ([name, _], Some(Ok(v))) => {
+                        out.labels.insert(name.to_lowercase(), v as u32);
+                    }
+                    (_, Some(Err(e))) => fail("CDS0010", e),
+                    _ => fail("CDS0005", "extern function name(a) at ADDRESS.".into()),
+                }
+            }
+            ".sidecar" => {
+                if last {
+                    match sidecar(rest, at, placed, known, external) {
+                        Ok(s) => out.sidecars.push((s, line.clone())),
+                        Err(e) => fail("CDS0001", e),
+                    }
+                }
+            }
             _ => {
                 if !placed && last {
                     warning(
@@ -366,6 +470,7 @@ pub fn compile_with(
     let mut pre = preprocess::Preprocessor::new(read, options.base_dir.as_deref());
     let lines = pre.run(source);
     let mut raw = std::mem::take(&mut pre.diagnostics);
+    let lines = lower::Lowering::new(&mut raw).run(lines);
 
     let external: HashMap<String, u32> =
         options.labels.iter().map(|(k, &v)| (k.to_lowercase(), v)).collect();
@@ -421,7 +526,21 @@ pub fn compile_with(
     diagnostics.sort_by_key(|d| d.line);
     diagnostics.dedup();
 
-    Compiled { codes, words, diagnostics, labels: output.labels }
+    let sidecars = output
+        .sidecars
+        .into_iter()
+        .map(|(mut s, at)| {
+            match &mut s {
+                Sidecar::Assert { line, .. }
+                | Sidecar::Breakpoint { line, .. }
+                | Sidecar::Watchpoint { line, .. }
+                | Sidecar::Log { line, .. } => *line = at.origin,
+            }
+            s
+        })
+        .collect();
+    let labels = output.labels.into_iter().filter(|(name, _)| !lower::is_generated(name)).collect();
+    Compiled { codes, words, diagnostics, labels, sidecars }
 }
 
 /// Compiles a file: includes are relative to its folder.
@@ -452,6 +571,37 @@ impl Compiled {
             .iter()
             .map(|w| json!({"address": hex(w.address), "word": hex(w.value), "size": w.size}))
             .collect();
+        let sidecars: Vec<_> = self
+            .sidecars
+            .iter()
+            .map(|s| match s {
+                Sidecar::Assert { address, op, value, line } => json!({
+                    "kind": "assert", "address": hex(*address), "equal": *op == AssertOp::Equal,
+                    "op": match op {
+                        AssertOp::Equal => "==",
+                        AssertOp::NotEqual => "!=",
+                        AssertOp::Less => "<",
+                        AssertOp::Greater => ">",
+                    },
+                    "value": hex(*value), "line": line,
+                }),
+                Sidecar::Breakpoint { address, line } => {
+                    json!({"kind": "breakpoint", "address": hex(*address), "line": line})
+                }
+                Sidecar::Watchpoint { address, size, access, line } => json!({
+                    "kind": "watchpoint", "address": hex(*address), "size": size,
+                    "access": match access {
+                        Access::Read => "read",
+                        Access::Write => "write",
+                        Access::ReadWrite => "readwrite",
+                    },
+                    "line": line,
+                }),
+                Sidecar::Log { message, line } => {
+                    json!({"kind": "log", "message": message, "line": line})
+                }
+            })
+            .collect();
         let diagnostics: Vec<_> = self
             .diagnostics
             .iter()
@@ -468,7 +618,7 @@ impl Compiled {
         json!({
             "errors": self.has_errors(),
             "cpu": "x86",
-            "codes": codes, "words": words, "sidecars": [], "diagnostics": diagnostics,
+            "codes": codes, "words": words, "sidecars": sidecars, "diagnostics": diagnostics,
         })
     }
 }
@@ -568,11 +718,12 @@ mod tests {
 
     #[test]
     fn errors_point_at_their_lines() {
-        let c = build("address $1000\nnop\nfrob eax\nif eax == 3\nendif\naddress $80000000\nnop\n");
+        let c = build("address $1000\nnop\nfrob eax\nwhile eax\nendif\naddress $80000000\nnop\n");
         let lines: Vec<(usize, &str)> =
             c.diagnostics.iter().map(|d| (d.line, d.code.as_deref().unwrap_or(""))).collect();
         assert!(lines.contains(&(3, "CDS0030")), "{lines:?}");
-        assert!(lines.contains(&(4, "CDS0050")), "{lines:?}");
+        assert!(lines.contains(&(4, "CDS0004")), "{lines:?}");
+        assert!(lines.contains(&(5, "CDS0031")), "{lines:?}");
         assert!(lines.contains(&(7, "CDS0040")), "{lines:?}");
         assert!(c.has_errors());
     }
@@ -582,5 +733,126 @@ mod tests {
         let c = build("address $00300000\ninclude \"StdLib/stdlib.cds\"\n");
         assert!(!c.has_errors(), "{:?}", c.diagnostics);
         assert!(c.labels.contains_key("memcpy") && c.labels.contains_key("strlen"));
+    }
+
+    /// The patch's bytes from `from`, as instructions.
+    fn listing(c: &Compiled, from: u32) -> Vec<String> {
+        let mut bytes = Vec::new();
+        for w in &c.words {
+            let at = (w.address - from) as usize;
+            bytes.resize(bytes.len().max(at + w.size as usize), 0);
+            bytes[at..at + w.size as usize]
+                .copy_from_slice(&w.value.to_le_bytes()[..w.size as usize]);
+        }
+        let mut out = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let d = xbox_cpu::disassemble(&bytes[at..], from + at as u32, true);
+            out.push(d.text);
+            at += d.len.max(1);
+        }
+        out
+    }
+
+    #[test]
+    fn statements_lower_to_x86() {
+        let c = build(
+            "address $00100000\n\
+             setreg ebx, $10\n\
+             mem.w[$00123456] = 99\n\
+             mem.b[esi + 4] += 1\n\
+             if eax == 3\n\
+                 mov ecx, 1\n\
+             else\n\
+                 mov ecx, 2\n\
+             endif\n",
+        );
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        assert_eq!(
+            listing(&c, 0x10_0000),
+            [
+                "mov ebx, 0x10",
+                "mov dword ptr [0x123456], 0x63",
+                "add byte ptr [esi + 0x4], 0x1",
+                "cmp eax, 0x3",
+                "jne 0x100026",
+                "mov ecx, 0x1",
+                "jmp 0x10002b",
+                "mov ecx, 0x2",
+            ]
+        );
+    }
+
+    #[test]
+    fn loops_functions_and_pointers() {
+        let c = build(
+            "address $00100000\n\
+             repeat 3\n\
+                 inc eax\n\
+             endrepeat\n\
+             add2(1, 2)\n\
+             pointer $00200000 + $10 + 4 = 7\n\
+             ret\n\
+             function add2(a, b) {\n\
+                 mov eax, a\n\
+                 add eax, b\n\
+                 return\n\
+             }\n",
+        );
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        let l = listing(&c, 0x10_0000);
+        let text = l.join("\n");
+        for expected in [
+            "push ecx\nmov ecx, 0x3\npush ecx\ninc eax\npop ecx\ndec ecx\njne",
+            "push 0x2\npush 0x1\ncall",
+            "add esp, 0x8",
+            "push eax\nmov eax, dword ptr [0x200000]\ntest eax, eax\nje",
+            "mov eax, dword ptr [eax + 0x10]\ntest eax, eax\nje",
+            "mov dword ptr [eax + 0x4], 0x7\npop eax",
+            "push ebp\nmov ebp, esp\nmov eax, dword ptr [ebp + 0x8]\nadd eax, dword ptr [ebp + 0xc]\nmov esp, ebp\npop ebp\nret",
+        ] {
+            assert!(text.contains(expected), "{expected}\nin\n{text}");
+        }
+        assert!(c.labels.contains_key("add2"));
+        assert!(!c.labels.keys().any(|k| k.starts_with("__cds")));
+    }
+
+    #[test]
+    fn cheat_statements_and_sidecars() {
+        let c = build(
+            "freeze half $00200000 = $270F\n\
+             cond mem[$00200010] == 1\n\
+                 freeze byte $00200020 = 5\n\
+                 00200024 00000001\n\
+             endcond\n\
+             timer 4\n\
+                 freeze $00200030 = $12345678\n\
+             endtimer\n\
+             extern function SetHealth(v) at $00012000\n\
+             address $00100000\n\
+             call :SetHealth\n\
+             breakpoint\n\
+             watchpoint rw $00200000 2\n\
+             assert mem[$00200000] == 9999\n\
+             log \"done\"\n",
+        );
+        assert!(!c.has_errors(), "{:?}", c.diagnostics);
+        let text = c.code_text();
+        assert!(
+            text.ends_with(
+                "10200000 0000270F\nE0020001 00200010\n00200020 00000005\n00200024 00000001\n\
+                 C0010000 00000003\n20200030 12345678\n"
+            ),
+            "{text}"
+        );
+        assert_eq!(c.labels["sethealth"], 0x12000);
+        let json = c.to_json();
+        let sidecars = json["sidecars"].as_array().unwrap();
+        assert_eq!(sidecars.len(), 4);
+        assert_eq!(sidecars[0]["kind"], "breakpoint");
+        assert_eq!(sidecars[0]["address"], "00100005");
+        assert_eq!(sidecars[1]["access"], "readwrite");
+        assert_eq!(sidecars[2]["value"], "0000270F");
+        assert_eq!(sidecars[3]["message"], "done");
     }
 }
