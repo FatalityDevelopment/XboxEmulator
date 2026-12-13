@@ -9,6 +9,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+xbox-cds = { path = "../cds" }
 xbox-cpu = { path = "../cpu" }
 xbox-debug-server = { path = "../debug-server" }
 xbox-disc = { path = "../disc" }
