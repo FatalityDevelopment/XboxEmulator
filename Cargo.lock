@@ -1749,6 +1749,7 @@ dependencies = [
 name = "xbox-debug"
 version = "0.1.0"
 dependencies = [
+ "regex",
  "xbox-cpu",
  "xbox-system",
 ]
