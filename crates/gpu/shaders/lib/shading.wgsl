@@ -1,6 +1,11 @@
 // The NV2A's texture units, fog and register combiners, shared by the
 // compute renderer (`draw.wgsl`) and the graphics renderer's fragment
-// shaders. The includer defines `word`, `fword` and `rdt` (see draw.wgsl).
+// shaders. The includer defines `word`, `fword` and `rdt` (see draw.wgsl),
+// and `fixed_unit(u)`: unit `u`'s colour format (7–0), cube flag (8) and
+// stage mode (13–9) with bit 31 set when they are fixed for the shader
+// (constants the driver folds: each shader then holds only the texture
+// path its units take, not every format's), else 0 to read them from the
+// job.
 
 // ---- Texture units --------------------------------------------------------
 
@@ -26,6 +31,10 @@ fn u_level(u: u32, l: u32) -> vec3<u32> {
 }
 
 fn u_color(u: u32) -> u32 {
+    let k = fixed_unit(u);
+    if (k >> 31u) != 0u {
+        return k & 0xFFu;
+    }
     return (u_format(u) >> 8u) & 0xFFu;
 }
 
@@ -61,6 +70,10 @@ fn u_unnormalized(u: u32) -> bool {
 }
 
 fn u_cube(u: u32) -> bool {
+    let k = fixed_unit(u);
+    if (k >> 31u) != 0u {
+        return ((k >> 8u) & 1u) != 0u;
+    }
     return (u_format(u) & 4u) != 0u;
 }
 
@@ -528,6 +541,10 @@ fn stages() -> u32 { return word(SHADER + 0u); }
 fn shadow_func() -> u32 { return word(SHADER + 1u); }
 
 fn stage_mode(u: u32) -> u32 {
+    let k = fixed_unit(u);
+    if (k >> 31u) != 0u {
+        return (k >> 9u) & 0x1Fu;
+    }
     return (stages() >> (5u * u)) & 0x1Fu;
 }
 

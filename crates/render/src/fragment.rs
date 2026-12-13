@@ -3,14 +3,17 @@
 //!
 //! A draw's state (the job's words up to its triangles, see
 //! `xbox_gpu::host`) fixes the shape of its shader: which texture units
-//! sample and how, fog, whether the register combiners run and with which
+//! sample and how (with each sampling unit's colour format and whether it
+//! is a cube map), fog, whether the register combiners run and with which
 //! inputs and outputs per stage, the final combiner, and the alpha test.
 //! Those words are the shader's [`key`]; [`source`] writes WGSL that calls
 //! the shared shading code (`xbox_gpu::SHADER_SHADING`) with them as
-//! constants, so the driver folds the combiners into straight-line code.
-//! Everything else (texture addresses and formats, colours, factors,
-//! reference values) the shader still reads from the draw's state at run
-//! time, so one shader serves every draw of that shape.
+//! constants, so the driver folds the combiners into straight-line code
+//! and keeps only the texture decoding the units need (a shader with every
+//! format's decoding in it took a driver seconds to build, about seven
+//! times as long). Everything else (texture addresses and sizes, colours,
+//! factors, reference values) the shader still reads from the draw's state
+//! at run time, so one shader serves every draw of that shape.
 
 use std::fmt::Write;
 
@@ -19,6 +22,8 @@ mod at {
     pub(super) const SHADER: usize = 32;
     pub(super) const FRAGMENT: usize = 48;
     pub(super) const COMBINERS: usize = 72;
+    pub(super) const UNITS: usize = 128;
+    pub(super) const UNIT_WORDS: usize = 64;
 }
 
 /// Texture stage modes (the shader stage program field).
@@ -35,7 +40,21 @@ pub(crate) fn key(state: &[u32]) -> Vec<u32> {
     let mut key = vec![s(0), s(1), s(4), s(5), f(0), f(1), u32::from(clamps_depth(state))];
     key.extend((0..32).map(c));
     key.extend([c(48), c(49), c(50), c(52)]);
+    key.extend((0..4).map(|u| fixed_unit(state, u)));
     key
+}
+
+/// Unit `u`'s setup as the shading code's `fixed_unit` takes it, for a
+/// unit that samples: its colour format (7–0), cube flag (8) and stage
+/// mode (13–9), with bit 31 set; 0 for one that does not (its setup is
+/// read from the draw's state).
+fn fixed_unit(state: &[u32], u: usize) -> u32 {
+    let mode = stage_mode(state, u);
+    if !matches!(mode, PROJECT2D | PROJECT3D | CUBEMAP) {
+        return 0;
+    }
+    let format = state[at::UNITS + u * at::UNIT_WORDS + 1];
+    1 << 31 | mode << 9 | (format & 4) << 6 | (format >> 8) & 0xFF
 }
 
 /// Whether the draw's depth clip range is narrower than its zeta
@@ -58,6 +77,11 @@ pub(crate) fn source(state: &[u32]) -> String {
     let mut out = String::with_capacity(64 * 1024);
     out.push_str(HEADER);
     out.push_str(xbox_gpu::SHADER_COMMON);
+    out.push_str("fn fixed_unit(u: u32) -> u32 {\n    switch u {\n");
+    for u in 0..4 {
+        let _ = writeln!(out, "        case {u}u: {{ return {}u; }}", fixed_unit(state, u));
+    }
+    out.push_str("        default: { return 0u; }\n    }\n}\n");
     out.push_str(xbox_gpu::SHADER_SHADING);
     let clamp = clamps_depth(state);
     out.push_str(IN);

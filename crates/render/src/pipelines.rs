@@ -10,8 +10,8 @@
 //! So the emulation thread asks first: a draw whose pipeline is [`Ready`]
 //! goes to the renderer; one whose pipeline is not is drawn in software
 //! (the same picture, slower), and the renderer is asked once to build it
-//! ([`Builder`], on a thread of its own). A pipeline that cannot be built
-//! is marked broken: its draws stay in software.
+//! ([`Builder`], on threads of their own, several at once). A pipeline
+//! that cannot be built is marked broken: its draws stay in software.
 
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -132,13 +132,20 @@ pub(crate) struct Built {
     pub(crate) took: Duration,
 }
 
-/// The thread that builds pipelines. Dropping it waits for the build under
-/// way (it must go before the device it builds on).
+/// The threads that build pipelines. Dropping it waits for the builds
+/// under way (they must go before the device they build on).
 #[derive(Debug)]
 pub(crate) struct Builder {
     jobs: Option<Sender<Job>>,
     done: Receiver<Built>,
-    thread: Option<JoinHandle<()>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+/// How many pipelines build at once: a driver compiles one shader on one
+/// core, for up to seconds, and a new area of a game asks for dozens; the
+/// emulation and render threads keep a core each.
+fn workers() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get().saturating_sub(3)).clamp(1, 6)
 }
 
 impl Builder {
@@ -146,35 +153,19 @@ impl Builder {
     /// vertex shader (SPIR-V).
     pub(crate) fn new(builder: PipelineBuilder, screen: Vec<u32>) -> Self {
         let (jobs, inbox) = channel::<Job>();
+        let inbox = Arc::new(Mutex::new(inbox));
         let (outbox, done) = channel();
-        let thread = std::thread::Builder::new()
-            .name("xbox-pipelines".into())
-            .spawn(move || {
-                for job in inbox {
-                    let start = Instant::now();
-                    let vertex = match &job.vertex {
-                        VertexKey::Screen => Ok(screen.clone()),
-                        VertexKey::Fixed => crate::vertex::compile(&crate::vertex::source(None)),
-                        VertexKey::Program(p) => {
-                            crate::vertex::compile(&crate::vertex::source(Some(p)))
-                        }
-                    };
-                    let pipeline = vertex
-                        .and_then(|v| {
-                            crate::fragment::compile(&crate::fragment::source(&job.state))
-                                .map(|f| (v, f))
-                        })
-                        .map_err(Error)
-                        .and_then(|(v, f)| builder.build(&v, &f));
-                    let built =
-                        Built { key: job.key, hash: job.hash, pipeline, took: start.elapsed() };
-                    if outbox.send(built).is_err() {
-                        return;
-                    }
-                }
+        let threads = (0..workers())
+            .filter_map(|i| {
+                let (inbox, outbox) = (inbox.clone(), outbox.clone());
+                let (builder, screen) = (builder.clone(), screen.clone());
+                std::thread::Builder::new()
+                    .name(format!("xbox-pipelines-{i}"))
+                    .spawn(move || work(&builder, &screen, &inbox, &outbox))
+                    .ok()
             })
-            .ok();
-        Self { jobs: Some(jobs), done, thread }
+            .collect();
+        Self { jobs: Some(jobs), done, threads }
     }
 
     /// Asks for the pipeline with `key` (and `hash`) for draws with
@@ -194,8 +185,39 @@ impl Builder {
 impl Drop for Builder {
     fn drop(&mut self) {
         self.jobs = None;
-        if let Some(thread) = self.thread.take() {
+        for thread in self.threads.drain(..) {
             let _ = thread.join();
+        }
+    }
+}
+
+/// A worker: builds the jobs it takes from `inbox` until the builder goes.
+fn work(
+    builder: &PipelineBuilder,
+    screen: &[u32],
+    inbox: &Mutex<Receiver<Job>>,
+    outbox: &Sender<Built>,
+) {
+    loop {
+        // The lock is held only while waiting for a job, not while building.
+        let Ok(job) = inbox.lock().map_err(drop).and_then(|r| r.recv().map_err(drop)) else {
+            return;
+        };
+        let start = Instant::now();
+        let vertex = match &job.vertex {
+            VertexKey::Screen => Ok(screen.to_vec()),
+            VertexKey::Fixed => crate::vertex::compile(&crate::vertex::source(None)),
+            VertexKey::Program(p) => crate::vertex::compile(&crate::vertex::source(Some(p))),
+        };
+        let pipeline = vertex
+            .and_then(|v| {
+                crate::fragment::compile(&crate::fragment::source(&job.state)).map(|f| (v, f))
+            })
+            .map_err(Error)
+            .and_then(|(v, f)| builder.build(&v, &f));
+        let built = Built { key: job.key, hash: job.hash, pipeline, took: start.elapsed() };
+        if outbox.send(built).is_err() {
+            return;
         }
     }
 }

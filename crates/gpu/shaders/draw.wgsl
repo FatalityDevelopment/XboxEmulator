@@ -258,6 +258,11 @@ fn inside(p: Vertex, q: Vertex, x: f32, y: f32) -> bool {
     return e > 0.0 || (e == 0.0 && top_left(p, q));
 }
 
+// One shader for every draw: the units' setup comes from the job.
+fn fixed_unit(u: u32) -> u32 {
+    return 0u;
+}
+
 // #include lib/shading.wgsl
 
 // ---- Per-fragment tests and blending --------------------------------------
