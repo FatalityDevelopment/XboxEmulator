@@ -853,6 +853,16 @@ impl Geometry {
         self.gpu && self.raw.is_empty() && self.inline.is_empty()
     }
 
+    /// Replays the combiner methods a save state does not hold, from
+    /// Kelvin's method record `state` (indexed by method / 4).
+    pub(crate) fn replay_combiners(&mut self, state: &[u32]) {
+        for method in [0x1E20u32, 0x1E24] {
+            if let Some(&v) = state.get(method as usize / 4) {
+                self.combiners.method(method, v);
+            }
+        }
+    }
+
     /// ARRAY_ELEMENT16 (0x1800): vertices `v & 0xFFFF` and `v >> 16`.
     pub(crate) fn array_element16(&mut self, v: u32, ram: &mut [u8]) {
         self.array_elements16(&[v], ram);

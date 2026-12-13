@@ -767,12 +767,12 @@ fn a_passthru_stage_hands_the_combiners_its_texture_coordinates() {
 
 #[test]
 fn programmed_combiners_make_the_colour() {
-    // One stage that does nothing; the final combiner outputs factor 0
-    // (D = register 1), alpha from it too (G).
+    // One stage that does nothing; the final combiner outputs its own
+    // constant 0 (D = register 1), alpha from it too (G).
     let mut w = vec![
         header(0, 0x1E60, 1),
         1,
-        header(0, 0x0A60, 1),
+        header(0, 0x1E20, 1),
         0xFF12_3456,
         header(0, 0x0288, 2),
         1,                  // D = constant 0

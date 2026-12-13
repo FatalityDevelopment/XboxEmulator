@@ -861,7 +861,9 @@ fn combine_stage(s: u32, control: u32, ci: u32, co: u32, ai: u32, ao: u32) {
 
 // The final combiner (after the stages), on words `f0w` and `f1w`.
 fn combine_final(f0w: u32, f1w: u32) -> vec4<f32> {
-    // The final combiner.
+    // The final combiner, with its own constants.
+    r1 = argb(c_word(53u));
+    r2 = argb(c_word(54u));
     let e = final_read((f1w >> 24u) & 0xFFu);
     let f = final_read((f1w >> 16u) & 0xFFu);
     r15 = e * f;

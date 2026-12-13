@@ -68,6 +68,11 @@ impl Kelvin {
         self.geometry.array_elements16(words, ram);
     }
 
+    /// Restores what a save state leaves out from Kelvin's method record.
+    pub(crate) fn replay(&mut self, state: &[u32]) {
+        self.geometry.replay_combiners(state);
+    }
+
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], pramin: &[u8]) {
         match method {
             0x0194 => self.dma_color = dma_object(pramin, v),

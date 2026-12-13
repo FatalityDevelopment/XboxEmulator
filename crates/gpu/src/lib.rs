@@ -619,6 +619,12 @@ impl Nv2a {
         self.kelvin.watch_pixel(at);
     }
 
+    /// Restores, after a save state is loaded, the state it leaves out (the
+    /// final combiner's constants) from the record of Kelvin's methods.
+    pub fn after_load(&mut self) {
+        self.kelvin.replay(&self.kelvin_state);
+    }
+
     /// The watched pixel's writes, oldest first (at most 512).
     #[must_use]
     pub fn pixel_history(&self) -> Vec<PixelWrite> {
