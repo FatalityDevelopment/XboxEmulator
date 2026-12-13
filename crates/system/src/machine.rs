@@ -975,6 +975,7 @@ impl Machine {
             self.aci.load(r)
         })?;
         r.section("nv2a", |r| self.gpu.get().load(r))?;
+        self.gpu.get().after_load();
         // States from before USB have none: the controllers start afresh.
         if r.remaining() == 0 {
             self.usb = [Ohci::usb0(), Ohci::usb1()];

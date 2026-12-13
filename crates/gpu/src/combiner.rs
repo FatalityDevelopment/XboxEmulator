@@ -10,6 +10,7 @@
 //! | 0x1E60 | control: stage count (7–0), mux on spare0.a's MSB (8), factor 0 / 1 per stage (12 / 16; clear: stage 0's for all) |
 //! | 0x0288 / 0x028C | final combiner: A B C D / E F G, then flags (7–0): clamp V1+R0 (7), complement V1 (6) and R0 (5) in it |
 //! | 0x02A8 | fog colour |
+//! | 0x1E20 / 0x1E24 | the final combiner's constant colours 0 and 1 (SET_SPECULAR_FOG_FACTOR) |
 //!
 //! An input byte: register (3–0), take the alpha (4), mapping (7–5). An
 //! output word: CD destination (3–0), AB (7–4), SUM (11–8), CD dot (12),
@@ -18,7 +19,10 @@
 //!
 //! Registers: 0 zero, 1 constant 0, 2 constant 1, 3 fog, 4 primary
 //! colour, 5 secondary colour, 8–11 textures 0–3, 12 spare0, 13 spare1;
-//! for the final stage only, 14 spare0 + secondary and 15 E × F.
+//! for the final stage only, 14 spare0 + secondary and 15 E × F, and the
+//! constants are its own (not the last stage's: Halo's walls came out
+//! black from a final combiner reading a stage's constant 0, whose alpha
+//! was 0).
 //! spare0.alpha starts as texture 0's alpha.
 //!
 //! Reference: the NV_register_combiners specification; NV097 method
@@ -56,6 +60,10 @@ pub(crate) struct Combiners {
     control: u32,
     final0: u32,
     final1: u32,
+    /// The final combiner's constants (not in save states: they are in
+    /// Kelvin's method record, which a load replays into them).
+    final_c0: u32,
+    final_c1: u32,
     fog: u32,
     /// A driver has set them up (until then the fragment path uses its
     /// stand-in).
@@ -91,6 +99,16 @@ impl Combiners {
             0x1E60 => self.control = v,
             0x0288 => self.final0 = v,
             0x028C => self.final1 = v,
+            // Constants, like the fog colour, are not a program: they leave
+            // `programmed` alone (a save state's replay must not change it).
+            0x1E20 => {
+                self.final_c0 = v;
+                return true;
+            }
+            0x1E24 => {
+                self.final_c1 = v;
+                return true;
+            }
             0x02A8 => {
                 self.fog = v;
                 return true;
@@ -101,7 +119,7 @@ impl Combiners {
         true
     }
 
-    /// The state as the host renderer's job holds it (`crate::host`): 53
+    /// The state as the host renderer's job holds it (`crate::host`): 55
     /// words.
     pub(crate) fn encode(&self, out: &mut [u32]) {
         for (i, part) in [
@@ -117,12 +135,14 @@ impl Combiners {
         {
             out[8 * i..8 * i + 8].copy_from_slice(part);
         }
-        out[48..53].copy_from_slice(&[
+        out[48..55].copy_from_slice(&[
             self.control,
             self.final0,
             self.final1,
             self.fog,
             u32::from(self.programmed),
+            self.final_c0,
+            self.final_c1,
         ]);
     }
 
@@ -184,7 +204,11 @@ impl Combiners {
                 self.factor1[i]
             );
         }
-        let _ = write!(out, "; final {:08x} {:08x}", self.final0, self.final1);
+        let _ = write!(
+            out,
+            "; final {:08x} {:08x} c0 {:08x} c1 {:08x}",
+            self.final0, self.final1, self.final_c0, self.final_c1
+        );
         out
     }
 
@@ -267,6 +291,8 @@ impl Combiners {
 
     /// The final combiner: A·B + (1−A)·C + D, alpha from G.
     fn final_stage(&self, regs: &mut [C4; 16]) -> C4 {
+        regs[1] = argb(self.final_c0);
+        regs[2] = argb(self.final_c1);
         let read = |regs: &[C4; 16], b: u32| -> [f32; 4] {
             let r = regs[(b & 0xF) as usize].map(|x| x.clamp(0.0, 1.0));
             let v = if b & 0x10 != 0 { [r[3]; 4] } else { r };
@@ -368,12 +394,24 @@ mod tests {
     fn the_final_combiner_lerps() {
         let mut c = Combiners::default();
         c.method(0x1E60, 1);
-        c.method(0x0A60, 0x4000_0000); // factor 0 alpha = 0x40 (≈ 0.25)
-        // A = factor0.alpha, B = tex0, C = primary.
+        c.method(0x1E20, 0x4000_0000); // final constant 0 alpha = 0x40 (≈ 0.25)
+        // A = constant0.alpha, B = tex0, C = primary.
         c.method(0x0288, inputs(FACTOR0 | ALPHA, TEX0, PRIMARY, ZERO));
         let out = c.run(&input([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
         let t = 64.0 / 255.0;
         assert!(close(out, [t, 0.0, 1.0 - t, 0.0]), "{out:?}");
+    }
+
+    #[test]
+    fn the_final_combiner_has_its_own_constants() {
+        // Stage 0's constant 0 is opaque white; the final combiner's is zero,
+        // so A = constant0.alpha picks C (primary) alone.
+        let mut c = Combiners::default();
+        c.method(0x1E60, 1);
+        c.method(0x0A60, 0xFFFF_FFFF);
+        c.method(0x0288, inputs(FACTOR0 | ALPHA, TEX0, PRIMARY, ZERO));
+        let out = c.run(&input([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
+        assert!(close(out, [0.0, 0.0, 1.0, 0.0]), "{out:?}");
     }
 
     #[test]
