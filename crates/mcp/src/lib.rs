@@ -40,8 +40,9 @@ use xbox_debug_server::{
         input_client::InputClient, media_client::MediaClient, memory_client::MemoryClient,
         modules_client::ModulesClient, registers_client::RegistersClient,
         search_client::SearchClient, session_client::SessionClient,
-        snapshots_client::SnapshotsClient, symbols_client::SymbolsClient,
-        target_client::TargetClient, threads_client::ThreadsClient, trace_client::TraceClient,
+        snapshots_client::SnapshotsClient, state_client::StateClient,
+        symbols_client::SymbolsClient, target_client::TargetClient, threads_client::ThreadsClient,
+        trace_client::TraceClient,
     },
 };
 
@@ -52,13 +53,14 @@ const MAX_LINES: u32 = 512;
 /// How long tools that run the console wait for it to stop by default.
 const DEFAULT_WAIT_MS: u64 = 5000;
 /// Tools left out with `readonly`.
-const WRITE_TOOLS: [&str; 6] = [
+const WRITE_TOOLS: [&str; 7] = [
     "xbox_write_memory",
     "xbox_set_register",
     "xbox_press",
     "xbox_add_cheat",
     "xbox_remove_cheat",
     "xbox_enable_cheat",
+    "xbox_load_state",
 ];
 /// The registers `xbox_registers` shows first, in order.
 const REGISTERS: [&str; 8] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"];
@@ -545,6 +547,26 @@ pub struct DiffArgs {
 pub struct SnapshotIdArgs {
     /// The snapshot's id.
     pub id: String,
+}
+
+/// `xbox_save_state` and `xbox_load_state`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct StateArgs {
+    /// A slot the emulator keeps, 0-9 (default 0 when no path is given).
+    pub slot: Option<u32>,
+    /// A file on the emulator's machine instead of a slot.
+    pub path: Option<String>,
+}
+
+impl StateArgs {
+    /// The slot or file, as `(slot, path)`; never both.
+    fn place(self) -> Result<(Option<u32>, Option<String>), String> {
+        match (self.slot, self.path) {
+            (Some(_), Some(_)) => Err("give a slot or a path, not both".into()),
+            (slot, None) => Ok((Some(slot.unwrap_or(0)), None)),
+            (None, path) => Ok((None, path)),
+        }
+    }
 }
 
 /// `xbox_symbols`.
@@ -1216,6 +1238,61 @@ impl XboxTools {
         let request = cdp::DropSnapshotRequest { id: args.id.clone() };
         tri!(self, SnapshotsClient::new(self.channel.clone()).drop(request).await);
         ok(format!("dropped snapshot {}", args.id))
+    }
+
+    #[tool(description = "Save the whole console (the CPU, RAM, every device, transfers in \
+        flight) to a slot (0-9, kept while the emulator runs) or a file, to come back to with \
+        xbox_load_state.")]
+    async fn xbox_save_state(&self, Parameters(args): Parameters<StateArgs>) -> ToolResult {
+        use cdp::save_state_request::Target;
+        let target = match tri!(self, args.place()) {
+            (Some(slot), _) => Target::Slot(slot),
+            (_, path) => Target::Path(path.unwrap_or_default()),
+        };
+        let request = cdp::SaveStateRequest { target: Some(target), with_screenshot: false };
+        let saved = tri!(self, StateClient::new(self.channel.clone()).save(request).await)
+            .into_inner()
+            .state
+            .unwrap_or_default();
+        ok(match saved.slot {
+            Some(slot) => format!("saved slot {slot} ({} bytes)", saved.size),
+            None => format!("saved {} ({} bytes)", saved.path, saved.size),
+        })
+    }
+
+    #[tool(description = "Load a save state from a slot (0-9) or a file: the console goes back \
+        to that moment exactly, paused if it is paused. Breakpoints and snapshots stay.")]
+    async fn xbox_load_state(&self, Parameters(args): Parameters<StateArgs>) -> ToolResult {
+        use cdp::load_state_request::Source;
+        let (source, what) = match tri!(self, args.place()) {
+            (Some(slot), _) => (Source::Slot(slot), format!("slot {slot}")),
+            (_, path) => {
+                let path = path.unwrap_or_default();
+                (Source::Path(path.clone()), path)
+            }
+        };
+        let request = cdp::LoadStateRequest { source: Some(source) };
+        tri!(self, StateClient::new(self.channel.clone()).load(request).await);
+        ok(format!("loaded {what}"))
+    }
+
+    #[tool(description = "The save states in slots: slot, size and when saved (Unix ms).")]
+    async fn xbox_states(&self) -> ToolResult {
+        let request = cdp::ListStatesRequest {};
+        let states = tri!(self, StateClient::new(self.channel.clone()).list(request).await)
+            .into_inner()
+            .states;
+        if states.is_empty() {
+            return ok("no save states in slots");
+        }
+        let lines: Vec<String> = states
+            .iter()
+            .map(|s| {
+                let slot = s.slot.map_or_else(|| "-".into(), |n| n.to_string());
+                format!("slot {slot}: {} bytes, saved at {}", s.size, s.created_unix_ms)
+            })
+            .collect();
+        ok(lines.join("\n"))
     }
 
     #[tool(description = "List breakpoints and watchpoints with their hit counts.")]

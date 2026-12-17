@@ -182,6 +182,23 @@ async fn tools_drive_the_emulator() {
         call(&client, "xbox_enable_cheat", json!({ "id": "lives", "enabled": false })).await;
     assert_eq!(text, "cheat \"lives\" off");
 
+    // A save state brings the memory back.
+    let (text, error) = call(&client, "xbox_save_state", json!({ "slot": 3 })).await;
+    assert!(!error && text.starts_with("saved slot 3 ("), "{text}");
+    call(&client, "xbox_write_memory", json!({ "space": "ram", "address": "0x2000", "hex": "00" }))
+        .await;
+    let (text, error) = call(&client, "xbox_load_state", json!({ "slot": 3 })).await;
+    assert!(!error && text == "loaded slot 3", "{text}");
+    let (dump, _) =
+        call(&client, "xbox_read_memory", json!({ "address": "0x2000", "length": 4 })).await;
+    assert!(dump.starts_with("00002000: 63 00 00 00"), "{dump}");
+    let (text, _) = call(&client, "xbox_states", json!({})).await;
+    assert!(text.starts_with("slot 3: "), "{text}");
+    let (text, error) = call(&client, "xbox_load_state", json!({ "slot": 4 })).await;
+    assert!(error && text.contains("empty"), "{text}");
+    let (text, error) = call(&client, "xbox_save_state", json!({ "slot": 1, "path": "x" })).await;
+    assert!(error && text.contains("not both"), "{text}");
+
     let (text, error) = call(
         &client,
         "xbox_trace_start",
@@ -211,7 +228,13 @@ async fn readonly_leaves_out_the_tools_that_change_the_game() {
     let tools = client.list_all_tools().await.unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
     assert!(names.contains(&"xbox_read_memory") && names.contains(&"xbox_pause"));
-    for write in ["xbox_write_memory", "xbox_set_register", "xbox_press", "xbox_add_cheat"] {
+    for write in [
+        "xbox_write_memory",
+        "xbox_set_register",
+        "xbox_press",
+        "xbox_add_cheat",
+        "xbox_load_state",
+    ] {
         assert!(!names.contains(&write), "{write}");
     }
 }
