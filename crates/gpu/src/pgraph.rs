@@ -729,17 +729,32 @@ impl Geometry {
 
     /// Texture stage `u`'s shader mode.
     fn stage_mode(&self, u: usize) -> u32 {
-        self.shader().stage_mode(u)
+        (self.shader_stages >> (5 * u)) & 0x1F
     }
 
     /// The read-only shading state, which threads can share.
     fn shader(&self) -> Shader<'_> {
+        let mode = |u: usize| (self.shader_stages >> (5 * u)) & 0x1F;
+        let watched = self.watch.is_some();
+        let sampled = std::array::from_fn(|u| {
+            matches!(mode(u), stage::PROJECT2D | stage::PROJECT3D | stage::CUBEMAP)
+                && self.units[u].enabled()
+        });
+        let needs = Needs {
+            specular: watched || self.combiners.programmed,
+            fog: watched || self.fog_enabled,
+            coords: std::array::from_fn(|u| watched || mode(u) != 0),
+            sampled,
+            lod: std::array::from_fn(|u| sampled[u] && self.units[u].uses_lod()),
+        };
         Shader {
+            needs,
             units: &self.units,
             stages: self.shader_stages,
             dma: self.dma_texture,
             shadow_func: self.shadow_func,
-            combiners: &self.combiners,
+            combiners: self.combiners.programmed.then(|| self.combiners.program()),
+            fog_color: self.combiners.fog_color(),
             fragment: &self.fragment,
             fog: self.fog_enabled.then_some((self.fog_mode, self.fog_params)),
             clip: (self.clip_min, self.clip_max),
@@ -751,7 +766,7 @@ impl Geometry {
     fn commit(&self, x: i32, y: i32, shaded: &Shaded, ram: &mut [u8], s: &Surface) {
         let result = commit_to(&self.fragment, shaded, &mut RamPixels { ram, s }, x, y, s.format);
         bump(&self.counters.fragments);
-        let Commit::Written { before, src, after } = result else {
+        let Commit::Written { before, src } = result else {
             bump(&self.counters.rejected);
             return;
         };
@@ -762,6 +777,9 @@ impl Geometry {
         {
             let mut history = self.history.borrow_mut();
             if history.len() < HISTORY {
+                let after = RamPixels { ram, s }
+                    .color(x, y)
+                    .map_or([0.0; 4], |b| decode_color(b, s.format));
                 let (_, program, constants) = self.program.snapshot();
                 history.push(PixelWrite {
                     primitive: self.stats.primitives,
@@ -782,9 +800,16 @@ impl Geometry {
 
     /// Shades and commits one fragment with no level of detail (points
     /// and lines).
-    fn shade(&self, x: i32, y: i32, f: &Frag, ram: &mut [u8], s: &Surface) {
+    fn shade(
+        &self,
+        shader: &Shader<'_>,
+        (x, y): (i32, i32),
+        f: &Frag,
+        ram: &mut [u8],
+        s: &Surface,
+    ) {
         let zeta = s.read_zeta(ram, x, y);
-        let shaded = self.shader().shade(f.z, || *f, |_| [0.0; UNITS], ram, zeta, s);
+        let shaded = shader.shade(f.z, || *f, |_| [0.0; UNITS], ram, zeta, s);
         self.commit(x, y, &shaded, ram, s);
     }
 
@@ -1211,20 +1236,45 @@ struct Lit {
     frag: Frag,
 }
 
+/// `x.round() as u32` (halves away from zero, clamped to 0 and up) without
+/// a call into the maths library.
+fn round_u32(x: f32) -> u32 {
+    let whole = x as u32;
+    whole + u32::from(x - whole as f32 >= 0.5)
+}
+
 /// The state shading reads (textures, combiners, fog, the depth and stencil
-/// setup): shared by the threads that shade one triangle's rows.
-#[derive(Clone, Copy)]
+/// setup), decoded once a draw: shared by the threads that shade one
+/// triangle's rows.
 struct Shader<'a> {
     units: &'a [Unit; UNITS],
     stages: u32,
     dma: [DmaObject; 2],
     shadow_func: u32,
-    combiners: &'a Combiners,
+    /// The combiners, once a driver has set them up.
+    combiners: Option<crate::combiner::Program>,
+    fog_color: [f32; 4],
     fragment: &'a Fragment,
     /// Fog's mode and parameters, when fog is on.
     fog: Option<(u32, [f32; 3])>,
     /// The depth clip range (min, max or the zeta format's).
     clip: (f32, Option<f32>),
+    /// What shading reads, worked out once a draw.
+    needs: Needs,
+}
+
+/// The interpolated values a draw's shading reads: the others are left at
+/// zero (all are worked out for a watched pixel's history).
+#[derive(Clone, Copy)]
+struct Needs {
+    specular: bool,
+    fog: bool,
+    /// The units whose texture coordinates are read.
+    coords: [bool; UNITS],
+    /// The units that sample a texture.
+    sampled: [bool; UNITS],
+    /// The units that need a level of detail for it.
+    lod: [bool; UNITS],
 }
 
 impl Shader<'_> {
@@ -1235,8 +1285,7 @@ impl Shader<'_> {
 
     /// Whether texture stage `u` samples its (enabled) texture.
     fn samples(&self, u: usize) -> bool {
-        matches!(self.stage_mode(u), stage::PROJECT2D | stage::PROJECT3D | stage::CUBEMAP)
-            && self.units[u].enabled()
+        self.needs.sampled[u]
     }
 
     /// Shades a fragment at `depth` over the depth and stencil `zeta`:
@@ -1254,7 +1303,7 @@ impl Shader<'_> {
         s: &Surface,
     ) -> Shaded {
         let z_max = self.clip.1.unwrap_or(s.depth_max() as f32);
-        let z = depth.clamp(self.clip.0, z_max).round() as u32;
+        let z = round_u32(depth.clamp(self.clip.0, z_max));
         // Most hidden fragments fail the depth test: skip their shading.
         if self.fragment.fails_early(z, zeta) == Some(true) {
             return Shaded { z, zeta, lit: None };
@@ -1272,20 +1321,15 @@ impl Shader<'_> {
         });
         let fog = self.fog.map_or(1.0, |(mode, params)| fog_factor(mode, params, f.fog));
         let mut color = f.color;
-        if self.combiners.programmed {
-            color = self.combiners.run(&Inputs {
-                primary: color,
-                secondary: f.specular,
-                textures,
-                fog,
-            });
+        if let Some(combiners) = &self.combiners {
+            color = combiners.run(&Inputs { primary: color, secondary: f.specular, textures, fog });
         } else {
             if self.samples(0) {
                 for (c, t) in color.iter_mut().zip(textures[0]) {
                     *c *= t;
                 }
             }
-            let fog_color = self.combiners.fog_color();
+            let fog_color = self.fog_color;
             for i in 0..3 {
                 color[i] = fog_color[i] + (color[i] - fog_color[i]) * fog;
             }
@@ -1326,17 +1370,33 @@ fn fog_factor(mode: u32, params: [f32; 3], c: f32) -> f32 {
     f.clamp(0.0, 1.0)
 }
 
+/// Four values at weights (w0, w1, w2) of three vertices.
+fn mix4(a: &[f32; 4], b: &[f32; 4], c: &[f32; 4], w: [f32; 3]) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] * w[0] + b[i] * w[1] + c[i] * w[2])
+}
+
 /// The values at weights (w0, w1, w2) of three vertices.
-fn blend3(v: [&Vertex; 3], w: [f32; 3]) -> Frag {
-    let mix = |f: &dyn Fn(&Vertex) -> f32| f(v[0]) * w[0] + f(v[1]) * w[1] + f(v[2]) * w[2];
-    Frag {
-        color: std::array::from_fn(|i| mix(&|x| x.color[i])),
-        specular: std::array::from_fn(|i| mix(&|x| x.specular[i])),
-        tex: std::array::from_fn(|u| std::array::from_fn(|i| mix(&|x| x.tex[u][i]))),
+fn blend3([a, b, c]: [&Vertex; 3], w: [f32; 3], needs: &Needs) -> Frag {
+    let mut f = Frag {
+        color: mix4(&a.color, &b.color, &c.color, w),
+        specular: [0.0; 4],
+        tex: [[0.0; 4]; UNITS],
         lod: [0.0; UNITS],
-        fog: mix(&|x| x.fog),
+        fog: 0.0,
         z: 0.0,
+    };
+    if needs.specular {
+        f.specular = mix4(&a.specular, &b.specular, &c.specular, w);
     }
+    if needs.fog {
+        f.fog = a.fog * w[0] + b.fog * w[1] + c.fog * w[2];
+    }
+    for u in 0..UNITS {
+        if needs.coords[u] {
+            f.tex[u] = mix4(&a.tex[u], &b.tex[u], &c.tex[u], w);
+        }
+    }
+    f
 }
 
 impl Geometry {
@@ -1444,7 +1504,7 @@ impl Geometry {
                     for x in x0..=x1 {
                         let Some((depth, p)) = tri.cover(x, y) else { continue };
                         let zeta = s.read_zeta(ram, x, y);
-                        let frag = || tri.frag(depth, p);
+                        let frag = || tri.frag(depth, p, &shader.needs);
                         let lod = |f: &Frag| tri.lod(&shader, x, y, f);
                         let shaded = shader.shade(depth, frag, lod, ram, zeta, s);
                         self.commit(x, y, &shaded, ram, s);
@@ -1479,7 +1539,7 @@ impl Geometry {
                             let Some((depth, p)) = tri.cover(x, y) else { continue };
                             let mut px = BandPixels { band: &mut band, ram: shared, s };
                             let zeta = px.zeta(x, y).map(|b| decode_zeta(b));
-                            let frag = || tri.frag(depth, p);
+                            let frag = || tri.frag(depth, p, &shader.needs);
                             let lod = |f: &Frag| tri.lod(&shader, x, y, f);
                             let shaded = shader.shade(depth, frag, lod, shared, zeta, s);
                             let result = commit_to(fragment, &shaded, &mut px, x, y, s.format);
@@ -1689,14 +1749,15 @@ impl Geometry {
 
     /// Draws a point as a square of the point size around its vertex.
     fn point(&self, v: &Vertex, ram: &mut [u8], s: &Surface) {
+        let shader = self.shader();
         let half = self.point_size / 2.0;
         let (x0, x1) = ((v.x - half).round() as i32, (v.x + half).round() as i32 - 1);
         let (y0, y1) = ((v.y - half).round() as i32, (v.y + half).round() as i32 - 1);
-        let mut f = blend3([v, v, v], [1.0, 0.0, 0.0]);
+        let mut f = blend3([v, v, v], [1.0, 0.0, 0.0], &shader.needs);
         f.z = v.z;
         for y in y0.max(s.y0)..=y1.min(s.y1) {
             for x in x0.max(s.x0)..=x1.min(s.x1) {
-                self.shade(x, y, &f, ram, s);
+                self.shade(&shader, (x, y), &f, ram, s);
             }
         }
     }
@@ -1706,6 +1767,7 @@ impl Geometry {
     fn line(&self, a: &Vertex, b: &Vertex, ram: &mut [u8], s: &Surface) {
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let steps = dx.abs().max(dy.abs()).round() as i32;
+        let shader = self.shader();
         for i in 0..steps {
             let t = (i as f32 + 0.5) / steps as f32;
             let (x, y) = ((a.x + dx * t).floor() as i32, (a.y + dy * t).floor() as i32);
@@ -1715,9 +1777,9 @@ impl Geometry {
             // Perspective-correct weight along the line.
             let q = (1.0 - t) * a.w_inv + t * b.w_inv;
             let pt = if q != 0.0 { t * b.w_inv / q } else { t };
-            let mut f = blend3([a, b, a], [1.0 - pt, pt, 0.0]);
+            let mut f = blend3([a, b, a], [1.0 - pt, pt, 0.0], &shader.needs);
             f.z = a.z + (b.z - a.z) * t;
-            self.shade(x, y, &f, ram, s);
+            self.shade(&shader, (x, y), &f, ram, s);
         }
     }
 }
@@ -1736,9 +1798,7 @@ fn color_bpp(format: u32) -> usize {
 /// A colour surface pixel's bytes to RGBA.
 fn decode_color(px: &[u8], format: u32) -> [f32; 4] {
     if px.len() == 4 {
-        let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-        let ch = |shift: u32| ((v >> shift) & 0xFF) as f32 / 255.0;
-        return [ch(16), ch(8), ch(0), ch(24)];
+        return crate::texture::argb(u32::from_le_bytes([px[0], px[1], px[2], px[3]]));
     }
     let v = u32::from(u16::from_le_bytes([px[0], px[1]]));
     if format & 0xF == 3 {
@@ -1748,19 +1808,31 @@ fn decode_color(px: &[u8], format: u32) -> [f32; 4] {
     }
 }
 
+/// RGBA, clamped to 0–1, times `max` (at most 255) and rounded, halves up.
+fn quantize(color: [f32; 4], max: [f32; 4]) -> [u32; 4] {
+    // Adding 2^23 leaves no bits for a fraction: the sum is rounded, halves
+    // to even, and holds the integer in its low bits. All in vectors, where
+    // a cast to an integer has to check the range channel by channel.
+    const WHOLE: f32 = 8_388_608.0;
+    let v: [f32; 4] = std::array::from_fn(|i| color[i].clamp(0.0, 1.0) * max[i]);
+    let even = v.map(|v| v + WHOLE - WHOLE);
+    std::array::from_fn(|i| {
+        let half_up = if v[i] - even[i] >= 0.5 { 1.0 } else { 0.0 };
+        (even[i] + half_up + WHOLE).to_bits() & 0xFF
+    })
+}
+
 /// RGBA to a colour surface pixel's bytes.
 fn encode_color(px: &mut [u8], format: u32, color: [f32; 4]) {
-    let q = |v: f32, max: f32| (v.clamp(0.0, 1.0) * max).round() as u32;
-    let [r, g, b, a] = color;
     if px.len() == 4 {
-        let v = q(a, 255.0) << 24 | q(r, 255.0) << 16 | q(g, 255.0) << 8 | q(b, 255.0);
-        px.copy_from_slice(&v.to_le_bytes());
+        let [r, g, b, a] = quantize(color, [255.0; 4]);
+        px.copy_from_slice(&(a << 24 | r << 16 | g << 8 | b).to_le_bytes());
     } else if format & 0xF == 3 {
-        let v = q(r, 31.0) << 11 | q(g, 63.0) << 5 | q(b, 31.0);
-        px.copy_from_slice(&(v as u16).to_le_bytes());
+        let [r, g, b, _] = quantize(color, [31.0, 63.0, 31.0, 1.0]);
+        px.copy_from_slice(&((r << 11 | g << 5 | b) as u16).to_le_bytes());
     } else {
-        let v = q(r, 31.0) << 10 | q(g, 31.0) << 5 | q(b, 31.0);
-        px.copy_from_slice(&(v as u16).to_le_bytes());
+        let [r, g, b, _] = quantize(color, [31.0, 31.0, 31.0, 1.0]);
+        px.copy_from_slice(&((r << 10 | g << 5 | b) as u16).to_le_bytes());
     }
 }
 
@@ -1864,12 +1936,12 @@ impl Band {
             if st & 1 != 0
                 && let Some(dst) = px.color(x, y)
             {
-                dst.copy_from_slice(&self.color[i * self.cbpp..(i + 1) * self.cbpp]);
+                copy_pixel(dst, &self.color[i * self.cbpp..(i + 1) * self.cbpp]);
             }
             if st & 4 != 0
                 && let Some(dst) = px.zeta(x, y)
             {
-                dst.copy_from_slice(&self.zeta[i * self.zbpp..(i + 1) * self.zbpp]);
+                copy_pixel(dst, &self.zeta[i * self.zbpp..(i + 1) * self.zbpp]);
             }
         }
     }
@@ -1882,6 +1954,15 @@ struct BandPixels<'a> {
     s: &'a Surface,
 }
 
+/// Copies a pixel (2 or 4 bytes) without a call to `memcpy`.
+fn copy_pixel(to: &mut [u8], from: &[u8]) {
+    match (to, from) {
+        ([a, b, c, d], &[p, q, r, s]) => [*a, *b, *c, *d] = [p, q, r, s],
+        ([a, b], &[p, q]) => [*a, *b] = [p, q],
+        _ => {}
+    }
+}
+
 impl Pixels for BandPixels<'_> {
     fn color(&mut self, x: i32, y: i32) -> Option<&mut [u8]> {
         let b = &mut *self.band;
@@ -1890,7 +1971,7 @@ impl Pixels for BandPixels<'_> {
             let loaded = self.s.color_at(x, y).and_then(|(at, n)| self.ram.get(at..at + n));
             b.state[i] |= match loaded {
                 Some(src) => {
-                    b.color[i * b.cbpp..(i + 1) * b.cbpp].copy_from_slice(src);
+                    copy_pixel(&mut b.color[i * b.cbpp..(i + 1) * b.cbpp], src);
                     1
                 }
                 None => 2,
@@ -1909,7 +1990,7 @@ impl Pixels for BandPixels<'_> {
             let loaded = self.s.zeta_at(x, y).and_then(|(at, n)| self.ram.get(at..at + n));
             b.state[i] |= match loaded {
                 Some(src) => {
-                    b.zeta[i * b.zbpp..(i + 1) * b.zbpp].copy_from_slice(src);
+                    copy_pixel(&mut b.zeta[i * b.zbpp..(i + 1) * b.zbpp], src);
                     4
                 }
                 None => 8,
@@ -1923,9 +2004,8 @@ impl Pixels for BandPixels<'_> {
 enum Commit {
     /// A test rejected it (its stencil may have changed).
     Rejected,
-    /// It was written: the colour before, the combiners' output, the
-    /// colour after.
-    Written { before: [f32; 4], src: [f32; 4], after: [f32; 4] },
+    /// It was written: the colour before, and the combiners' output.
+    Written { before: [f32; 4], src: [f32; 4] },
 }
 
 /// Runs a shaded fragment through the stencil and depth tests, blending and
@@ -1949,14 +2029,14 @@ fn commit_to<P: Pixels>(
     }
     let (Some(src), Some(_)) = (out.color, &shaded.lit) else { return Commit::Rejected };
     let Some(b) = px.color(x, y) else {
-        return Commit::Written { before: [0.0; 4], src, after: [0.0; 4] };
+        return Commit::Written { before: [0.0; 4], src };
     };
     let dst = decode_color(b, format);
     let blended = fragment.blend(src, dst);
     let writes = fragment.writes();
     let color = std::array::from_fn(|i| if writes[i] { blended[i] } else { dst[i] });
     encode_color(b, format, color);
-    Commit::Written { before: dst, src, after: decode_color(b, format) }
+    Commit::Written { before: dst, src }
 }
 
 /// A triangle set up for rasterizing: its vertices (oriented so the edge
@@ -2026,12 +2106,19 @@ impl Tri {
 
     /// Screen-space and perspective-correct weights at a point.
     fn weights(&self, px: f32, py: f32) -> ([f32; 3], [f32; 3]) {
+        self.weigh(self.edges(px, py))
+    }
+
+    /// The edge functions at a point, each opposite its vertex.
+    fn edges(&self, px: f32, py: f32) -> [f32; 3] {
         let [a, b, c] = &self.v;
-        let l = [
-            Self::edge(b, c, px, py) / self.area,
-            Self::edge(c, a, px, py) / self.area,
-            Self::edge(a, b, px, py) / self.area,
-        ];
+        [Self::edge(b, c, px, py), Self::edge(c, a, px, py), Self::edge(a, b, px, py)]
+    }
+
+    /// The weights the edge functions `e` give (see [`Self::weights`]).
+    fn weigh(&self, e: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let [a, b, c] = &self.v;
+        let l = e.map(|e| e / self.area);
         let q = l[0] * a.w_inv + l[1] * b.w_inv + l[2] * c.w_inv;
         let p =
             if q != 0.0 { [l[0] * a.w_inv / q, l[1] * b.w_inv / q, l[2] * c.w_inv / q] } else { l };
@@ -2073,39 +2160,45 @@ impl Tri {
         let [a, b, c] = &self.v;
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
         let top_left = |p: &Vertex, q: &Vertex| (p.y == q.y && q.x < p.x) || q.y < p.y;
-        let inside = |p: &Vertex, q: &Vertex| {
-            let w = Self::edge(p, q, px, py);
-            w > 0.0 || (w == 0.0 && top_left(p, q))
-        };
-        if !(inside(b, c) && inside(c, a) && inside(a, b)) {
+        let e = self.edges(px, py);
+        let inside = |w: f32, p: &Vertex, q: &Vertex| w > 0.0 || (w == 0.0 && top_left(p, q));
+        if !(inside(e[0], b, c) && inside(e[1], c, a) && inside(e[2], a, b)) {
             return None;
         }
-        let (l, p) = self.weights(px, py);
+        let (l, p) = self.weigh(e);
         Some((a.z * l[0] + b.z * l[1] + c.z * l[2], p))
     }
 
     /// The fragment's values at perspective-correct weights `p`.
-    fn frag(&self, depth: f32, p: [f32; 3]) -> Frag {
+    fn frag(&self, depth: f32, p: [f32; 3], needs: &Needs) -> Frag {
         let [a, b, c] = &self.v;
-        Frag { z: depth, ..blend3([a, b, c], p) }
+        Frag { z: depth, ..blend3([a, b, c], p, needs) }
     }
 
     /// The level of detail per texture unit at pixel (x, y), from the
     /// coordinates one pixel across and one down.
     fn lod(&self, shader: &Shader<'_>, x: i32, y: i32, f: &Frag) -> [f32; UNITS] {
+        if !shader.needs.lod.contains(&true) {
+            return [0.0; UNITS];
+        }
         let [a, b, c] = &self.v;
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-        let (_, px1) = self.weights(px + 1.0, py);
-        let (_, py1) = self.weights(px, py + 1.0);
-        let (fx, fy) = (blend3([a, b, c], px1), blend3([a, b, c], py1));
+        let (_, across) = self.weights(px + 1.0, py);
+        let (_, down) = self.weights(px, py + 1.0);
         std::array::from_fn(|u| {
-            if !shader.samples(u) {
+            if !shader.needs.lod[u] {
                 return 0.0;
             }
             let (w, h) = shader.units[u].scale();
-            let d =
-                |g: &Frag| ((g.tex[u][0] - f.tex[u][0]) * w).hypot((g.tex[u][1] - f.tex[u][1]) * h);
-            d(&fx).max(d(&fy)).max(1e-12).log2()
+            let (ta, tb, tc) = (&a.tex[u], &b.tex[u], &c.tex[u]);
+            // The square of the texels passed on the way to a neighbour.
+            let d = |p: [f32; 3]| {
+                let at = |i: usize| ta[i] * p[0] + tb[i] * p[1] + tc[i] * p[2];
+                let ds = f64::from((at(0) - f.tex[u][0]) * w);
+                let dt = f64::from((at(1) - f.tex[u][1]) * h);
+                ds * ds + dt * dt
+            };
+            (d(across).max(d(down)).sqrt() as f32).max(1e-12).log2()
         })
     }
 }
@@ -2179,6 +2272,24 @@ fn pack_attributes(raw: &[[[f32; 4]; attr::COUNT]]) -> (Vec<f32>, u16) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colours_and_depths_round_as_the_library_does() {
+        for i in 0..=200_000u32 {
+            let c = i as f32 / 200_000.0;
+            for max in [1.0f32, 31.0, 63.0, 255.0] {
+                // On the value, and on the halves between two steps.
+                for c in [c, ((c * max).floor() + 0.5) / max] {
+                    let want = (c.clamp(0.0, 1.0) * max).round() as u32;
+                    assert_eq!(super::quantize([c; 4], [max; 4]), [want; 4], "{c} x {max}");
+                }
+            }
+            let z = c * 16_777_215.0;
+            assert_eq!(super::round_u32(z), z.round() as u32);
+        }
+        assert_eq!(super::quantize([-1.0, 2.0, f32::NAN, 0.0], [255.0; 4]), [0, 255, 0, 0]);
+        assert_eq!(super::round_u32(0.499_999_97), 0);
+    }
+
     #[test]
     fn attributes_are_packed_by_what_varies() {
         use super::{attr, pack_attributes};

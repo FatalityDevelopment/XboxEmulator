@@ -114,112 +114,161 @@ fn cube_face(d: [f32; 3]) -> (u32, f32, f32) {
     (face, (sc / ma + 1.0) / 2.0, (tc / ma + 1.0) / 2.0)
 }
 
-/// Expands an n-bit channel to 0–1.
-fn ch(v: u32, bits: u32) -> f32 {
-    v as f32 / ((1u32 << bits) - 1) as f32
+/// Four channels of `raw`, each its (shift, largest value), to 0–1. All
+/// four at once: a colour put together channel by channel in memory and
+/// then read as a vector waits for the stores.
+#[inline(always)]
+fn channels(raw: u32, shift: [u32; 4], max: [u32; 4]) -> [f32; 4] {
+    let v: [i32; 4] = std::array::from_fn(|i| (raw >> shift[i] & max[i]) as i32);
+    std::array::from_fn(|i| v[i] as f32 / max[i] as f32)
+}
+
+/// An A8R8G8B8 colour to RGBA 0–1.
+#[inline(always)]
+pub(crate) fn argb(raw: u32) -> [f32; 4] {
+    channels(raw, [16, 8, 0, 24], [255; 4])
+}
+
+/// `rgba` with alpha 1.
+#[inline(always)]
+fn opaque([r, g, b, _]: [f32; 4]) -> [f32; 4] {
+    [r, g, b, 1.0]
+}
+
+/// `x.floor()` without a call into the maths library (the baseline x86-64
+/// has no instruction for it).
+fn floor(x: f32) -> f32 {
+    if x.abs() < 8_388_608.0 {
+        let t = x as i32 as f32;
+        if t > x { t - 1.0 } else { t }
+    } else {
+        // Whole already, or not a number.
+        x
+    }
 }
 
 /// Decodes one texel of a non-compressed, non-palette format to RGBA.
+#[inline(always)]
 fn decode(color: u32, raw: u32) -> [f32; 4] {
-    let byte = |s: u32| ch((raw >> s) & 0xFF, 8);
+    let byte = |s: u32| (raw >> s & 0xFF) as f32 / 255.0;
     match color {
         // Y8, AY8.
-        0x00 | 0x13 => [byte(0), byte(0), byte(0), 1.0],
+        0x00 | 0x13 => opaque([byte(0); 4]),
         0x01 | 0x1B => [byte(0); 4],
         // A1R5G5B5, X1R5G5B5.
-        0x02 | 0x10 | 0x03 | 0x1C => {
-            let a = if matches!(color, 0x02 | 0x10) { ch(raw >> 15 & 1, 1) } else { 1.0 };
-            [ch(raw >> 10 & 31, 5), ch(raw >> 5 & 31, 5), ch(raw & 31, 5), a]
-        }
+        0x02 | 0x10 => channels(raw, [10, 5, 0, 15], [31, 31, 31, 1]),
+        0x03 | 0x1C => opaque(channels(raw, [10, 5, 0, 15], [31, 31, 31, 1])),
         // A4R4G4B4.
-        0x04 | 0x1D => {
-            [ch(raw >> 8 & 15, 4), ch(raw >> 4 & 15, 4), ch(raw & 15, 4), ch(raw >> 12 & 15, 4)]
-        }
+        0x04 | 0x1D => channels(raw, [8, 4, 0, 12], [15; 4]),
         // R5G6B5.
-        0x05 | 0x11 => [ch(raw >> 11 & 31, 5), ch(raw >> 5 & 63, 6), ch(raw & 31, 5), 1.0],
+        0x05 | 0x11 => rgb565(raw),
         // A8R8G8B8, X8R8G8B8.
-        0x06 | 0x12 => [byte(16), byte(8), byte(0), byte(24)],
-        0x07 | 0x1E => [byte(16), byte(8), byte(0), 1.0],
+        0x06 | 0x12 => argb(raw),
+        0x07 | 0x1E => opaque(argb(raw)),
         // A8.
         0x19 | 0x1F => [0.0, 0.0, 0.0, byte(0)],
         // A8Y8: luminance in the low byte.
-        0x1A | 0x20 => [byte(0), byte(0), byte(0), byte(8)],
+        0x1A | 0x20 => channels(raw, [0, 0, 0, 8], [255; 4]),
         // A depth texture read as a colour: the depth in every channel.
         _ => stored_depth(color, raw).map_or([0.0, 0.0, 0.0, 1.0], |(d, max)| [d / max; 4]),
     }
 }
 
-/// An R5G6B5 colour to RGB 0–1.
-fn rgb565(v: u16) -> [f32; 3] {
-    let v = u32::from(v);
-    [ch(v >> 11 & 31, 5), ch(v >> 5 & 63, 6), ch(v & 31, 5)]
+/// An R5G6B5 colour to RGB 0–1 (and an opaque alpha).
+#[inline(always)]
+fn rgb565(v: u32) -> [f32; 4] {
+    opaque(channels(v, [11, 5, 0, 0], [31, 63, 31, 1]))
 }
 
-/// The texel (x, y) of a DXT-compressed texture of width `w` at `base`.
-fn dxt(ram: &[u8], base: usize, color: u32, w: u32, x: u32, y: u32) -> [f32; 4] {
-    let block_bytes = if color == 0x0C { 8 } else { 16 };
-    let blocks_per_row = w.div_ceil(4) as usize;
-    let at = base + ((y / 4) as usize * blocks_per_row + (x / 4) as usize) * block_bytes;
-    let Some(b) = ram.get(at..at + block_bytes) else { return [0.0; 4] };
-    let i = (y % 4 * 4 + x % 4) as usize;
-    let colors = if color == 0x0C { b } else { &b[8..] };
+/// Texel `i` (row-major) of the DXT block at `at`.
+fn dxt(ram: &[u8], at: usize, color: u32, i: u32) -> [f32; 4] {
+    let dxt1 = color == 0x0C;
+    let Some(b) = ram.get(at..at + if dxt1 { 8 } else { 16 }) else { return [0.0; 4] };
+    let colors = if dxt1 { b } else { &b[8..] };
     let (c0, c1) =
         (u16::from_le_bytes([colors[0], colors[1]]), u16::from_le_bytes([colors[2], colors[3]]));
-    let (a, bb) = (rgb565(c0), rgb565(c1));
+    let (a, bb) = (rgb565(u32::from(c0)), rgb565(u32::from(c1)));
     let index = (u32::from_le_bytes([colors[4], colors[5], colors[6], colors[7]]) >> (2 * i)) & 3;
     let mix = |p: f32, q: f32, t: f32| p + (q - p) * t;
-    let lerp = |t: f32| -> [f32; 3] { std::array::from_fn(|k| mix(a[k], bb[k], t)) };
-    let punch_through = color == 0x0C && c0 <= c1;
-    let (rgb, alpha) = match (index, punch_through) {
-        (0, _) => (a, 1.0),
-        (1, _) => (bb, 1.0),
-        (2, false) => (lerp(1.0 / 3.0), 1.0),
-        (3, false) => (lerp(2.0 / 3.0), 1.0),
-        (2, true) => (lerp(0.5), 1.0),
-        _ => ([0.0; 3], 0.0),
+    let lerp = |t: f32| -> [f32; 4] { std::array::from_fn(|k| mix(a[k], bb[k], t)) };
+    // The block's four colours (the indices are as good as random: no
+    // branch on them).
+    let palette = if dxt1 && c0 <= c1 {
+        [a, bb, lerp(0.5), [0.0; 4]]
+    } else {
+        [a, bb, lerp(1.0 / 3.0), lerp(2.0 / 3.0)]
     };
-    let alpha = match color {
+    let mut out = palette[index as usize];
+    match color {
         0x0E => {
-            let bits = u64::from_le_bytes(b[..8].try_into().expect("8 bytes"));
-            ch((bits >> (4 * i)) as u32 & 15, 4)
+            let row =
+                u32::from(u16::from_le_bytes([b[i as usize / 4 * 2], b[i as usize / 4 * 2 + 1]]));
+            out[3] = (row >> (4 * (i % 4)) & 15) as f32 / 15.0;
         }
         0x0F => {
             let (a0, a1) = (f32::from(b[0]) / 255.0, f32::from(b[1]) / 255.0);
             let bits = u64::from_le_bytes([b[2], b[3], b[4], b[5], b[6], b[7], 0, 0]);
             let k = (bits >> (3 * i)) & 7;
-            match k {
+            out[3] = match k {
                 0 => a0,
                 1 => a1,
                 _ if b[0] > b[1] => mix(a0, a1, (k - 1) as f32 / 7.0),
                 6 => 0.0,
                 7 => 1.0,
                 _ => mix(a0, a1, (k - 1) as f32 / 5.0),
-            }
+            };
         }
-        _ => alpha,
-    };
-    [rgb[0], rgb[1], rgb[2], alpha]
+        _ => {}
+    }
+    out
 }
 
-/// The bit-interleaved (Morton) offset of texel (x, y), x first.
+/// The low 16 bits of `v` moved to the even bits.
+fn spread(v: u32) -> u32 {
+    let v = (v | v << 8) & 0x00FF_00FF;
+    let v = (v | v << 4) & 0x0F0F_0F0F;
+    let v = (v | v << 2) & 0x3333_3333;
+    (v | v << 1) & 0x5555_5555
+}
+
+/// The bits x contributes to a Morton offset (see [`swizzle`]).
+fn swizzle_x(x: u32, w: u32, h: u32) -> u32 {
+    let side = w.min(h);
+    let bits = side.trailing_zeros();
+    let x = x & (w - 1);
+    spread(x & (side - 1)) | x >> bits << (2 * bits)
+}
+
+/// The bits y contributes to a Morton offset.
+fn swizzle_y(y: u32, w: u32, h: u32) -> u32 {
+    let side = w.min(h);
+    let bits = side.trailing_zeros();
+    let y = y & (h - 1);
+    spread(y & (side - 1)) << 1 | y >> bits << (2 * bits)
+}
+
+/// The bit-interleaved (Morton) offset of texel (x, y), x first, in a
+/// texture of `w` × `h` texels (powers of two): the bits both sizes have
+/// alternate, and the longer side's others follow.
 pub(crate) fn swizzle(x: u32, y: u32, w: u32, h: u32) -> u32 {
-    let (mut offset, mut bit, mut mask) = (0, 0, 1);
-    while mask < w || mask < h {
-        if mask < w {
-            if x & mask != 0 {
-                offset |= 1 << bit;
-            }
-            bit += 1;
-        }
-        if mask < h {
-            if y & mask != 0 {
-                offset |= 1 << bit;
-            }
-            bit += 1;
-        }
-        mask <<= 1;
+    swizzle_x(x, w, h) | swizzle_y(y, w, h)
+}
+
+/// What one coordinate contributes to a texel's place: bytes, and (DXT)
+/// its index in a block. The parts of a texel's coordinates add up.
+#[derive(Clone, Copy)]
+struct Part {
+    offset: u32,
+    index: u32,
+}
+
+impl Part {
+    /// Off the texture: the border colour.
+    const BORDER: Self = Self { offset: 0, index: u32::MAX };
+
+    fn border(self) -> bool {
+        self.index == u32::MAX
     }
-    offset
 }
 
 /// One texture unit's state.
@@ -238,6 +287,8 @@ pub(crate) struct Unit {
     /// (level 16 is the whole chain), and a cube face's stride.
     levels: [(u32, u32, usize); 17],
     face_stride: usize,
+    /// The colour format's layout and bytes per texel.
+    kind: Option<(Layout, u32)>,
 }
 
 impl Unit {
@@ -260,9 +311,10 @@ impl Unit {
 
     /// Recomputes the level table and the face stride.
     fn derive(&mut self) {
+        self.kind = layout(self.color());
         let (w, h) = self.size();
-        let layout = layout(self.color());
-        let compressed_block = if self.color() == 0x0C { 8 } else { 16 };
+        let layout = self.kind;
+        let compressed_block = self.block_bytes() as usize;
         let bytes = |w: u32, h: u32| -> usize {
             match layout {
                 Some((Layout::Compressed, _)) => {
@@ -309,7 +361,7 @@ impl Unit {
         let d = dma[usize::from(self.format & 3 == 2)];
         let base = u64::from(d.base.wrapping_add(self.offset));
         let chain = self.levels[self.levels() as usize].2 as u64;
-        let bytes = match layout(self.color()) {
+        let bytes = match self.kind {
             Some((Layout::Linear, bpp)) => {
                 let (w, h) = self.size();
                 u64::from((self.control1 >> 16) * (h - 1) + w * bpp)
@@ -325,9 +377,25 @@ impl Unit {
         out
     }
 
+    /// Whether sampling depends on the level of detail: not when there is
+    /// one level and it is filtered the same enlarged and reduced.
+    pub(crate) fn uses_lod(&self) -> bool {
+        self.levels() > 1 || self.enlarges_smoothly() != self.reduces_smoothly()
+    }
+
+    /// Whether the magnification filter is bilinear.
+    fn enlarges_smoothly(&self) -> bool {
+        (self.filter >> 24) & 0xF == 2
+    }
+
+    /// Whether the minification filter is bilinear within a level.
+    fn reduces_smoothly(&self) -> bool {
+        matches!((self.filter >> 16) & 0xFF, 2 | 4 | 6 | 7)
+    }
+
     /// Whether the unit is enabled with a format it can sample.
     pub(crate) fn enabled(&self) -> bool {
-        self.control0 & (1 << 30) != 0 && layout(self.color()).is_some()
+        self.control0 & (1 << 30) != 0 && self.kind.is_some()
     }
 
     fn color(&self) -> u32 {
@@ -336,7 +404,7 @@ impl Unit {
 
     /// Width and height in texels.
     fn size(&self) -> (u32, u32) {
-        match layout(self.color()) {
+        match self.kind {
             Some((Layout::Linear, _)) => ((self.rect >> 16).max(1), (self.rect & 0xFFFF).max(1)),
             _ => (1 << ((self.format >> 20) & 0xF), 1 << ((self.format >> 24) & 0xF)),
         }
@@ -344,13 +412,20 @@ impl Unit {
 
     /// Whether coordinates are in texels rather than 0–1.
     pub(crate) fn unnormalized(&self) -> bool {
-        matches!(layout(self.color()), Some((Layout::Linear, _)))
+        matches!(self.kind, Some((Layout::Linear, _)))
     }
 
     /// Applies an address mode to a texel coordinate; `None` means the
     /// border colour.
+    #[inline(always)]
     fn address(mode: u32, c: i64, size: u32) -> Option<u32> {
         let n = i64::from(size);
+        // Swizzled and compressed textures: no division.
+        if size & (size - 1) == 0 && matches!(mode, 1 | 2) {
+            let m = c & (2 * n - 1);
+            let mirrored = mode == 2 && m >= n;
+            return Some((if mirrored { 2 * n - 1 - m } else { m & (n - 1) }) as u32);
+        }
         Some(match mode {
             1 => c.rem_euclid(n) as u32,
             2 => {
@@ -403,63 +478,76 @@ impl Unit {
         (w as f32, h as f32)
     }
 
-    /// Where a texel is: its address, or `None` for the border colour.
-    fn locate(
-        &self,
-        dma: [DmaObject; 2],
-        face: u32,
-        level: u32,
-        x: i64,
-        y: i64,
-    ) -> Option<(usize, u32, u32, u32)> {
-        let (w, h, level_offset) = self.level(level);
-        // Cube faces clamp to their edges.
-        let (mu, mv) =
-            if self.cube() { (3, 3) } else { (self.address & 0xF, (self.address >> 8) & 0xF) };
-        let (x, y) = (Self::address(mu, x, w)?, Self::address(mv, y, h)?);
+    /// Where a face's level starts in RAM.
+    fn level_base(&self, dma: [DmaObject; 2], face: u32, level: u32) -> usize {
         let d = dma[usize::from(self.format & 3 == 2)];
-        let base = d.base.wrapping_add(self.offset) as usize
+        d.base.wrapping_add(self.offset) as usize
             + face as usize * self.face_stride()
-            + level_offset;
-        Some((base, w, x, y))
+            + self.level(level).2
     }
 
-    /// A texel's raw bits (not for DXT).
-    fn raw(&self, ram: &[u8], at: (usize, u32, u32, u32), h: u32) -> Option<u32> {
-        let (base, w, x, y) = at;
-        let (kind, bpp) = layout(self.color())?;
-        let index = match kind {
-            Layout::Swizzled => swizzle(x, y, w, h) * bpp,
-            _ => y * (self.control1 >> 16) + x * bpp,
-        } as usize;
-        let b = ram.get(base + index..base + index + bpp as usize)?;
-        Some(b.iter().rev().fold(0u32, |v, &x| v << 8 | u32::from(x)))
+    /// Column `x` of a level `w` × `h` large after the address mode, as
+    /// its part of a texel's place.
+    #[inline(always)]
+    fn column(&self, (w, h): (u32, u32), x: i64) -> Part {
+        // Cube faces clamp to their edges.
+        let mode = if self.cube() { 3 } else { self.address & 0xF };
+        let Some(x) = Self::address(mode, x, w) else { return Part::BORDER };
+        let (offset, index) = match self.kind {
+            Some((Layout::Swizzled, bpp)) => (swizzle_x(x, w, h) * bpp, 0),
+            Some((Layout::Linear, bpp)) => (x * bpp, 0),
+            _ => (x / 4 * self.block_bytes(), x % 4),
+        };
+        Part { offset, index }
     }
 
-    /// The texel at integer coordinates of a level, after the address modes.
-    fn texel(
-        &self,
-        ram: &[u8],
-        dma: [DmaObject; 2],
-        face: u32,
-        level: u32,
-        x: i64,
-        y: i64,
-    ) -> [f32; 4] {
-        let Some(at) = self.locate(dma, face, level, x, y) else { return border(self.border) };
-        let (_, h, _) = self.level(level);
-        let color = self.color();
-        if layout(color).is_some_and(|(kind, _)| kind == Layout::Compressed) {
-            let (base, w, x, y) = at;
-            return dxt(ram, base, color, w, x, y);
+    /// Row `y`, as [`Self::column`].
+    #[inline(always)]
+    fn row(&self, (w, h): (u32, u32), y: i64) -> Part {
+        let mode = if self.cube() { 3 } else { (self.address >> 8) & 0xF };
+        let Some(y) = Self::address(mode, y, h) else { return Part::BORDER };
+        let (offset, index) = match self.kind {
+            Some((Layout::Swizzled, bpp)) => (swizzle_y(y, w, h) * bpp, 0),
+            Some((Layout::Linear, _)) => (y * (self.control1 >> 16), 0),
+            _ => (y / 4 * w.div_ceil(4) * self.block_bytes(), y % 4 * 4),
+        };
+        Part { offset, index }
+    }
+
+    /// The bytes of a DXT block.
+    fn block_bytes(&self) -> u32 {
+        if self.color() == 0x0C { 8 } else { 16 }
+    }
+
+    /// The raw bits of the texel at `at` (not for DXT).
+    fn raw(&self, ram: &[u8], at: usize) -> Option<u32> {
+        let (_, bpp) = self.kind?;
+        Some(match *ram.get(at..at + bpp as usize)? {
+            [a] => u32::from(a),
+            [a, b] => u32::from(u16::from_le_bytes([a, b])),
+            [a, b, c, d] => u32::from_le_bytes([a, b, c, d]),
+            _ => return None,
+        })
+    }
+
+    /// The texel at a column and a row of the level at `base`.
+    #[inline(always)]
+    fn texel(&self, ram: &[u8], dma: [DmaObject; 2], base: usize, x: Part, y: Part) -> [f32; 4] {
+        if x.border() || y.border() {
+            return argb(self.border);
         }
-        let Some(raw) = self.raw(ram, at, h) else { return [0.0; 4] };
+        let at = base + (x.offset + y.offset) as usize;
+        let color = self.color();
+        if matches!(self.kind, Some((Layout::Compressed, _))) {
+            return dxt(ram, at, color, x.index + y.index);
+        }
+        let Some(raw) = self.raw(ram, at) else { return [0.0; 4] };
         if color == 0x0B {
             let pal = dma[(self.palette & 1) as usize].base.wrapping_add(self.palette & !0x3F)
                 as usize
                 + raw as usize * 4;
             let Some(p) = ram.get(pal..pal + 4) else { return [0.0; 4] };
-            return decode(0x06, u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
+            return argb(u32::from_le_bytes([p[0], p[1], p[2], p[3]]));
         }
         decode(color, raw)
     }
@@ -477,19 +565,23 @@ impl Unit {
         tent: bool,
     ) -> [f32; 4] {
         let (w, h, _) = self.level(level);
+        let base = self.level_base(dma, face, level);
         let (u, v) = if self.unnormalized() { (s, t) } else { (s * w as f32, t * h as f32) };
         if !tent {
-            return self.texel(ram, dma, face, level, u.floor() as i64, v.floor() as i64);
+            let (x, y) = (floor(u) as i64, floor(v) as i64);
+            return self.texel(ram, dma, base, self.column((w, h), x), self.row((w, h), y));
         }
         let (u, v) = (u - 0.5, v - 0.5);
-        let (x0, y0) = (u.floor(), v.floor());
+        let (x0, y0) = (floor(u), floor(v));
         let (fx, fy) = (u - x0, v - y0);
         let (x0, y0) = (x0 as i64, y0 as i64);
-        let t00 = self.texel(ram, dma, face, level, x0, y0);
-        let t10 = self.texel(ram, dma, face, level, x0 + 1, y0);
-        let t01 = self.texel(ram, dma, face, level, x0, y0 + 1);
-        let t11 = self.texel(ram, dma, face, level, x0 + 1, y0 + 1);
-        bilerp([t00, t10, t01, t11], fx, fy)
+        let (xs, ys) = (
+            [x0, x0 + 1].map(|x| self.column((w, h), x)),
+            [y0, y0 + 1].map(|y| self.row((w, h), y)),
+        );
+        // In the order `bilerp` takes them.
+        let texels = std::array::from_fn(|i| self.texel(ram, dma, base, xs[i & 1], ys[i >> 1]));
+        bilerp(texels, fx, fy)
     }
 
     /// Samples at (s, t) — normalized, or in texels for linear formats —
@@ -532,16 +624,20 @@ impl Unit {
         let (w, h, _) = self.level(0);
         let (u, v) = if self.unnormalized() { (s, t) } else { (s * w as f32, t * h as f32) };
         let color = self.color();
+        let base = self.level_base(dma, 0, 0);
         let test = |x: i64, y: i64| -> f32 {
-            let Some(at) = self.locate(dma, 0, 0, x, y) else { return 1.0 };
-            let Some((stored, max)) = self.raw(ram, at, h).and_then(|r| stored_depth(color, r))
-            else {
+            let (x, y) = (self.column((w, h), x), self.row((w, h), y));
+            if x.border() || y.border() {
+                return 1.0;
+            }
+            let raw = self.raw(ram, base + (x.offset + y.offset) as usize);
+            let Some((stored, max)) = raw.and_then(|r| stored_depth(color, r)) else {
                 return 1.0;
             };
             let reference = reference.clamp(0.0, max);
             f32::from(u8::from(shadow_passes(func, stored, reference)))
         };
-        if (self.filter >> 24) & 0xF != 2 {
+        if !self.enlarges_smoothly() {
             return test(u.floor() as i64, v.floor() as i64);
         }
         let (u, v) = (u - 0.5, v - 0.5);
@@ -564,11 +660,11 @@ impl Unit {
         let bias = ((self.filter & 0x1FFF) << 19) as i32 >> 19;
         let lod = lod + bias as f32 / 256.0;
         if lod <= 0.0 {
-            return self.sample_level(ram, dma, face, 0, s, t, (self.filter >> 24) & 0xF == 2);
+            return self.sample_level(ram, dma, face, 0, s, t, self.enlarges_smoothly());
         }
         let last = self.levels() - 1;
         let min = (self.filter >> 16) & 0xFF;
-        let tent = matches!(min, 2 | 4 | 6 | 7);
+        let tent = self.reduces_smoothly();
         match min {
             3 | 4 => {
                 let level = (lod.round() as u32).min(last);
@@ -577,8 +673,11 @@ impl Unit {
             5 | 6 => {
                 let l0 = (lod.floor() as u32).min(last);
                 let l1 = (l0 + 1).min(last);
-                let frac = if l0 == l1 { 0.0 } else { lod - lod.floor() };
                 let a = self.sample_level(ram, dma, face, l0, s, t, tent);
+                if l0 == l1 {
+                    return a;
+                }
+                let frac = lod - floor(lod);
                 let b = self.sample_level(ram, dma, face, l1, s, t, tent);
                 std::array::from_fn(|i| a[i] + (b[i] - a[i]) * frac)
             }
@@ -588,6 +687,7 @@ impl Unit {
 }
 
 /// Blends four texels (x0y0, x1y0, x0y1, x1y1) by the fractions.
+#[inline(always)]
 fn bilerp(t: [[f32; 4]; 4], fx: f32, fy: f32) -> [f32; 4] {
     let [t00, t10, t01, t11] = t;
     std::array::from_fn(|i| {
@@ -595,11 +695,6 @@ fn bilerp(t: [[f32; 4]; 4], fx: f32, fy: f32) -> [f32; 4] {
         let bottom = t01[i] + (t11[i] - t01[i]) * fx;
         top + (bottom - top) * fy
     })
-}
-
-/// The border colour (A8R8G8B8) to RGBA.
-fn border(v: u32) -> [f32; 4] {
-    decode(0x06, v)
 }
 
 /// The registers; the level table is derived from them again.
@@ -662,18 +757,63 @@ mod tests {
         assert_eq!(swizzle(0, 1, 8, 2), 2);
     }
 
+    /// The definition of the Morton order, bit by bit.
+    fn swizzle_by_bits(x: u32, y: u32, w: u32, h: u32) -> u32 {
+        let (mut offset, mut bit, mut mask) = (0, 0, 1);
+        while mask < w || mask < h {
+            for (size, v) in [(w, x), (h, y)] {
+                if mask < size {
+                    offset |= u32::from(v & mask != 0) << bit;
+                    bit += 1;
+                }
+            }
+            mask <<= 1;
+        }
+        offset
+    }
+
+    #[test]
+    fn swizzle_matches_its_definition_at_every_size() {
+        for (lw, lh) in (0..=12).flat_map(|w| (0..=12).map(move |h| (w, h))) {
+            let (w, h) = (1u32 << lw, 1u32 << lh);
+            for k in 0..64u32 {
+                let (x, y) = (k.wrapping_mul(0x9E37_79B1) >> 7, k.wrapping_mul(0x85EB_CA77) >> 9);
+                // Coordinates past the size wrap, as each has only its bits.
+                assert_eq!(swizzle(x, y, w, h), swizzle_by_bits(x, y, w, h), "{x},{y} {w}x{h}");
+            }
+            assert_eq!(swizzle(w - 1, h - 1, w, h), w * h - 1);
+        }
+    }
+
+    #[test]
+    fn floor_and_address_modes_match_the_plain_forms() {
+        for x in [0.0f32, -0.0, 0.5, -0.5, 1.0, -1.0, -1.25, 8e6, -8388607.5, 1e10, -1e10] {
+            assert_eq!(super::floor(x), x.floor(), "{x}");
+        }
+        assert!(super::floor(f32::NAN).is_nan());
+        for n in [1u32, 2, 8, 6] {
+            for c in -40i64..40 {
+                let size = i64::from(n);
+                assert_eq!(Unit::address(1, c, n), Some(c.rem_euclid(size) as u32));
+                let m = c.rem_euclid(2 * size);
+                let mirrored = if m < size { m } else { 2 * size - 1 - m };
+                assert_eq!(Unit::address(2, c, n), Some(mirrored as u32));
+            }
+        }
+    }
+
     #[test]
     fn dxt1_decodes_endpoints_and_punch_through() {
         // c0 = white, c1 = black (c0 > c1: four colours); indices: texel 0
         // is c0, texel 1 is c1, texel 2 a third of the way.
         let block = [0xFF, 0xFF, 0x00, 0x00, 0b10_01_00, 0, 0, 0];
-        assert_eq!(dxt(&block, 0, 0x0C, 4, 0, 0), [1.0, 1.0, 1.0, 1.0]);
-        assert_eq!(dxt(&block, 0, 0x0C, 4, 1, 0), [0.0, 0.0, 0.0, 1.0]);
-        let third = dxt(&block, 0, 0x0C, 4, 2, 0);
+        assert_eq!(dxt(&block, 0, 0x0C, 0), [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(dxt(&block, 0, 0x0C, 1), [0.0, 0.0, 0.0, 1.0]);
+        let third = dxt(&block, 0, 0x0C, 2);
         assert!((third[0] - 2.0 / 3.0).abs() < 1e-6);
         // c0 <= c1: index 3 is transparent black.
         let block = [0x00, 0x00, 0xFF, 0xFF, 0b11, 0, 0, 0];
-        assert_eq!(dxt(&block, 0, 0x0C, 4, 0, 0), [0.0; 4]);
+        assert_eq!(dxt(&block, 0, 0x0C, 0), [0.0; 4]);
     }
 
     #[test]
