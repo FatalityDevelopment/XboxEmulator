@@ -37,6 +37,7 @@ mod host;
 mod kelvin;
 mod pfifo;
 mod pgraph;
+mod stages;
 mod texture;
 mod vsh;
 
@@ -264,6 +265,20 @@ pub struct Nv2a {
     /// ([`Nv2a::push_pending`]). The host's setting, not saved.
     defer: bool,
     push_wanted: bool,
+}
+
+/// Whether a texture shader stage mode (SET_SHADER_STAGE_PROGRAM's field)
+/// looks its unit's texture up.
+#[must_use]
+pub fn stage_samples(mode: u32) -> bool {
+    stages::samples(mode)
+}
+
+/// Whether a texture's colour format (FORMAT bits 15–8, in the low 8 bits)
+/// is a linear one, which has no mip levels, cube maps or volumes.
+#[must_use]
+pub fn is_linear(color: u32) -> bool {
+    texture::linear(color & 0xFF)
 }
 
 impl Nv2a {

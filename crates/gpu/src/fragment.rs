@@ -188,11 +188,17 @@ impl Fragment {
     /// Whether the fragment fails the stencil or depth test, decided
     /// before its colour exists — `None` when that cannot be decided early:
     /// the alpha test comes first and, with the stencil test on, a fragment
-    /// it rejects must leave the stencil alone. A failed fragment can skip
+    /// it rejects must leave the stencil alone (nor when a texture stage
+    /// may drop it, `kills`, for the same reason). A failed fragment can skip
     /// texturing and the combiners; [`Self::test`] with any colour then
     /// gives its stencil update.
-    pub(crate) fn fails_early(&self, z: u32, zeta: Option<(u32, u32)>) -> Option<bool> {
-        if self.alpha_test && self.stencil_test {
+    pub(crate) fn fails_early(
+        &self,
+        z: u32,
+        zeta: Option<(u32, u32)>,
+        kills: bool,
+    ) -> Option<bool> {
+        if (self.alpha_test || kills) && self.stencil_test {
             return None;
         }
         let Some((depth, stencil)) = zeta else { return Some(false) };
@@ -349,18 +355,20 @@ mod tests {
         f.method(0x030C, 1);
         f.method(0x0354, 0x201); // LESS
         let zeta = Some((100, 0));
-        assert_eq!(f.fails_early(150, zeta), Some(true), "behind");
-        assert_eq!(f.fails_early(50, zeta), Some(false), "in front");
+        assert_eq!(f.fails_early(150, zeta, false), Some(true), "behind");
+        assert_eq!(f.fails_early(50, zeta, false), Some(false), "in front");
         // The alpha test alone does not stop it: no stencil to protect.
         f.method(0x0300, 1);
-        assert_eq!(f.fails_early(150, zeta), Some(true));
+        assert_eq!(f.fails_early(150, zeta, false), Some(true));
         // With the stencil test too, an alpha-rejected fragment must leave
         // the stencil alone: only the full test decides.
         f.method(0x032C, 1);
-        assert_eq!(f.fails_early(150, zeta), None);
+        assert_eq!(f.fails_early(150, zeta, false), None);
         // Without the alpha test, the stencil test decides early as well.
         f.method(0x0300, 0);
         f.method(0x0364, 0x200); // NEVER
-        assert_eq!(f.fails_early(50, zeta), Some(true), "stencil fails");
+        assert_eq!(f.fails_early(50, zeta, false), Some(true), "stencil fails");
+        // Not if a texture stage may drop the fragment.
+        assert_eq!(f.fails_early(50, zeta, true), None);
     }
 }

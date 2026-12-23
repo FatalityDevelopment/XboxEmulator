@@ -46,6 +46,7 @@
 use crate::combiner::{Combiners, Inputs};
 use crate::fragment::Fragment;
 use crate::pfifo::DmaObject;
+use crate::stages::{self, mode};
 use crate::texture::{UNITS, Unit};
 use crate::vsh::VertexProgram;
 use std::cell::Cell;
@@ -246,17 +247,6 @@ impl Surface {
     }
 }
 
-/// Texture shader stage modes (SET_SHADER_STAGE_PROGRAM, 5 bits per
-/// stage). A stage in NONE reads as (0, 0, 0, 1); PASSTHRU hands the
-/// combiners its texture coordinates, clamped to 0–1, as a colour; the
-/// dependent and dot-product modes are not done yet (they read as NONE).
-pub(crate) mod stage {
-    pub(crate) const PROJECT2D: u32 = 1;
-    pub(crate) const PROJECT3D: u32 = 2;
-    pub(crate) const CUBEMAP: u32 = 3;
-    pub(crate) const PASSTHRU: u32 = 4;
-}
-
 /// What the geometry path has done since power-on, for diagnostics: where
 /// a draw's work went (see [`crate::Nv2a::draw_stats`]).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -390,6 +380,8 @@ pub(crate) struct Geometry {
     point_size: f32,
     /// SET_SHADER_STAGE_PROGRAM: each texture stage's mode, 5 bits each.
     shader_stages: u32,
+    /// The stages' setup beside their modes.
+    stage_setup: stages::Setup,
     /// SET_SHADOW_DEPTH_FUNC: a shadow map's comparison.
     shadow_func: u32,
     cull: bool,
@@ -438,6 +430,7 @@ impl Default for Geometry {
             fog_params: [0.0, 0.0, 0.0],
             point_size: 1.0,
             shader_stages: 0,
+            stage_setup: stages::Setup::default(),
             shadow_func: 0,
             cull: false,
             cull_face: 0x405,
@@ -505,13 +498,14 @@ impl Geometry {
         // first.
         if !self.indices.is_empty()
             && matches!(method, 0x1500..=0x1AFC)
-            && !matches!(method, 0x17FC | 0x1800 | 0x1808 | 0x1810)
+            && !matches!(method, 0x17F8 | 0x181C..=0x1824 | 0x17FC | 0x1800 | 0x1808 | 0x1810)
         {
             self.fetch_indexed(ram);
         }
         if self.fragment.method(method, v)
             || self.program.method(method, v)
             || self.combiners.method(method, v)
+            || self.stage_setup.method(method, v)
         {
             return;
         }
@@ -734,23 +728,29 @@ impl Geometry {
 
     /// The read-only shading state, which threads can share.
     fn shader(&self) -> Shader<'_> {
-        let mode = |u: usize| (self.shader_stages >> (5 * u)) & 0x1F;
+        let modes: [u32; UNITS] = std::array::from_fn(|u| self.stage_mode(u));
         let watched = self.watch.is_some();
-        let sampled = std::array::from_fn(|u| {
-            matches!(mode(u), stage::PROJECT2D | stage::PROJECT3D | stage::CUBEMAP)
-                && self.units[u].enabled()
-        });
+        let sampled: [bool; UNITS] =
+            std::array::from_fn(|u| stages::samples(modes[u]) && self.units[u].enabled());
         let needs = Needs {
             specular: watched || self.combiners.programmed,
             fog: watched || self.fog_enabled,
-            coords: std::array::from_fn(|u| watched || mode(u) != 0),
+            coords: std::array::from_fn(|u| {
+                // DOT_RFLCT_DIFF on stage 2 also takes stage 3's dot.
+                watched || modes[u] != 0 || u == 3 && modes[2] == mode::DOT_RFLCT_DIFF
+            }),
             sampled,
-            lod: std::array::from_fn(|u| sampled[u] && self.units[u].uses_lod()),
+            lod: std::array::from_fn(|u| {
+                sampled[u] && stages::follows_coordinates(modes[u]) && self.units[u].uses_lod()
+            }),
+            kills: (0..UNITS)
+                .any(|u| modes[u] == mode::CLIPPLANE || sampled[u] && self.units[u].kills()),
         };
         Shader {
             needs,
             units: &self.units,
             stages: self.shader_stages,
+            setup: &self.stage_setup,
             dma: self.dma_texture,
             shadow_func: self.shadow_func,
             combiners: self.combiners.programmed.then(|| self.combiners.program()),
@@ -878,9 +878,22 @@ impl Geometry {
         self.gpu && self.raw.is_empty() && self.inline.is_empty()
     }
 
-    /// Replays the combiner methods a save state does not hold, from
-    /// Kelvin's method record `state` (indexed by method / 4).
-    pub(crate) fn replay_combiners(&mut self, state: &[u32]) {
+    /// Replays the methods a save state does not hold (the final
+    /// combiner's constants, the texture stages' setup), from Kelvin's
+    /// method record `state` (indexed by method / 4).
+    pub(crate) fn replay(&mut self, state: &[u32]) {
+        for method in stages::Setup::METHODS {
+            if let Some(&v) = state.get(method as usize / 4) {
+                self.stage_setup.method(method, v);
+            }
+        }
+        for (u, unit) in self.units.iter_mut().enumerate() {
+            for reg in Unit::BUMP.step_by(4) {
+                if let Some(&v) = state.get((0x1B00 + 0x40 * u + reg as usize) / 4) {
+                    unit.write(reg, v);
+                }
+            }
+        }
         for method in [0x1E20u32, 0x1E24] {
             if let Some(&v) = state.get(method as usize / 4) {
                 self.combiners.method(method, v);
@@ -1227,6 +1240,8 @@ struct Shaded {
     zeta: Option<(u32, u32)>,
     /// `None` when the stencil or depth test already rejected it.
     lit: Option<Lit>,
+    /// A texture stage dropped it: nothing of it is written.
+    killed: bool,
 }
 
 /// A shaded fragment's colour and what made it.
@@ -1249,6 +1264,7 @@ fn round_u32(x: f32) -> u32 {
 struct Shader<'a> {
     units: &'a [Unit; UNITS],
     stages: u32,
+    setup: &'a stages::Setup,
     dma: [DmaObject; 2],
     shadow_func: u32,
     /// The combiners, once a driver has set them up.
@@ -1275,6 +1291,8 @@ struct Needs {
     sampled: [bool; UNITS],
     /// The units that need a level of detail for it.
     lod: [bool; UNITS],
+    /// Whether a texture stage may drop a fragment.
+    kills: bool,
 }
 
 impl Shader<'_> {
@@ -1305,20 +1323,20 @@ impl Shader<'_> {
         let z_max = self.clip.1.unwrap_or(s.depth_max() as f32);
         let z = round_u32(depth.clamp(self.clip.0, z_max));
         // Most hidden fragments fail the depth test: skip their shading.
-        if self.fragment.fails_early(z, zeta) == Some(true) {
-            return Shaded { z, zeta, lit: None };
+        if self.fragment.fails_early(z, zeta, self.needs.kills) == Some(true) {
+            return Shaded { z, zeta, lit: None, killed: false };
         }
         let mut f = frag();
         f.lod = lod(&f);
-        let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
-            if self.stage_mode(u) == stage::PASSTHRU {
-                f.tex[u].map(|c| c.clamp(0.0, 1.0))
-            } else if self.samples(u) {
-                self.sample(u, &f, ram)
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
-            }
-        });
+        // Most untextured draws have no stage at all.
+        let textures = if self.stages == 0 {
+            Some([[0.0, 0.0, 0.0, 1.0]; UNITS])
+        } else {
+            self.textures(&f, ram)
+        };
+        let Some(textures) = textures else {
+            return Shaded { z, zeta, lit: None, killed: true };
+        };
         let fog = self.fog.map_or(1.0, |(mode, params)| fog_factor(mode, params, f.fog));
         let mut color = f.color;
         if let Some(combiners) = &self.combiners {
@@ -1334,25 +1352,127 @@ impl Shader<'_> {
                 color[i] = fog_color[i] + (color[i] - fog_color[i]) * fog;
             }
         }
-        Shaded { z, zeta, lit: Some(Lit { color, textures, frag: f }) }
+        Shaded { z, zeta, lit: Some(Lit { color, textures, frag: f }), killed: false }
     }
 
-    /// Texture stage `u`'s lookup for a fragment: projective (s/q, t/q),
-    /// a cube map in direction (s, t, r), or a shadow map compared with r/q.
-    fn sample(&self, u: usize, f: &Frag, ram: &[u8]) -> [f32; 4] {
-        let unit = &self.units[u];
-        let [s, t, r, q] = f.tex[u];
-        let mode = self.stage_mode(u);
-        if mode == stage::CUBEMAP || unit.cube() {
-            // The level of detail of a direction is not tracked: level 0.
-            return unit.sample_cube(ram, self.dma, [s, t, r], 0.0);
+    /// The texture stages' colours for a fragment (see [`crate::stages`]);
+    /// `None` when one of them drops it.
+    fn textures(&self, f: &Frag, ram: &[u8]) -> Option<[[f32; 4]; UNITS]> {
+        let mut out = [[0.0, 0.0, 0.0, 1.0]; UNITS];
+        let mut dots = [0.0f32; UNITS];
+        for u in 0..UNITS {
+            let mode = self.stage_mode(u);
+            let [s, t, r, q] = f.tex[u];
+            if stages::dots(mode) {
+                dots[u] = self.dot(u, u, f, &out);
+            }
+            // What the stages before found, for the modes of stages 2 and 3.
+            let (first, second) = (dots[u.saturating_sub(2)], dots[u.saturating_sub(1)]);
+            let mut luminance = 1.0;
+            let mut cube = false;
+            let at = match mode {
+                0 => continue,
+                mode::PASSTHRU => {
+                    out[u] = f.tex[u].map(|c| c.clamp(0.0, 1.0));
+                    continue;
+                }
+                mode::CLIPPLANE => {
+                    if self.setup.clips(u, f.tex[u]) {
+                        return None;
+                    }
+                    out[u] = [0.0; 4];
+                    continue;
+                }
+                mode if !stages::samples(mode) => {
+                    out[u] = [0.0; 4];
+                    continue;
+                }
+                _ if !self.samples(u) => continue,
+                mode::PROJECT2D | mode::PROJECT3D if !self.units[u].cube() => {
+                    let q = if q == 0.0 { 1.0 } else { q };
+                    if mode == mode::PROJECT3D && self.units[u].depth() {
+                        let (r, func) = (r / q, self.shadow_func);
+                        let lit = self.units[u].shadow(ram, self.dma, s / q, t / q, r, func);
+                        out[u] = [lit; 4];
+                        continue;
+                    }
+                    // PROJECT2D takes a volume's first slice.
+                    [s / q, t / q, if mode == mode::PROJECT3D { r / q } else { 0.0 }]
+                }
+                mode::PROJECT2D | mode::PROJECT3D | mode::CUBEMAP => {
+                    cube = true;
+                    [s, t, r]
+                }
+                mode::BUMPENVMAP | mode::BUMPENVMAP_LUM => {
+                    let from = self.setup.input(u);
+                    let c = out[from];
+                    let signed = self.signed(from);
+                    let of = |i: usize| if signed[i] { c[i] } else { stages::signed8(c[i]) };
+                    let [ds, dt] = self.units[u].bump(of(2), of(1));
+                    if mode == mode::BUMPENVMAP_LUM {
+                        luminance = self.units[u].luminance(c[0]);
+                    }
+                    [s + ds, t + dt, r]
+                }
+                mode::DOT_ST => [second, dots[u], 0.0],
+                mode::DPNDNT_AR => {
+                    let c = out[self.setup.input(u)];
+                    [c[3], c[0], 0.0]
+                }
+                mode::DPNDNT_GB => {
+                    let c = out[self.setup.input(u)];
+                    [c[1], c[2], 0.0]
+                }
+                mode::DOT_STR_3D => [first, second, dots[u]],
+                _ => {
+                    cube = true;
+                    match mode {
+                        mode::DOT_RFLCT_DIFF => {
+                            [second, dots[u], self.dot((u + 1).min(UNITS - 1), u, f, &out)]
+                        }
+                        mode::DOT_STR_CUBE => [first, second, dots[u]],
+                        _ => {
+                            let e = if mode == mode::DOT_RFLCT_SPEC {
+                                [u.saturating_sub(2), u.saturating_sub(1), u].map(|k| f.tex[k][3])
+                            } else {
+                                self.setup.eye()
+                            };
+                            stages::reflect([first, second, dots[u]], e)
+                        }
+                    }
+                }
+            };
+            let unit = &self.units[u];
+            out[u] = if cube {
+                unit.sample_cube(ram, self.dma, at, f.lod[u])
+            } else {
+                unit.sample(ram, self.dma, at, f.lod[u])
+            };
+            if mode == mode::BUMPENVMAP_LUM {
+                for c in &mut out[u][..3] {
+                    *c *= luminance;
+                }
+            }
+            if !unit.keep(&mut out[u], self.setup.keys[u]) {
+                return None;
+            }
         }
-        let q = if q == 0.0 { 1.0 } else { q };
-        if mode == stage::PROJECT3D && unit.depth() {
-            let lit = unit.shadow(ram, self.dma, s / q, t / q, r / q, self.shadow_func);
-            return [lit; 4];
-        }
-        unit.sample(ram, self.dma, s / q, t / q, f.lod[u])
+        Some(out)
+    }
+
+    /// Stage `u`'s dot product: its (s, t, r) · its input's colour, among
+    /// those of the stages before `done`.
+    fn dot(&self, u: usize, done: usize, f: &Frag, colors: &[[f32; 4]; UNITS]) -> f32 {
+        let from = self.setup.input(u).min(done.saturating_sub(1));
+        let [r, g, b, _] = self.signed(from);
+        let [x, y, z] = self.setup.operand(u, colors[from], [r, g, b]);
+        let [s, t, p, _] = f.tex[u];
+        s * x + t * y + p * z
+    }
+
+    /// Which channels (R, G, B, A) of stage `u`'s colour are signed.
+    fn signed(&self, u: usize) -> [bool; 4] {
+        if self.samples(u) { self.units[u].signed() } else { [false; 4] }
     }
 }
 
@@ -1641,6 +1761,7 @@ impl Geometry {
             sw,
             sh,
         ]);
+        self.stage_setup.encode(&mut w[at::STAGES..]);
         let f = f32::to_bits;
         w[at::SHADER..at::SHADER + 12].copy_from_slice(&[
             self.shader_stages,
@@ -2002,7 +2123,8 @@ impl Pixels for BandPixels<'_> {
 
 /// What committing a fragment did.
 enum Commit {
-    /// A test rejected it (its stencil may have changed).
+    /// A test rejected it (its stencil may have changed), or a texture
+    /// stage dropped it.
     Rejected,
     /// It was written: the colour before, and the combiners' output.
     Written { before: [f32; 4], src: [f32; 4] },
@@ -2018,6 +2140,9 @@ fn commit_to<P: Pixels>(
     y: i32,
     format: u32,
 ) -> Commit {
+    if shaded.killed {
+        return Commit::Rejected;
+    }
     let (z, zeta) = (shaded.z, shaded.zeta);
     // Hidden fragments test with any colour: only the stencil may change.
     let color = shaded.lit.as_ref().map_or([0.0, 0.0, 0.0, 1.0], |l| l.color);
@@ -2189,16 +2314,11 @@ impl Tri {
             if !shader.needs.lod[u] {
                 return 0.0;
             }
-            let (w, h) = shader.units[u].scale();
-            let (ta, tb, tc) = (&a.tex[u], &b.tex[u], &c.tex[u]);
-            // The square of the texels passed on the way to a neighbour.
-            let d = |p: [f32; 3]| {
-                let at = |i: usize| ta[i] * p[0] + tb[i] * p[1] + tc[i] * p[2];
-                let ds = f64::from((at(0) - f.tex[u][0]) * w);
-                let dt = f64::from((at(1) - f.tex[u][1]) * h);
-                ds * ds + dt * dt
-            };
-            (d(across).max(d(down)).sqrt() as f32).max(1e-12).log2()
+            let at = |p: [f32; 3]| mix4(&a.tex[u], &b.tex[u], &c.tex[u], p);
+            let (unit, mode) = (&shader.units[u], shader.stage_mode(u));
+            let projects = matches!(mode, mode::PROJECT2D | mode::PROJECT3D);
+            let cube = mode == mode::CUBEMAP || projects && unit.cube();
+            unit.lod(f.tex[u], at(across), at(down), projects, cube)
         })
     }
 }

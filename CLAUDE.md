@@ -39,9 +39,10 @@ An original Xbox emulator written in Rust. The crates (see
   linear, DXT, palette; wrap/mirror/clamp/border; nearest and bilinear),
   vertex programs (the MAC/ILU microcode interpreter), the register
   combiners, mipmaps (nearest-level and trilinear), fog, points and
-  lines, cube maps and shadow maps, a pixel history and a vertex program
-  disassembler for debugging, and big draws shaded on all cores (rayon);
-  later the remaining texture shader modes. The picture goes to Code
+  lines, cube, volume and shadow maps, the texture shader stages (bump
+  maps, dependent reads, dot products, clip planes, colour keys;
+  `stages.rs`), a pixel history and a vertex program
+  disassembler for debugging, and big draws shaded on all cores (rayon). The picture goes to Code
   Designer Studio over the debug protocol (headless), or to a window with
   `xbox run --window`; a Vulkan renderer is planned (`docs/gpu-host.md`).
 - `crates/apu` ✱ — `xbox-apu`: the MCPX APU at `0xFE80_0000` (IRQ 5) and

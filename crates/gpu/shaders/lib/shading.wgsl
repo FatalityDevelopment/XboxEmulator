@@ -1,11 +1,12 @@
 // The NV2A's texture units, fog and register combiners, shared by the
 // compute renderer (`draw.wgsl`) and the graphics renderer's fragment
 // shaders. The includer defines `word`, `fword` and `rdt` (see draw.wgsl),
-// and `fixed_unit(u)`: unit `u`'s colour format (7–0), cube flag (8) and
-// stage mode (13–9) with bit 31 set when they are fixed for the shader
-// (constants the driver folds: each shader then holds only the texture
-// path its units take, not every format's), else 0 to read them from the
-// job.
+// and `fixed_unit(u)`: unit `u`'s colour format (7–0), cube flag (8), stage
+// mode (13–9), volume flag (14), signed channels (18–15: A, R, G, B), alpha
+// kill (19) and colour key mode (21–20) with bit 31 set when they are fixed
+// for the shader (constants the driver folds: each shader then holds only
+// the texture path its units take, not every format's), else 0 to read them
+// from the job.
 
 // ---- Texture units --------------------------------------------------------
 
@@ -26,7 +27,7 @@ fn u_face_stride(u: u32) -> u32 { return u_word(u, 9u); }
 
 // Level `l`'s width, height and byte offset.
 fn u_level(u: u32, l: u32) -> vec3<u32> {
-    let i = 10u + min(l, 16u) * 3u;
+    let i = 10u + min(l, 15u) * 3u;
     return vec3<u32>(u_word(u, i), u_word(u, i + 1u), u_word(u, i + 2u));
 }
 
@@ -48,14 +49,16 @@ const NONE: u32 = 3u;
 fn tex_layout(color: u32) -> vec2<u32> {
     switch color {
         case 0x00u, 0x01u, 0x0Bu, 0x19u: { return vec2<u32>(SWIZZLED, 1u); }
-        case 0x02u, 0x03u, 0x04u, 0x05u, 0x1Au: { return vec2<u32>(SWIZZLED, 2u); }
-        case 0x06u, 0x07u: { return vec2<u32>(SWIZZLED, 4u); }
+        case 0x02u, 0x03u, 0x04u, 0x05u, 0x1Au, 0x27u, 0x28u, 0x29u, 0x32u: { return vec2<u32>(SWIZZLED, 2u); }
+        case 0x06u, 0x07u, 0x33u, 0x3Au, 0x3Bu, 0x3Cu: { return vec2<u32>(SWIZZLED, 4u); }
         case 0x0Cu, 0x0Eu, 0x0Fu: { return vec2<u32>(COMPRESSED, 0u); }
         case 0x13u, 0x1Bu, 0x1Fu: { return vec2<u32>(LINEAR, 1u); }
-        case 0x10u, 0x11u, 0x1Cu, 0x1Du, 0x20u: { return vec2<u32>(LINEAR, 2u); }
-        case 0x12u, 0x1Eu: { return vec2<u32>(LINEAR, 4u); }
+        case 0x10u, 0x11u, 0x17u, 0x1Cu, 0x1Du, 0x20u, 0x24u, 0x25u, 0x35u: {
+            return vec2<u32>(LINEAR, 2u);
+        }
+        case 0x12u, 0x1Eu, 0x36u, 0x3Fu, 0x40u, 0x41u: { return vec2<u32>(LINEAR, 4u); }
         case 0x2Cu: { return vec2<u32>(SWIZZLED, 2u); }
-        case 0x2Eu: { return vec2<u32>(LINEAR, 4u); }
+        case 0x2Eu, 0x2Fu: { return vec2<u32>(LINEAR, 4u); }
         case 0x30u: { return vec2<u32>(LINEAR, 2u); }
         default: { return vec2<u32>(NONE, 0u); }
     }
@@ -80,7 +83,7 @@ fn u_cube(u: u32) -> bool {
 // A depth format's stored depth and largest depth (x < 0: not depth).
 fn stored_depth(color: u32, raw: u32) -> vec2<f32> {
     switch color {
-        case 0x2Eu: { return vec2<f32>(f32(raw >> 8u), f32(0xFFFFFFu)); }
+        case 0x2Eu, 0x2Fu: { return vec2<f32>(f32(raw >> 8u), f32(0xFFFFFFu)); }
         case 0x30u, 0x2Cu: { return vec2<f32>(f32(raw & 0xFFFFu), f32(0xFFFFu)); }
         default: { return vec2<f32>(-1.0, 0.0); }
     }
@@ -88,7 +91,7 @@ fn stored_depth(color: u32, raw: u32) -> vec2<f32> {
 
 fn u_depth(u: u32) -> bool {
     let c = u_color(u);
-    return c == 0x2Eu || c == 0x30u || c == 0x2Cu;
+    return c == 0x2Eu || c == 0x2Fu || c == 0x30u || c == 0x2Cu;
 }
 
 fn u_levels(u: u32) -> u32 {
@@ -106,15 +109,71 @@ fn u_size(u: u32) -> vec2<u32> {
     return vec2<u32>(1u << ((u_format(u) >> 20u) & 0xFu), 1u << ((u_format(u) >> 24u) & 0xFu));
 }
 
-fn u_scale(u: u32) -> vec2<f32> {
-    if u_unnormalized(u) {
-        return vec2<f32>(1.0, 1.0);
+fn u_volume(u: u32) -> bool {
+    let k = fixed_unit(u);
+    if (k >> 31u) != 0u {
+        return ((k >> 14u) & 1u) != 0u;
     }
-    return vec2<f32>(u_size(u));
+    return ((u_format(u) >> 4u) & 0xFu) == 3u && !u_unnormalized(u) && !u_cube(u);
+}
+
+// Level 0's depth in texels: 1 for a flat texture.
+fn u_depth_texels(u: u32) -> u32 {
+    if !u_volume(u) {
+        return 1u;
+    }
+    return 1u << (u_format(u) >> 28u);
+}
+
+// Which channels are two's complement: bits A, R, G, B from the lowest.
+fn u_signed(u: u32) -> u32 {
+    let k = fixed_unit(u);
+    if (k >> 31u) != 0u {
+        return (k >> 15u) & 0xFu;
+    }
+    return u_filter(u) >> 28u;
+}
+
+// Colour key mode (1–0) and alpha kill (2).
+fn u_key_mode(u: u32) -> u32 {
+    let k = fixed_unit(u);
+    if (k >> 31u) != 0u {
+        return ((k >> 20u) & 3u) | (((k >> 19u) & 1u) << 2u);
+    }
+    return u_control0(u) & 7u;
+}
+
+fn u_scale(u: u32) -> vec3<f32> {
+    if u_unnormalized(u) {
+        return vec3<f32>(1.0, 1.0, 0.0);
+    }
+    return vec3<f32>(vec2<f32>(u_size(u)), select(0.0, f32(u_depth_texels(u)), u_volume(u)));
 }
 
 fn ch(v: u32, bits: u32) -> f32 {
     return f32(v) / f32((1u << bits) - 1u);
+}
+
+// A word's bytes, lowest first, as 0–1.
+fn bytes(v: u32) -> vec4<f32> {
+    return vec4<f32>(ch(v & 0xFFu, 8u), ch((v >> 8u) & 0xFFu, 8u), ch((v >> 16u) & 0xFFu, 8u),
+        ch((v >> 24u) & 0xFFu, 8u));
+}
+
+// Whether a format is YUV: two texels in four bytes (Y0 U Y1 V, or U Y0 V
+// Y1).
+fn is_yuv(color: u32) -> bool {
+    return color == 0x24u || color == 0x25u;
+}
+
+// Texel `i` (0 or 1) of the pair `raw`: BT.601, studio levels, in 1/256ths.
+fn decode_yuv(color: u32, raw: u32, i: u32) -> vec4<f32> {
+    let luma = select(0u, 1u, color == 0x25u);
+    let y = 298 * (i32((raw >> (8u * (2u * i + luma))) & 0xFFu) - 16) + 128;
+    let cb = i32((raw >> (8u * (1u - luma))) & 0xFFu) - 128;
+    let cr = i32((raw >> (8u * (3u - luma))) & 0xFFu) - 128;
+    let rgb = vec3<i32>(y + 409 * cr, y - 100 * cb - 208 * cr, y + 516 * cb) >> vec3<u32>(8u);
+    return vec4<f32>(vec3<f32>(clamp(rgb, vec3<i32>(0), vec3<i32>(255))) / 255.0, 1.0);
 }
 
 fn decode_texel(color: u32, raw: u32) -> vec4<f32> {
@@ -145,8 +204,31 @@ fn decode_texel(color: u32, raw: u32) -> vec4<f32> {
         case 0x07u, 0x1Eu: {
             return vec4<f32>(ch((raw >> 16u) & 0xFFu, 8u), ch((raw >> 8u) & 0xFFu, 8u), b0, 1.0);
         }
-        case 0x19u, 0x1Fu: { return vec4<f32>(0.0, 0.0, 0.0, b0); }
+        case 0x19u, 0x1Fu: { return vec4<f32>(1.0, 1.0, 1.0, b0); }
         case 0x1Au, 0x20u: { return vec4<f32>(b0, b0, b0, ch((raw >> 8u) & 0xFFu, 8u)); }
+        case 0x17u, 0x28u: {
+            let b1 = ch((raw >> 8u) & 0xFFu, 8u);
+            return vec4<f32>(b0, b1, b0, b1);
+        }
+        case 0x29u: {
+            let b1 = ch((raw >> 8u) & 0xFFu, 8u);
+            return vec4<f32>(b1, b0, b0, b1);
+        }
+        case 0x27u: {
+            // R6G5B5, each channel widened to 8 bits.
+            let r = (raw >> 10u) & 63u;
+            let g = (raw >> 5u) & 31u;
+            let b = raw & 31u;
+            return vec4<f32>(ch((r << 2u) | (r >> 4u), 8u), ch((g << 3u) | (g >> 2u), 8u),
+                ch((b << 3u) | (b >> 2u), 8u), 1.0);
+        }
+        case 0x32u, 0x35u: {
+            return vec4<f32>(1.0, ch((raw >> 8u) & 0xFFu, 8u), b0, 1.0);
+        }
+        case 0x33u, 0x36u: { return bytes(raw).zyxw; }
+        case 0x3Au, 0x3Fu: { return bytes(raw); }
+        case 0x3Bu, 0x40u: { return bytes(raw).yzwx; }
+        case 0x3Cu, 0x41u: { return bytes(raw).wzyx; }
         default: {
             let d = stored_depth(color, raw);
             if d.x < 0.0 {
@@ -161,13 +243,14 @@ fn rgb565(v: u32) -> vec3<f32> {
     return vec3<f32>(ch((v >> 11u) & 31u, 5u), ch((v >> 5u) & 63u, 6u), ch(v & 31u, 5u));
 }
 
-fn dxt(base: u32, color: u32, w: u32, x: u32, y: u32) -> vec4<f32> {
+// `group`: the slices of a volume whose blocks lie together.
+fn dxt(base: u32, color: u32, w: u32, x: u32, y: u32, group: u32) -> vec4<f32> {
     var block = 16u;
     if color == 0x0Cu {
         block = 8u;
     }
     let per_row = (w + 3u) / 4u;
-    let at = base + ((y / 4u) * per_row + x / 4u) * block;
+    let at = base + ((y / 4u) * per_row + x / 4u) * block * group;
     if !in_ram(at, block) {
         return vec4<f32>(0.0);
     }
@@ -319,29 +402,74 @@ fn raw_texel(u: u32, at: vec4<u32>, h: u32) -> vec2<u32> {
     return vec2<u32>(rdt(a, lay.y), 0u);
 }
 
-fn texel(u: u32, face: u32, level: u32, x: i32, y: i32) -> vec4<f32> {
-    let at = locate(u, face, level, x, y);
-    if at.x == 0xFFFFFFFFu {
+// An 8-bit channel read as 0–1 taken as two's complement.
+fn signed8(v: f32) -> f32 {
+    let x = v * 255.0;
+    return select(x, x - 256.0, x >= 128.0) / 127.0;
+}
+
+fn texel(u: u32, face: u32, level: u32, x: i32, y: i32, z: i32) -> vec4<f32> {
+    var at = locate(u, face, level, x, y);
+    var slice = 0;
+    var group = 1u;
+    let size = u_level(u, level).xy;
+    let color = u_color(u);
+    let lay = tex_layout(color);
+    let volume = u_volume(u);
+    var depth = 1u;
+    if volume {
+        depth = max(u_depth_texels(u) >> min(level, 15u), 1u);
+        slice = address_mode((u_address(u) >> 16u) & 0xFu, z, depth);
+    }
+    if at.x == 0xFFFFFFFFu || slice < 0 {
         return border(u_border(u));
     }
-    let h = u_level(u, level).y;
-    let color = u_color(u);
-    if tex_layout(color).x == COMPRESSED {
-        return dxt(at.x, color, at.y, at.z, at.w);
-    }
-    let raw = raw_texel(u, at, h);
-    if raw.y != 0u {
-        return vec4<f32>(0.0);
-    }
-    if color == 0x0Bu {
-        let p = u_palette(u);
-        let pal = dma_base(p & 1u) + (p & ~0x3Fu) + raw.x * 4u;
-        if !in_ram(pal, 4u) {
-            return vec4<f32>(0.0);
+    let zs = u32(slice);
+    var c = vec4<f32>(0.0);
+    if lay.x == COMPRESSED {
+        if volume {
+            // Groups of up to four slices, block by block.
+            let first = zs / 4u * 4u;
+            group = min(depth - first, 4u);
+            let blocks = ((size.x + 3u) / 4u) * ((size.y + 3u) / 4u);
+            at.x += (first * blocks + zs % 4u) * select(16u, 8u, color == 0x0Cu);
         }
-        return decode_texel(0x06u, rdt(pal, 4u));
+        c = dxt(at.x, color, at.y, at.z, at.w, group);
+    } else if is_yuv(color) {
+        let a = at.x + at.w * (u_control1(u) >> 16u) + at.z / 2u * 4u;
+        if in_ram(a, 4u) {
+            c = decode_yuv(color, rdt(a, 4u), at.z % 2u);
+        }
+    } else {
+        var raw = vec2<u32>(0u, 1u);
+        if volume {
+            let a = at.x + swizzle3(vec3<u32>(at.z, at.w, zs), vec3<u32>(size, depth)) * lay.y;
+            if in_ram(a, lay.y) {
+                raw = vec2<u32>(rdt(a, lay.y), 0u);
+            }
+        } else {
+            raw = raw_texel(u, at, size.y);
+        }
+        if raw.y == 0u {
+            if color == 0x0Bu {
+                let p = u_palette(u);
+                let pal = dma_base(p & 1u) + (p & ~0x3Fu) + raw.x * 4u;
+                if in_ram(pal, 4u) {
+                    c = decode_texel(0x06u, rdt(pal, 4u));
+                }
+            } else {
+                c = decode_texel(color, raw.x);
+            }
+        }
     }
-    return decode_texel(color, raw.x);
+    let signs = u_signed(u);
+    if signs != 0u {
+        if (signs & 1u) != 0u { c.a = signed8(c.a); }
+        if (signs & 2u) != 0u { c.r = signed8(c.r); }
+        if (signs & 4u) != 0u { c.g = signed8(c.g); }
+        if (signs & 8u) != 0u { c.b = signed8(c.b); }
+    }
+    return c;
 }
 
 fn bilerp(t00: vec4<f32>, t10: vec4<f32>, t01: vec4<f32>, t11: vec4<f32>, fx: f32, fy: f32)
@@ -351,17 +479,17 @@ fn bilerp(t00: vec4<f32>, t10: vec4<f32>, t01: vec4<f32>, t11: vec4<f32>, fx: f3
     return top + (bottom - top) * fy;
 }
 
-fn sample_level(u: u32, face: u32, level: u32, s: f32, t: f32, tent: bool) -> vec4<f32> {
+fn sample_level(u: u32, face: u32, level: u32, at: vec3<f32>, tent: bool) -> vec4<f32> {
     let lv = u_level(u, level);
-    var uu = s;
-    var vv = t;
+    var uu = at.x;
+    var vv = at.y;
     if !u_unnormalized(u) {
-        uu = s * f32(lv.x);
-        vv = t * f32(lv.y);
+        uu = at.x * f32(lv.x);
+        vv = at.y * f32(lv.y);
     }
     // The texel nearest, or the four around (in the order bilerp takes
-    // them), fetched in one loop: `texel` is big, and one call of it keeps
-    // the shader small.
+    // them; the same in the next slice of a volume), fetched in one loop:
+    // `texel` is big, and one call of it keeps the shader small.
     var xi = 0;
     var yi = 0;
     var fx = 0.0;
@@ -381,20 +509,41 @@ fn sample_level(u: u32, face: u32, level: u32, s: f32, t: f32, tent: bool) -> ve
         yi = to_i32(y0);
         n = 4u;
     }
-    var near: array<vec4<f32>, 4>;
+    var zi = 0;
+    var fz = 0.0;
+    if u_volume(u) {
+        let depth = max(u_depth_texels(u) >> min(level, 15u), 1u);
+        let p = at.z * f32(depth) - select(0.0, 0.5, tent);
+        let z0 = floor(p);
+        zi = to_i32(z0);
+        fz = p - z0;
+        if tent {
+            n = 8u;
+        }
+    }
+    var near: array<vec4<f32>, 8>;
     for (var i = 0u; i < n; i++) {
-        near[i] = texel(u, face, level, xi + i32(i & 1u), yi + i32(i >> 1u));
+        near[i] = texel(u, face, level, xi + i32(i & 1u), yi + i32((i >> 1u) & 1u),
+            zi + i32(i >> 2u));
     }
     if !tent {
         return near[0];
     }
-    return bilerp(near[0], near[1], near[2], near[3], fx, fy);
+    let here = bilerp(near[0], near[1], near[2], near[3], fx, fy);
+    if n == 4u {
+        return here;
+    }
+    let next = bilerp(near[4], near[5], near[6], near[7], fx, fy);
+    return here + (next - here) * fz;
 }
 
-fn sample_face(u: u32, face: u32, s: f32, t: f32, lod_in: f32) -> vec4<f32> {
+fn sample_face(u: u32, face: u32, at: vec3<f32>, lod_in: f32) -> vec4<f32> {
     let filt = u_filter(u);
     let bias = bitcast<i32>((filt & 0x1FFFu) << 19u) >> 19u;
-    let lod = lod_in + f32(bias) / 256.0;
+    // CONTROL0's limits, in 1/256ths.
+    let most = f32((u_control0(u) >> 6u) & 0xFFFu) / 256.0;
+    let least = f32((u_control0(u) >> 18u) & 0xFFFu) / 256.0;
+    let lod = max(min(lod_in + f32(bias) / 256.0, most), least);
     // The levels to sample (one, or two blended by `frac`) and the filter,
     // then one loop over them: `sample_level` is called once.
     var levels = vec2<u32>(0u, 0u);
@@ -422,7 +571,7 @@ fn sample_face(u: u32, face: u32, s: f32, t: f32, lod_in: f32) -> vec4<f32> {
     }
     var sampled: array<vec4<f32>, 2>;
     for (var i = 0u; i < count; i++) {
-        sampled[i] = sample_level(u, face, levels[i], s, t, tent);
+        sampled[i] = sample_level(u, face, levels[i], at, tent);
     }
     if count == 1u {
         return sampled[0];
@@ -548,37 +697,271 @@ fn stage_mode(u: u32) -> u32 {
     return (stages() >> (5u * u)) & 0x1Fu;
 }
 
-fn samples(u: u32) -> bool {
-    let m = stage_mode(u);
-    return (m == PROJECT2D || m == PROJECT3D || m == CUBEMAP) && u_enabled(u);
+// Whether a mode looks its unit's texture up.
+fn mode_samples(m: u32) -> bool {
+    switch m {
+        case PROJECT2D, PROJECT3D, CUBEMAP, BUMPENVMAP, BUMPENVMAP_LUM, DOT_ST, DOT_RFLCT_DIFF,
+            DOT_RFLCT_SPEC, DOT_STR_3D, DOT_STR_CUBE, DPNDNT_AR, DPNDNT_GB, DOT_RFLCT_SPEC_CONST: {
+            return true;
+        }
+        default: { return false; }
+    }
 }
 
-fn sample_unit(u: u32, f: Frag) -> vec4<f32> {
-    let c = f.tex[u];
+fn samples(u: u32) -> bool {
+    return mode_samples(stage_mode(u)) && u_enabled(u);
+}
+
+// Whether stage `u` may drop a fragment.
+fn stage_kills(u: u32) -> bool {
+    let k = u_key_mode(u);
+    return stage_mode(u) == CLIPPLANE || samples(u) && ((k & 4u) != 0u || (k & 3u) == 3u);
+}
+
+// Stage `u`'s level of detail where its coordinates are `here`, from those
+// a pixel across and a pixel down (see `Unit::lod`): 0 for modes whose
+// lookup does not follow the coordinates.
+fn unit_lod(u: u32, here: vec4<f32>, across: vec4<f32>, down: vec4<f32>) -> f32 {
     let mode = stage_mode(u);
-    // One call of `sample_face`, for a cube map's face or the plane.
-    var face = 0u;
-    var s = 0.0;
-    var t = 0.0;
-    var lod = 0.0;
-    if mode == CUBEMAP || u_cube(u) {
-        let fc = cube_face(c.xyz);
-        face = u32(fc.x);
-        s = fc.y;
-        t = fc.z;
-    } else {
-        var q = c.w;
-        if q == 0.0 {
-            q = 1.0;
-        }
-        if mode == PROJECT3D && u_depth(u) {
-            return vec4<f32>(shadow(u, c.x / q, c.y / q, c.z / q, shadow_func()));
-        }
-        s = c.x / q;
-        t = c.y / q;
-        lod = f.lod[u];
+    let projects = mode == PROJECT2D || mode == PROJECT3D;
+    if !projects && mode != CUBEMAP && mode != BUMPENVMAP && mode != BUMPENVMAP_LUM {
+        return 0.0;
     }
-    return sample_face(u, face, s, t, lod);
+    var scale = u_scale(u);
+    var by = vec3<f32>(1.0);
+    if mode == CUBEMAP || projects && u_cube(u) {
+        // Over the axis `here` is longest on, both other coordinates run
+        // from -1 to 1 across the face.
+        scale = vec3<f32>(f32(u_size(u).x) / 2.0);
+        let a = abs(here.xyz);
+        var axis = 2u;
+        if a.x >= a.y && a.x >= a.z {
+            axis = 0u;
+        } else if a.y >= a.z {
+            axis = 1u;
+        }
+        by = abs(vec3<f32>(here[axis], across[axis], down[axis]));
+        scale[axis] = 0.0;
+    } else if projects {
+        by = vec3<f32>(here.w, across.w, down.w);
+    }
+    by = select(by, vec3<f32>(1.0), by == vec3<f32>(0.0));
+    let at = here.xyz / by.x;
+    let dx = length((across.xyz / by.y - at) * scale);
+    let dy = length((down.xyz / by.z - at) * scale);
+    return log2(max(max(dx, dy), 1e-12));
+}
+
+// The stages' results as they are computed, stage 0 first: `texture_stage`
+// for each in turn fills in its colour (from (0, 0, 0, 1)) and dot product,
+// and sets `killed` when it drops the fragment.
+var<private> stage_color: array<vec4<f32>, 4>;
+var<private> stage_dot: array<f32, 4>;
+var<private> killed: bool;
+
+fn start_stages() {
+    for (var u = 0u; u < 4u; u++) {
+        stage_color[u] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        stage_dot[u] = 0.0;
+    }
+    killed = false;
+}
+
+// The earlier stage that stage `u`'s input is.
+fn stage_input(u: u32) -> u32 {
+    if u < 2u {
+        return 0u;
+    }
+    return min((word(STAGES) >> (16u + 4u * (u - 2u))) & 0xFu, u - 1u);
+}
+
+// Which channels of stage `u`'s colour are signed (as `u_signed`).
+fn stage_signed(u: u32) -> u32 {
+    if samples(u) {
+        return u_signed(u);
+    }
+    return 0u;
+}
+
+fn hemisphere(h: f32, l: f32) -> vec3<f32> {
+    return vec3<f32>(h, l, sqrt(max(1.0 - h * h - l * l, 0.0)));
+}
+
+fn twos16(v: u32) -> f32 {
+    return f32(bitcast<i32>(v << 16u) >> 16u);
+}
+
+// Stage `u`'s dot product: its (s, t, r) and its input's colour, among
+// those of the stages before `done`, unpacked by its mapping (see
+// `stages::Setup::operand`).
+fn stage_dot_of(u: u32, done: u32, coords: vec3<f32>) -> f32 {
+    let from_ = min(stage_input(u), max(done, 1u) - 1u);
+    let c = stage_color[from_];
+    var mapping = 0u;
+    if u > 0u {
+        mapping = (word(STAGES) >> (4u * (u - 1u))) & 7u;
+    }
+    let b = vec4<u32>(clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5);
+    let hi = (b.a << 8u) | b.r;
+    let lo = (b.g << 8u) | b.b;
+    let x = c.rgb * 255.0;
+    var v = c.rgb;
+    switch mapping {
+        case 0u: {}
+        case 1u: { v = (x - 128.0) / 127.0; }
+        case 2u: { v = select(x + 0.5, x - 255.5, x >= vec3<f32>(128.0)) / 127.5; }
+        case 3u: {
+            let signs = stage_signed(from_);
+            if (signs & 2u) == 0u { v.r = signed8(c.r); }
+            if (signs & 4u) == 0u { v.g = signed8(c.g); }
+            if (signs & 8u) == 0u { v.b = signed8(c.b); }
+        }
+        case 4u: { v = vec3<f32>(f32(hi) / 65535.0, f32(lo) / 65535.0, 1.0); }
+        case 5u: { v = hemisphere((f32(hi) - 32768.0) / 32767.0, (f32(lo) - 32768.0) / 32767.0); }
+        case 6u: {
+            v = hemisphere((2.0 * twos16(hi) + 1.0) / 65535.0, (2.0 * twos16(lo) + 1.0) / 65535.0);
+        }
+        default: { v = hemisphere(twos16(hi) / 32767.0, twos16(lo) / 32767.0); }
+    }
+    return coords.x * v.x + coords.y * v.y + coords.z * v.z;
+}
+
+// Stage `u` of the texture shader (see `crates/gpu/src/stages.rs`).
+fn texture_stage(u: u32, f: Frag) {
+    let mode = stage_mode(u);
+    let c = f.tex[u];
+    if mode == 0u {
+        return;
+    }
+    if mode == PASSTHRU {
+        stage_color[u] = clamp(c, vec4<f32>(0.0), vec4<f32>(1.0));
+        return;
+    }
+    if mode == CLIPPLANE {
+        let signs = (word(STAGES + 1u) >> (4u * u)) & 0xFu;
+        let dropped = vec4<bool>((signs & 1u) != 0u, (signs & 2u) != 0u, (signs & 4u) != 0u,
+            (signs & 8u) != 0u);
+        if any((c >= vec4<f32>(0.0)) == dropped) {
+            killed = true;
+        }
+        stage_color[u] = vec4<f32>(0.0);
+        return;
+    }
+    switch mode {
+        case DOT_ST, DOT_ZW, DOT_RFLCT_DIFF, DOT_RFLCT_SPEC, DOT_STR_3D, DOT_STR_CUBE, DOTPRODUCT,
+            DOT_RFLCT_SPEC_CONST: {
+            stage_dot[u] = stage_dot_of(u, u, c.xyz);
+        }
+        default: {}
+    }
+    if !mode_samples(mode) {
+        stage_color[u] = vec4<f32>(0.0);
+        return;
+    }
+    if !u_enabled(u) {
+        return;
+    }
+    // One call of `sample_face`, for a cube map's face, the plane or the
+    // volume, at `at`.
+    let first = stage_dot[max(u, 2u) - 2u];
+    let second = stage_dot[max(u, 1u) - 1u];
+    let own = stage_dot[u];
+    var at = c.xyz;
+    var cube = false;
+    var luminance = 1.0;
+    switch mode {
+        case PROJECT2D, PROJECT3D: {
+            cube = u_cube(u);
+            if !cube {
+                at = c.xyz / select(c.w, 1.0, c.w == 0.0);
+                if mode == PROJECT3D && u_depth(u) {
+                    stage_color[u] = vec4<f32>(shadow(u, at.x, at.y, at.z, shadow_func()));
+                    return;
+                }
+                // PROJECT2D takes a volume's first slice.
+                if mode == PROJECT2D {
+                    at.z = 0.0;
+                }
+            }
+        }
+        case BUMPENVMAP, BUMPENVMAP_LUM: {
+            let from_ = stage_input(u);
+            let d = stage_color[from_];
+            let signs = stage_signed(from_);
+            let du = select(signed8(d.b), d.b, (signs & 8u) != 0u);
+            let dv = select(signed8(d.g), d.g, (signs & 4u) != 0u);
+            let m = UNITS + u * UNIT_WORDS + 58u;
+            at.x += fword(m) * du + fword(m + 3u) * dv;
+            at.y += fword(m + 1u) * du + fword(m + 2u) * dv;
+            if mode == BUMPENVMAP_LUM {
+                luminance = fword(m + 4u) * d.r + fword(m + 5u);
+            }
+        }
+        case DOT_ST: { at = vec3<f32>(second, own, 0.0); }
+        case DPNDNT_AR: {
+            let d = stage_color[stage_input(u)];
+            at = vec3<f32>(d.a, d.r, 0.0);
+        }
+        case DPNDNT_GB: {
+            let d = stage_color[stage_input(u)];
+            at = vec3<f32>(d.g, d.b, 0.0);
+        }
+        case DOT_STR_3D: { at = vec3<f32>(first, second, own); }
+        case CUBEMAP: { cube = true; }
+        case DOT_STR_CUBE: {
+            cube = true;
+            at = vec3<f32>(first, second, own);
+        }
+        case DOT_RFLCT_DIFF: {
+            cube = true;
+            let after = min(u + 1u, 3u);
+            at = vec3<f32>(second, own, stage_dot_of(after, u, f.tex[after].xyz));
+        }
+        default: {
+            // The eye vector reflected about the normal.
+            cube = true;
+            var e = vec3<f32>(fword(STAGES + 2u), fword(STAGES + 3u), fword(STAGES + 4u));
+            if mode == DOT_RFLCT_SPEC {
+                e = vec3<f32>(f.tex[max(u, 2u) - 2u].w, f.tex[max(u, 1u) - 1u].w, c.w);
+            }
+            let n = vec3<f32>(first, second, own);
+            let nn = dot(n, n);
+            at = n * select(2.0 * dot(n, e) / nn, 0.0, nn == 0.0) - e;
+        }
+    }
+    var face = 0u;
+    if cube {
+        let fc = cube_face(at);
+        face = u32(fc.x);
+        at = vec3<f32>(fc.yz, 0.0);
+    }
+    var texel_ = sample_face(u, face, at, f.lod[u]);
+    if mode == BUMPENVMAP_LUM {
+        texel_ = vec4<f32>(texel_.rgb * luminance, texel_.a);
+    }
+    // The colour key, then alpha kill.
+    let key = u_key_mode(u);
+    if (key & 3u) != 0u {
+        let b = vec4<u32>(clamp(texel_, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0 + 0.5);
+        let argb8 = (b.a << 24u) | (b.r << 16u) | (b.g << 8u) | b.b;
+        var mask = 0xFFFFFFFFu;
+        switch u_color(u) {
+            // Formats that skip their alpha bits compare without them.
+            case 0x03u, 0x07u, 0x1Cu, 0x1Eu: { mask = 0xFFFFFFu; }
+            default: {}
+        }
+        if ((argb8 ^ word(STAGES + 5u + u)) & mask) == 0u {
+            switch key & 3u {
+                case 1u: { texel_.a = 0.0; }
+                case 2u: { texel_ = vec4<f32>(0.0); }
+                default: { killed = true; }
+            }
+        }
+    }
+    if (key & 4u) != 0u && texel_.a == 0.0 {
+        killed = true;
+    }
+    stage_color[u] = texel_;
 }
 
 fn fog_factor(c_in: f32) -> f32 {

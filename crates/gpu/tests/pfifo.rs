@@ -623,7 +623,7 @@ fn texture_unit(format: u32, address: u32, filter: u32, pitch: u32, rect: u32) -
         TEX as u32,
         format | 1,
         address,
-        1 << 30, // enable
+        1 << 30 | 0xFFF << 6, // enable, every level
         pitch << 16,
         filter,
         0,
@@ -870,4 +870,116 @@ fn line_strips_draw_connected_segments() {
     assert_eq!(pixel(&ram, 7, 0), 0xFF00_FF00);
     assert_eq!(pixel(&ram, 8, 3), 0xFF00_FF00);
     assert_eq!(pixel(&ram, 3, 3), 0, "nothing off the line");
+}
+
+// ---- texture shader stages ----
+
+/// Units 0 and `unit` textured (A8R8G8B8, 1 × 1 and 4 × 1 texels, the
+/// second right after the first), the stages' `modes`, and the final
+/// combiner showing stage `unit`'s colour.
+fn two_units(unit: u32, modes: [u32; 4]) -> Vec<u32> {
+    let mut w = texture_unit(0x06 << 8 | size(1, 1), 0x0101, 0, 0, 0);
+    let control = 1 << 30 | 0xFFF << 6;
+    w.extend([
+        header(0, 0x1B00 + 0x40 * unit, 4),
+        TEX as u32 + 4,
+        0x06 << 8 | size(4, 1) | 1,
+        0x0101,
+        control,
+        header(0, 0x1E70, 1),
+        modes[0] | modes[1] << 5 | modes[2] << 10 | modes[3] << 15,
+        header(0, 0x1E60, 1),
+        1,
+        header(0, 0x0288, 2),
+        8 + unit,           // D = the stage's colour
+        (0x18 + unit) << 8, // G = its alpha
+    ]);
+    w
+}
+
+/// `first`, then four texels whose blue is 1 to 4.
+fn texels(first: u32) -> Vec<u8> {
+    let rest = (1..=4).map(|k| 0xFF00_0000 | k);
+    std::iter::once(first).chain(rest).flat_map(u32::to_le_bytes).collect()
+}
+
+/// A quad whose every vertex has the four units' coordinates `tex`.
+fn constant_quad(tex: [[f32; 4]; 4]) -> Vec<u32> {
+    let mut body = Vec::new();
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+        for (u, c) in tex.iter().enumerate() {
+            body.push(header(0, 0x1A90 + 16 * u as u32, 4));
+            body.extend(c.map(f));
+        }
+        body.extend(vertex3f(x, y));
+    }
+    primitive(8, &body)
+}
+
+#[test]
+fn bump_maps_move_the_next_stages_coordinates() {
+    // The bump map: du = +1 (blue 0x7F), dv = −1 (green 0x81).
+    let run = |matrix: [f32; 4]| {
+        let mut w = two_units(1, [1, 6, 0, 0]);
+        w.push(header(0, 0x1B68, 4));
+        w.extend(matrix.map(f));
+        w.extend(constant_quad([[0.125, 0.5, 0.0, 1.0]; 4]));
+        pixel(&draw_textured(&texels(0xFF00_817F), &w), 3, 3) & 0xFF
+    };
+    assert_eq!(run([0.0; 4]), 1, "s = 1/8: texel 0");
+    // The matrix is given as 00, 01, 11, 10; s takes du by 00, dv by 10.
+    assert_eq!(run([0.25, 0.0, 0.0, 0.0]), 2);
+    assert_eq!(run([0.0, 0.0, 0.0, -0.5]), 3);
+    assert_eq!(run([0.0, 0.25, 0.25, 0.0]), 1, "t only");
+}
+
+#[test]
+fn dependent_reads_take_an_earlier_stages_colour() {
+    // Alpha 0xA0 (0.627, texel 2), red 0, green 0xE0 (texel 3).
+    let run = |mode: u32| {
+        let mut w = two_units(1, [1, mode, 0, 0]);
+        w.extend(constant_quad([[0.0, 0.0, 0.0, 1.0]; 4]));
+        pixel(&draw_textured(&texels(0xA000_E000), &w), 3, 3) & 0xFF
+    };
+    assert_eq!(run(15), 3, "by alpha and red");
+    assert_eq!(run(16), 4, "by green and blue");
+}
+
+#[test]
+fn dot_products_look_a_texture_up() {
+    // The normal (1, 0, 1) by mapping 0: stage 1's dot is s + r, stage 2's
+    // too; the texture at (0.375, 0.9).
+    let mut w = two_units(2, [1, 17, 9, 0]);
+    w.extend(constant_quad([
+        [0.0, 0.0, 0.0, 1.0],
+        [0.25, 9.0, 0.125, 1.0],
+        [0.5, 9.0, 0.4, 1.0],
+        [0.0; 4],
+    ]));
+    let p = pixel(&draw_textured(&texels(0xFFFF_00FF), &w), 3, 3);
+    assert_eq!(p & 0xFF, 2, "{p:08x}");
+}
+
+#[test]
+fn a_loaded_state_keeps_the_texture_stages_setup() {
+    // The bump matrix and a colour key are not in the state themselves:
+    // they come back from the record of Kelvin's methods.
+    let mut w = two_units(1, [1, 6, 0, 0]);
+    w.extend([header(0, 0x1B68, 4), f(0.25), 0, 0, 0]);
+    w.extend([header(0, 0x0AE4, 1), 0xFF00_0002]);
+    w.extend([header(0, 0x1B4C, 1), 1 << 30 | 0xFFF << 6 | 1]); // key: alpha 0
+    let (mut gpu, mut ram) = setup();
+    let texels = texels(0xFF00_817F);
+    ram[TEX..TEX + texels.len()].copy_from_slice(&texels);
+    let mut all = kelvin_setup();
+    all.extend(w);
+    push(&mut gpu, &mut ram, 0, &all);
+    let mut writer = xbox_state::Writer::new();
+    xbox_state::State::save(&gpu, &mut writer);
+    let mut loaded = Nv2a::new(4 * MIB);
+    xbox_state::State::load(&mut loaded, &mut xbox_state::Reader::new(&writer.into_bytes()))
+        .unwrap();
+    loaded.after_load();
+    push(&mut loaded, &mut ram, 4 * all.len(), &constant_quad([[0.125, 0.5, 0.0, 1.0]; 4]));
+    assert_eq!(pixel(&ram, 3, 3), 0x0000_0002);
 }
