@@ -70,21 +70,6 @@ pub(crate) struct Combiners {
     pub(crate) programmed: bool,
 }
 
-/// An input mapping.
-fn map(mapping: u32, x: f32) -> f32 {
-    let u = x.max(0.0);
-    match mapping {
-        0 => u.min(1.0),
-        1 => 1.0 - x.clamp(0.0, 1.0),
-        2 => 2.0 * u - 1.0,
-        3 => -2.0 * u + 1.0,
-        4 => u - 0.5,
-        5 => -u + 0.5,
-        6 => x,
-        _ => -x,
-    }
-}
-
 impl Combiners {
     /// A combiner method; false if it is not one.
     pub(crate) fn method(&mut self, method: u32, v: u32) -> bool {
@@ -151,42 +136,6 @@ impl Combiners {
         argb(self.fog)
     }
 
-    /// Reads input byte `b` of the RGB portion: three channels.
-    fn rgb_input(regs: &[C4; 16], b: u32) -> [f32; 3] {
-        let r = regs[(b & 0xF) as usize];
-        let v = if b & 0x10 != 0 { [r[3]; 3] } else { [r[0], r[1], r[2]] };
-        v.map(|x| map(b >> 5, x))
-    }
-
-    /// Reads input byte `b` of the alpha portion: alpha, or blue.
-    fn alpha_input(regs: &[C4; 16], b: u32) -> f32 {
-        let r = regs[(b & 0xF) as usize];
-        map(b >> 5, if b & 0x10 != 0 { r[3] } else { r[2] })
-    }
-
-    /// The output operation (shift and bias), clamped to [-1, 1].
-    fn op(word: u32, x: f32) -> f32 {
-        let v = match (word >> 15) & 7 {
-            1 => x - 0.5,
-            2 => x * 2.0,
-            3 => (x - 0.5) * 2.0,
-            4 => x * 4.0,
-            6 => x / 2.0,
-            _ => x,
-        };
-        v.clamp(-1.0, 1.0)
-    }
-
-    /// Whether SUM's mux takes CD (else AB), by spare0.alpha.
-    fn mux_cd(&self, regs: &[C4; 16]) -> bool {
-        let a = regs[12][3];
-        if self.control & 0x100 != 0 {
-            a >= 0.5
-        } else {
-            ((a.clamp(0.0, 1.0) * 255.0).round() as u32) & 1 != 0
-        }
-    }
-
     /// The setup in words, for diagnostics: each stage's inputs, outputs
     /// and factors, then the final combiner.
     pub(crate) fn describe(&self) -> String {
@@ -212,77 +161,211 @@ impl Combiners {
         out
     }
 
+    /// The setup decoded, to run on a draw's fragments.
+    pub(crate) fn program(&self) -> Program {
+        let count = (self.control & 0xFF).clamp(1, 8) as usize;
+        let mut stages = [Stage::default(); 8];
+        for (s, stage) in stages[..count].iter_mut().enumerate() {
+            let f0 = if self.control & 0x1000 != 0 { s } else { 0 };
+            let f1 = if self.control & 0x1_0000 != 0 { s } else { 0 };
+            let ((ci, co), (ai, ao)) =
+                ((self.color_in[s], self.color_out[s]), (self.alpha_in[s], self.alpha_out[s]));
+            *stage = Stage {
+                factors: [argb(self.factor0[f0]), argb(self.factor1[f1])],
+                color_in: [24, 16, 8, 0].map(|sh| Input::new(ci >> sh)),
+                alpha_in: [24, 16, 8, 0].map(|sh| Input::new(ai >> sh)),
+                color_out: Output::new(co),
+                alpha_out: Output::new(ao),
+                color_dots: [co & 0x2000 != 0, co & 0x1000 != 0],
+                blue_to_alpha: [co & 0x8_0000 != 0, co & 0x4_0000 != 0],
+            };
+        }
+        Program {
+            stages,
+            count,
+            mux_msb: self.control & 0x100 != 0,
+            final0: self.final0,
+            final1: self.final1,
+            constants: [argb(self.final_c0), argb(self.final_c1)],
+            fog: argb(self.fog),
+        }
+    }
+}
+
+/// An input: a register's colour or alpha, through a mapping. The mapping
+/// is `clamp(x, lo, hi) × scale + bias`, exactly what each of the eight
+/// does (the scales are powers of two).
+#[derive(Debug, Clone, Copy, Default)]
+struct Input {
+    register: usize,
+    alpha: bool,
+    lo: f32,
+    hi: f32,
+    scale: f32,
+    bias: f32,
+}
+
+impl Input {
+    /// Input byte `b` (its low 8 bits).
+    fn new(b: u32) -> Self {
+        let inf = f32::INFINITY;
+        let (lo, hi, scale, bias) = match (b >> 5) & 7 {
+            0 => (0.0, 1.0, 1.0, 0.0),
+            1 => (0.0, 1.0, -1.0, 1.0),
+            2 => (0.0, inf, 2.0, -1.0),
+            3 => (0.0, inf, -2.0, 1.0),
+            4 => (0.0, inf, 1.0, -0.5),
+            5 => (0.0, inf, -1.0, 0.5),
+            6 => (-inf, inf, 1.0, 0.0),
+            _ => (-inf, inf, -1.0, 0.0),
+        };
+        Self { register: (b & 0xF) as usize, alpha: b & 0x10 != 0, lo, hi, scale, bias }
+    }
+
+    fn map(&self, x: f32) -> f32 {
+        x.max(self.lo).min(self.hi) * self.scale + self.bias
+    }
+
+    /// For the RGB portion (the fourth lane is not used).
+    fn rgb(&self, regs: &[C4; 16]) -> C4 {
+        let r = regs[self.register];
+        (if self.alpha { [r[3]; 4] } else { r }).map(|x| self.map(x))
+    }
+
+    /// For the alpha portion: alpha, or blue.
+    fn alpha(&self, regs: &[C4; 16]) -> f32 {
+        let r = regs[self.register];
+        self.map(if self.alpha { r[3] } else { r[2] })
+    }
+}
+
+/// Where a portion's results go (0: nowhere), and the operation on them:
+/// `(x + bias) × scale`, clamped to −1–1.
+#[derive(Debug, Clone, Copy, Default)]
+struct Output {
+    ab: usize,
+    cd: usize,
+    sum: usize,
+    mux: bool,
+    bias: f32,
+    scale: f32,
+}
+
+impl Output {
+    fn new(word: u32) -> Self {
+        let (bias, scale) = match (word >> 15) & 7 {
+            1 => (-0.5, 1.0),
+            2 => (0.0, 2.0),
+            3 => (-0.5, 2.0),
+            4 => (0.0, 4.0),
+            6 => (0.0, 0.5),
+            _ => (0.0, 1.0),
+        };
+        let register = |shift: u32| ((word >> shift) & 0xF) as usize;
+        Self {
+            ab: register(4),
+            cd: register(0),
+            sum: register(8),
+            mux: word & 0x4000 != 0,
+            bias,
+            scale,
+        }
+    }
+
+    fn op(&self, x: f32) -> f32 {
+        ((x + self.bias) * self.scale).clamp(-1.0, 1.0)
+    }
+}
+
+/// A general stage, decoded.
+#[derive(Debug, Clone, Copy, Default)]
+struct Stage {
+    /// Constants 0 and 1.
+    factors: [C4; 2],
+    color_in: [Input; 4],
+    alpha_in: [Input; 4],
+    color_out: Output,
+    alpha_out: Output,
+    /// Whether AB and CD are dot products.
+    color_dots: [bool; 2],
+    /// Whether AB's and CD's blue also go to their registers' alpha.
+    blue_to_alpha: [bool; 2],
+}
+
+/// The combiners' setup decoded once a draw, for its fragments.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Program {
+    stages: [Stage; 8],
+    count: usize,
+    mux_msb: bool,
+    final0: u32,
+    final1: u32,
+    /// The final combiner's constants.
+    constants: [C4; 2],
+    fog: C4,
+}
+
+impl Program {
+    /// Whether SUM's mux takes CD (else AB), by spare0.alpha.
+    fn mux_cd(&self, regs: &[C4; 16]) -> bool {
+        let a = regs[12][3];
+        if self.mux_msb { a >= 0.5 } else { ((a.clamp(0.0, 1.0) * 255.0).round() as u32) & 1 != 0 }
+    }
+
     /// Runs the stages and the final combiner: the fragment's RGBA.
     pub(crate) fn run(&self, input: &Inputs) -> C4 {
         let mut regs = [[0.0f32; 4]; 16];
-        regs[3] = argb(self.fog);
+        regs[3] = self.fog;
         regs[3][3] = input.fog;
         regs[4] = input.primary;
         regs[5] = input.secondary;
         regs[8..12].copy_from_slice(&input.textures);
         regs[12][3] = input.textures[0][3];
-        let stages = (self.control & 0xFF).clamp(1, 8) as usize;
-        for s in 0..stages {
-            let f0 = if self.control & 0x1000 != 0 { s } else { 0 };
-            let f1 = if self.control & 0x1_0000 != 0 { s } else { 0 };
-            regs[1] = argb(self.factor0[f0]);
-            regs[2] = argb(self.factor1[f1]);
+        for stage in &self.stages[..self.count] {
+            regs[1..3].copy_from_slice(&stage.factors);
             // Every input is read before any output is written, so the
             // stage sees the registers as they were before it.
-            let mux_cd = self.mux_cd(&regs);
+            let (co, ao) = (&stage.color_out, &stage.alpha_out);
+            let mux_cd = (co.mux || ao.mux) && self.mux_cd(&regs);
 
             // RGB.
-            let (ci, co) = (self.color_in[s], self.color_out[s]);
-            let [a, b, c, d] = [24, 16, 8, 0].map(|sh| Self::rgb_input(&regs, (ci >> sh) & 0xFF));
-            let product = |x: [f32; 3], y: [f32; 3], dot: bool| -> [f32; 3] {
-                if dot {
-                    [x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>(); 3]
-                } else {
-                    std::array::from_fn(|i| x[i] * y[i])
-                }
+            let [a, b, c, d] = stage.color_in.map(|i| i.rgb(&regs));
+            let product = |x: C4, y: C4, dot: bool| -> C4 {
+                let p: C4 = std::array::from_fn(|i| x[i] * y[i]);
+                if dot { [p[0] + p[1] + p[2]; 4] } else { p }
             };
-            let (pab, pcd) = (product(a, b, co & 0x2000 != 0), product(c, d, co & 0x1000 != 0));
-            let ab = pab.map(|x| Self::op(co, x));
-            let cd = pcd.map(|x| Self::op(co, x));
-            let sum: [f32; 3] = if co & 0x4000 != 0 {
-                if mux_cd { cd } else { ab }
-            } else {
+            let pab = product(a, b, stage.color_dots[0]);
+            let pcd = product(c, d, stage.color_dots[1]);
+            let (ab, cd) = (pab.map(|x| co.op(x)), pcd.map(|x| co.op(x)));
+            let sum: C4 = match (co.mux, mux_cd) {
+                (true, true) => cd,
+                (true, false) => ab,
                 // The op applies once, to the sum of the unshifted products.
-                std::array::from_fn(|i| Self::op(co, pab[i] + pcd[i]))
+                _ => std::array::from_fn(|i| co.op(pab[i] + pcd[i])),
             };
 
             // Alpha.
-            let (ai, ao) = (self.alpha_in[s], self.alpha_out[s]);
-            let [aa, ab_, ac, ad] =
-                [24, 16, 8, 0].map(|sh| Self::alpha_input(&regs, (ai >> sh) & 0xFF));
-            let a_ab = Self::op(ao, aa * ab_);
-            let a_cd = Self::op(ao, ac * ad);
-            let a_sum = if ao & 0x4000 != 0 {
-                if mux_cd { a_cd } else { a_ab }
-            } else {
-                Self::op(ao, aa * ab_ + ac * ad)
+            let [a, b, c, d] = stage.alpha_in.map(|i| i.alpha(&regs));
+            let (a_ab, a_cd) = (ao.op(a * b), ao.op(c * d));
+            let a_sum = match (ao.mux, mux_cd) {
+                (true, true) => a_cd,
+                (true, false) => a_ab,
+                _ => ao.op(a * b + c * d),
             };
 
-            let (cd_dst, ab_dst) = (co & 0xF, (co >> 4) & 0xF);
-            if ab_dst != 0 {
-                regs[ab_dst as usize][..3].copy_from_slice(&ab);
-                if co & 0x8_0000 != 0 {
-                    regs[ab_dst as usize][3] = ab[2];
+            for (to, v, blue) in [
+                (co.ab, ab, stage.blue_to_alpha[0]),
+                (co.cd, cd, stage.blue_to_alpha[1]),
+                (co.sum, sum, false),
+            ] {
+                if to != 0 {
+                    let alpha = if blue { v[2] } else { regs[to][3] };
+                    regs[to] = [v[0], v[1], v[2], alpha];
                 }
             }
-            if cd_dst != 0 {
-                regs[cd_dst as usize][..3].copy_from_slice(&cd);
-                if co & 0x4_0000 != 0 {
-                    regs[cd_dst as usize][3] = cd[2];
-                }
-            }
-            let sum_dst = (co >> 8) & 0xF;
-            if sum_dst != 0 {
-                regs[sum_dst as usize][..3].copy_from_slice(&sum);
-            }
-            for (dst, v) in [((ao >> 4) & 0xF, a_ab), (ao & 0xF, a_cd), ((ao >> 8) & 0xF, a_sum)] {
-                if dst != 0 {
-                    regs[dst as usize][3] = v;
+            for (to, v) in [(ao.ab, a_ab), (ao.cd, a_cd), (ao.sum, a_sum)] {
+                if to != 0 {
+                    regs[to][3] = v;
                 }
             }
         }
@@ -291,8 +374,8 @@ impl Combiners {
 
     /// The final combiner: A·B + (1−A)·C + D, alpha from G.
     fn final_stage(&self, regs: &mut [C4; 16]) -> C4 {
-        regs[1] = argb(self.final_c0);
-        regs[2] = argb(self.final_c1);
+        regs[1] = self.constants[0];
+        regs[2] = self.constants[1];
         let read = |regs: &[C4; 16], b: u32| -> [f32; 4] {
             let r = regs[(b & 0xF) as usize].map(|x| x.clamp(0.0, 1.0));
             let v = if b & 0x10 != 0 { [r[3]; 4] } else { r };
@@ -331,9 +414,180 @@ xbox_state::fields!(Combiners {
     programmed,
 });
 
+/// The combiners as the hardware's documentation describes them, decoding
+/// every word as it goes: what [`Program`] is checked against.
+#[cfg(test)]
+mod plain {
+    use super::{C4, Combiners, Inputs, argb};
+
+    /// An input mapping.
+    fn map(mapping: u32, x: f32) -> f32 {
+        let u = x.max(0.0);
+        match mapping {
+            0 => u.min(1.0),
+            1 => 1.0 - x.clamp(0.0, 1.0),
+            2 => 2.0 * u - 1.0,
+            3 => -2.0 * u + 1.0,
+            4 => u - 0.5,
+            5 => -u + 0.5,
+            6 => x,
+            _ => -x,
+        }
+    }
+
+    impl Combiners {
+        /// Reads input byte `b` of the RGB portion: three channels.
+        fn rgb_input(regs: &[C4; 16], b: u32) -> [f32; 3] {
+            let r = regs[(b & 0xF) as usize];
+            let v = if b & 0x10 != 0 { [r[3]; 3] } else { [r[0], r[1], r[2]] };
+            v.map(|x| map(b >> 5, x))
+        }
+
+        /// Reads input byte `b` of the alpha portion: alpha, or blue.
+        fn alpha_input(regs: &[C4; 16], b: u32) -> f32 {
+            let r = regs[(b & 0xF) as usize];
+            map(b >> 5, if b & 0x10 != 0 { r[3] } else { r[2] })
+        }
+
+        /// The output operation (shift and bias), clamped to [-1, 1].
+        fn op(word: u32, x: f32) -> f32 {
+            let v = match (word >> 15) & 7 {
+                1 => x - 0.5,
+                2 => x * 2.0,
+                3 => (x - 0.5) * 2.0,
+                4 => x * 4.0,
+                6 => x / 2.0,
+                _ => x,
+            };
+            v.clamp(-1.0, 1.0)
+        }
+
+        /// Whether SUM's mux takes CD (else AB), by spare0.alpha.
+        fn mux_cd(&self, regs: &[C4; 16]) -> bool {
+            let a = regs[12][3];
+            if self.control & 0x100 != 0 {
+                a >= 0.5
+            } else {
+                ((a.clamp(0.0, 1.0) * 255.0).round() as u32) & 1 != 0
+            }
+        }
+
+        /// Runs the stages and the final combiner: the fragment's RGBA.
+        pub(super) fn run_plain(&self, input: &Inputs) -> C4 {
+            let mut regs = [[0.0f32; 4]; 16];
+            regs[3] = argb(self.fog);
+            regs[3][3] = input.fog;
+            regs[4] = input.primary;
+            regs[5] = input.secondary;
+            regs[8..12].copy_from_slice(&input.textures);
+            regs[12][3] = input.textures[0][3];
+            let stages = (self.control & 0xFF).clamp(1, 8) as usize;
+            for s in 0..stages {
+                let f0 = if self.control & 0x1000 != 0 { s } else { 0 };
+                let f1 = if self.control & 0x1_0000 != 0 { s } else { 0 };
+                regs[1] = argb(self.factor0[f0]);
+                regs[2] = argb(self.factor1[f1]);
+                // Every input is read before any output is written, so the
+                // stage sees the registers as they were before it.
+                let mux_cd = self.mux_cd(&regs);
+
+                // RGB.
+                let (ci, co) = (self.color_in[s], self.color_out[s]);
+                let [a, b, c, d] =
+                    [24, 16, 8, 0].map(|sh| Self::rgb_input(&regs, (ci >> sh) & 0xFF));
+                let product = |x: [f32; 3], y: [f32; 3], dot: bool| -> [f32; 3] {
+                    if dot {
+                        [x.iter().zip(y).map(|(p, q)| p * q).sum::<f32>(); 3]
+                    } else {
+                        std::array::from_fn(|i| x[i] * y[i])
+                    }
+                };
+                let (pab, pcd) = (product(a, b, co & 0x2000 != 0), product(c, d, co & 0x1000 != 0));
+                let ab = pab.map(|x| Self::op(co, x));
+                let cd = pcd.map(|x| Self::op(co, x));
+                let sum: [f32; 3] = if co & 0x4000 != 0 {
+                    if mux_cd { cd } else { ab }
+                } else {
+                    // The op applies once, to the sum of the unshifted products.
+                    std::array::from_fn(|i| Self::op(co, pab[i] + pcd[i]))
+                };
+
+                // Alpha.
+                let (ai, ao) = (self.alpha_in[s], self.alpha_out[s]);
+                let [aa, ab_, ac, ad] =
+                    [24, 16, 8, 0].map(|sh| Self::alpha_input(&regs, (ai >> sh) & 0xFF));
+                let a_ab = Self::op(ao, aa * ab_);
+                let a_cd = Self::op(ao, ac * ad);
+                let a_sum = if ao & 0x4000 != 0 {
+                    if mux_cd { a_cd } else { a_ab }
+                } else {
+                    Self::op(ao, aa * ab_ + ac * ad)
+                };
+
+                let (cd_dst, ab_dst) = (co & 0xF, (co >> 4) & 0xF);
+                if ab_dst != 0 {
+                    regs[ab_dst as usize][..3].copy_from_slice(&ab);
+                    if co & 0x8_0000 != 0 {
+                        regs[ab_dst as usize][3] = ab[2];
+                    }
+                }
+                if cd_dst != 0 {
+                    regs[cd_dst as usize][..3].copy_from_slice(&cd);
+                    if co & 0x4_0000 != 0 {
+                        regs[cd_dst as usize][3] = cd[2];
+                    }
+                }
+                let sum_dst = (co >> 8) & 0xF;
+                if sum_dst != 0 {
+                    regs[sum_dst as usize][..3].copy_from_slice(&sum);
+                }
+                for (dst, v) in
+                    [((ao >> 4) & 0xF, a_ab), (ao & 0xF, a_cd), ((ao >> 8) & 0xF, a_sum)]
+                {
+                    if dst != 0 {
+                        regs[dst as usize][3] = v;
+                    }
+                }
+            }
+            self.program().final_stage(&mut regs)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Combiners, Inputs};
+
+    #[test]
+    fn programs_compute_what_the_plain_combiners_do() {
+        let mut seed = 0x2545_F491u32;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for round in 0..3000 {
+            let mut c = Combiners::default();
+            let bases = [0x0260, 0x0AC0, 0x0AA0, 0x1E40, 0x0A60, 0x0A80];
+            for method in bases.iter().flat_map(|b| (0..8).map(move |i| b + 4 * i)) {
+                c.method(method, random());
+            }
+            c.method(0x1E60, random() & 0x1_1100 | (round % 9));
+            for method in [0x0288, 0x028C, 0x1E20, 0x1E24, 0x02A8] {
+                c.method(method, random());
+            }
+            let mut value = || (random() >> 8) as f32 / (1 << 23) as f32 - 0.5;
+            let mut color = || std::array::from_fn(|_| value());
+            let input = Inputs {
+                primary: color(),
+                secondary: color(),
+                textures: [color(), color(), color(), color()],
+                fog: value(),
+            };
+            assert_eq!(c.program().run(&input), c.run_plain(&input), "round {round}: {c:?}");
+        }
+    }
 
     // Registers.
     const ZERO: u32 = 0;
@@ -386,7 +640,7 @@ mod tests {
             inputs(TEX0 | ALPHA, PRIMARY | ALPHA, ZERO, ZERO),
             SPARE0 << 4,
         );
-        let out = c.run(&input([0.5, 1.0, 0.25, 0.5], [0.5, 0.5, 1.0, 1.0]));
+        let out = c.program().run(&input([0.5, 1.0, 0.25, 0.5], [0.5, 0.5, 1.0, 1.0]));
         assert!(close(out, [0.25, 0.5, 0.25, 0.5]), "{out:?}");
     }
 
@@ -397,7 +651,7 @@ mod tests {
         c.method(0x1E20, 0x4000_0000); // final constant 0 alpha = 0x40 (≈ 0.25)
         // A = constant0.alpha, B = tex0, C = primary.
         c.method(0x0288, inputs(FACTOR0 | ALPHA, TEX0, PRIMARY, ZERO));
-        let out = c.run(&input([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
+        let out = c.program().run(&input([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
         let t = 64.0 / 255.0;
         assert!(close(out, [t, 0.0, 1.0 - t, 0.0]), "{out:?}");
     }
@@ -410,7 +664,7 @@ mod tests {
         c.method(0x1E60, 1);
         c.method(0x0A60, 0xFFFF_FFFF);
         c.method(0x0288, inputs(FACTOR0 | ALPHA, TEX0, PRIMARY, ZERO));
-        let out = c.run(&input([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
+        let out = c.program().run(&input([0.0, 0.0, 1.0, 1.0], [1.0, 0.0, 0.0, 1.0]));
         assert!(close(out, [0.0, 0.0, 1.0, 0.0]), "{out:?}");
     }
 
@@ -424,7 +678,7 @@ mod tests {
             0,
         );
         c.method(0x0A60, 0xFFFF_8080);
-        let out = c.run(&input([0.0; 4], [1.0, 0.5, 0.5, 1.0]));
+        let out = c.program().run(&input([0.0; 4], [1.0, 0.5, 0.5, 1.0]));
         assert!((out[0] - 1.0).abs() < 0.01 && (out[2] - 1.0).abs() < 0.01, "{out:?}");
     }
 
@@ -435,9 +689,9 @@ mod tests {
         let rgb = inputs(PRIMARY, ZERO | INVERT, TEX0, ZERO | INVERT);
         let mut c = one_stage(rgb, SPARE0 << 8 | 0x4000, 0, 0);
         c.method(0x1E60, 0x101);
-        let opaque = c.run(&input([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]));
+        let opaque = c.program().run(&input([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]));
         assert!(close(opaque, [0.0, 1.0, 0.0, 1.0]), "alpha 1 takes CD: {opaque:?}");
-        let clear = c.run(&input([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]));
+        let clear = c.program().run(&input([1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 0.0]));
         assert!(close(clear, [1.0, 0.0, 0.0, 0.0]), "alpha 0 takes AB: {clear:?}");
     }
 
@@ -445,7 +699,7 @@ mod tests {
     fn outputs_shift_and_clamp() {
         // spare0 = (primary × 1) × 4, clamped to 1.
         let c = one_stage(inputs(PRIMARY, ZERO | INVERT, ZERO, ZERO), SPARE0 << 4 | 4 << 15, 0, 0);
-        let out = c.run(&input([0.1, 0.4, 0.0, 1.0], [0.0; 4]));
+        let out = c.program().run(&input([0.1, 0.4, 0.0, 1.0], [0.0; 4]));
         assert!(close([out[0], out[1], out[2], 0.0], [0.4, 1.0, 0.0, 0.0]), "{out:?}");
     }
 
@@ -459,7 +713,7 @@ mod tests {
             c.method(0x028C, SPARE0 << 8 | flags);
             let mut i = input([0.0; 4], [0.0; 4]);
             i.secondary = [0.25, 0.5, 0.0, 1.0];
-            c.run(&i)
+            c.program().run(&i)
         };
         assert_eq!(&run(0)[..3], &[0.25, 0.5, 0.0], "V1 + R0 (spare0 starts black)");
         assert_eq!(&run(0x40)[..3], &[0.75, 0.5, 1.0], "1 - V1");
@@ -479,7 +733,7 @@ mod tests {
             c.method(0x0AC4, 0x0C20_0120); // A = spare0, B = 1, C = factor0, D = 1
             c.method(0x1E44, 0xC00); //       spare0 = A·B + C·D
             c.method(0x0288, 0x0C); //        out = spare0
-            c.run(&input([0.0; 4], [0.0; 4]))
+            c.program().run(&input([0.0; 4], [0.0; 4]))
         };
         let shared = run(2);
         assert_eq!(shared[..3], [1.0, 0.0, 0.0], "stage 0's factor everywhere");
