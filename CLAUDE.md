@@ -33,8 +33,10 @@ An original Xbox emulator written in Rust. The crates (see
 - `crates/gpu` ✱ — `xbox-gpu`: the NV2A: PMC, PTIMER, PCRTC (vblank,
   scan-out), PRAMDAC, PFB, PRAMIN and the VGA CRTC, screenshots, PFIFO
   (the push buffer, RAMHT, object binding), and Kelvin through PGRAPH:
-  surface clears, vertex input (immediate, inline, arrays), fixed-function
-  transform, perspective-correct Gouraud triangles, culling, the depth,
+  surface clears, anti-aliased surfaces, vertex input (immediate, inline,
+  arrays), the fixed-function pipeline (lights, skinning, coordinate
+  generation, fog distances; `fixed.rs`), flat shading and polygon offset
+  (`setup.rs`), perspective-correct Gouraud triangles, culling, the depth,
   stencil and alpha tests, blending and write masks, textures (swizzled,
   linear, DXT, palette; wrap/mirror/clamp/border; nearest and bilinear),
   vertex programs (the MAC/ILU microcode interpreter), the register

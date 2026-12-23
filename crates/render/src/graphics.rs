@@ -855,14 +855,17 @@ impl GraphicsRaster {
             count = (job.vertices.len() / VERTEX_FLOATS) as u32;
         }
         batch.draws += 1;
+        // Vertices the GPU transforms come out in pixels, the others are in
+        // samples already.
+        let (across, down) = if transform { samples(state[at::SURFACE + 4]) } else { (1.0, 1.0) };
         let mut push = [0u8; 32];
         for (k, v) in [
             state_at,
             constants_at,
             attributes_at,
             indices_at,
-            (aw as f32).to_bits(),
-            (ah as f32).to_bits(),
+            (aw as f32 / across).to_bits(),
+            (ah as f32 / down).to_bits(),
             (1.0 / zmax).to_bits(),
             u32::from(job.varying) | u32::from(job.arrays) << 16,
         ]
@@ -1397,6 +1400,16 @@ fn fixed_state(state: &[u32], scissor: Rect, zeta: bool, zmax: f32) -> FixedStat
         stencil,
         cull: vk::CullModeFlags::NONE,
         front: vk::FrontFace::COUNTER_CLOCKWISE,
+    }
+}
+
+/// Samples across and down a pixel of a surface format's anti-aliasing mode
+/// (bits 15-12).
+fn samples(format: u32) -> (f32, f32) {
+    match (format >> 12) & 0xF {
+        1 => (2.0, 1.0),
+        2 => (2.0, 2.0),
+        _ => (1.0, 1.0),
     }
 }
 

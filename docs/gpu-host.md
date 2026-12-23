@@ -239,8 +239,10 @@ constants). `render/src/vertex.rs` translates each vertex program to a
 WGSL vertex shader, instruction for instruction as `vsh.rs` interprets
 it (the fixed-function transform is a shader too), and the card clips,
 culls (dynamic cull mode and front face) and assembles the triangles.
-Programs that write constants, points and lines, and a watched pixel
-still go through the CPU; `XBOX_CPU_VERTICES=1` sends everything there.
+Programs that write constants, lighting and the rest of the
+fixed-function pipeline beyond the composite matrix (`fixed.rs`),
+two-sided and flat colours, polygon offset, points and lines, and a
+watched pixel still go through the CPU; `XBOX_CPU_VERTICES=1` sends everything there.
 Draw data is packed as words into buffers reused from batch to batch
 (growing them from empty each batch cost a tenth of the run), and
 `Machine` remembers which pages it found clear of held results until the

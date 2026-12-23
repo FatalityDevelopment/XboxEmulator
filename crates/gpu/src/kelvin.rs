@@ -119,6 +119,21 @@ impl Kelvin {
         }
     }
 
+    /// The clear rectangle inside the clip: x0, y0, x1, y1 (inclusive), in
+    /// samples.
+    fn clear_rect(&self) -> (u32, u32, u32, u32) {
+        let span = |clip: u32, rect: u32, samples: u32| {
+            let (lo, size) = (clip & 0xFFFF, clip >> 16);
+            let (a, b) = (rect & 0xFFFF, rect >> 16);
+            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
+            (a.max(lo) * samples, (b.min(hi) + 1) * samples - 1)
+        };
+        let (across, down) = Surface::samples(self.format);
+        let (x0, x1) = span(self.clip_h, self.clear_h, across);
+        let (y0, y1) = span(self.clip_v, self.clear_v, down);
+        (x0, y0, x1, y1)
+    }
+
     /// Clears depth (flag bit 0) and/or stencil (bit 1) in the clear
     /// rectangle.
     fn clear_zeta(&self, flags: u32, ram: &mut [u8]) {
@@ -128,14 +143,8 @@ impl Kelvin {
         }
         let v = self.zstencil_clear;
         let (depth, stencil) = if s.z_format == 1 { (v & 0xFFFF, 0) } else { (v >> 8, v & 0xFF) };
-        let span = |clip: u32, rect: u32| {
-            let (lo, size) = (clip & 0xFFFF, clip >> 16);
-            let (a, b) = (rect & 0xFFFF, rect >> 16);
-            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
-            (a.max(lo) as i32, b.min(hi) as i32)
-        };
-        let (x0, x1) = span(self.clip_h, self.clear_h);
-        let (y0, y1) = span(self.clip_v, self.clear_v);
+        let (x0, y0, x1, y1) = self.clear_rect();
+        let (x0, y0, x1, y1) = (x0 as i32, y0 as i32, x1 as i32, y1 as i32);
         for y in y0..=y1 {
             for x in x0..=x1 {
                 let d = (flags & 1 != 0).then_some(depth);
@@ -150,14 +159,8 @@ impl Kelvin {
     /// surface).
     fn clear_ranges(&self, flags: u32, ram: usize) -> Vec<(u32, u32)> {
         let s = self.surface();
-        let span = |clip: u32, rect: u32| {
-            let (lo, size) = (clip & 0xFFFF, clip >> 16);
-            let (a, b) = (rect & 0xFFFF, rect >> 16);
-            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
-            (u64::from(a.max(lo)), u64::from(b.min(hi)))
-        };
-        let (x0, x1) = span(self.clip_h, self.clear_h);
-        let (y0, y1) = span(self.clip_v, self.clear_v);
+        let (x0, y0, x1, y1) = self.clear_rect();
+        let (x0, y0, x1, y1) = (u64::from(x0), u64::from(y0), u64::from(x1), u64::from(y1));
         let rows = |base: u32, offset: u32, pitch: u32, bpp: u32| {
             let start = u64::from(base.wrapping_add(offset));
             let (pitch, bpp) = (u64::from(pitch), u64::from(bpp));
@@ -263,12 +266,13 @@ impl Kelvin {
     /// The colour surface as the rasterizer sees it.
     fn surface(&self) -> Surface {
         let dma = self.dma_color;
-        let range = |clip: u32| {
+        let range = |clip: u32, samples: u32| {
             let (lo, size) = (clip & 0xFFFF, clip >> 16);
-            (lo as i32, (lo + size) as i32 - 1)
+            ((lo * samples) as i32, ((lo + size) * samples) as i32 - 1)
         };
-        let (x0, x1) = range(self.clip_h);
-        let (y0, y1) = range(self.clip_v);
+        let (across, down) = Surface::samples(self.format);
+        let (x0, x1) = range(self.clip_h, across);
+        let (y0, y1) = range(self.clip_v, down);
         let zeta = self.dma_zeta;
         Surface {
             z_base: zeta.base,
@@ -306,14 +310,7 @@ impl Kelvin {
             return false;
         }
         let s = self.surface();
-        let span = |clip: u32, rect: u32| {
-            let (lo, size) = (clip & 0xFFFF, clip >> 16);
-            let (a, b) = (rect & 0xFFFF, rect >> 16);
-            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
-            (a.max(lo), b.min(hi))
-        };
-        let (x0, x1) = span(self.clip_h, self.clear_h);
-        let (y0, y1) = span(self.clip_v, self.clear_v);
+        let (x0, y0, x1, y1) = self.clear_rect();
         let job = crate::host::ClearJob {
             words: self.geometry.state_words(&s),
             rect: (x0, y0, x1, y1),
@@ -340,14 +337,7 @@ impl Kelvin {
             return;
         }
         let dma = self.dma_color;
-        let span = |clip: u32, rect: u32| {
-            let (lo, size) = (clip & 0xFFFF, clip >> 16);
-            let (a, b) = (rect & 0xFFFF, rect >> 16);
-            let hi = if size == 0 { b } else { (lo + size).saturating_sub(1) };
-            (a.max(lo), b.min(hi))
-        };
-        let (x0, x1) = span(self.clip_h, self.clear_h);
-        let (y0, y1) = span(self.clip_v, self.clear_v);
+        let (x0, y0, x1, y1) = self.clear_rect();
         let bpp = self.bytes_per_pixel();
         let v = self.clear_value;
         for y in y0..=y1 {

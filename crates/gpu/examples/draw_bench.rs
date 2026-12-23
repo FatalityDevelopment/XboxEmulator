@@ -52,7 +52,7 @@ impl Push {
                 (0xC080_40FF, w, h),
                 (0x80FF_FFFF, 0.0, h),
             ] {
-                self.m(0x156C, &[color.rotate_left(8 * layer)]);
+                self.m(0x156C, &[rgba(color.rotate_left(8 * layer))]);
                 self.vertex(x, y, z, s * x / w, t * y / h);
             }
             self.m(0x17FC, &[0]);
@@ -64,7 +64,7 @@ impl Push {
         for y in (0..HEIGHT).step_by(step as usize) {
             self.m(0x17FC, &[6]);
             for x in (0..=WIDTH).step_by(step as usize) {
-                self.m(0x156C, &[0xFF00_0000 | ((x * 97 + y * 31) * 0x1357)]);
+                self.m(0x156C, &[rgba(0xFF00_0000 | ((x * 97 + y * 31) * 0x1357))]);
                 for y in [y, y + step] {
                     let (s, t) = (x as f32 / 128.0, y as f32 / 128.0);
                     self.vertex(x as f32, y as f32, 500.0, s, t);
@@ -117,6 +117,11 @@ fn scenes() -> Vec<(&'static str, Push)> {
     p.m(0x1E70, &[1]).grid(10);
     out.push(("small textured triangles", p));
     out
+}
+
+/// An 0xAARRGGBB colour as SET_DIFFUSE_COLOR4UB takes it, red lowest.
+fn rgba(argb: u32) -> u32 {
+    argb & 0xFF00_FF00 | argb >> 16 & 0xFF | (argb & 0xFF) << 16
 }
 
 fn main() {

@@ -88,12 +88,17 @@ pub(crate) struct VertexProgram {
 
 impl Default for VertexProgram {
     fn default() -> Self {
+        let mut constants = Box::new([[0.0; 4]; CONSTANTS]);
+        // The composite matrix: the identity until a driver sets one.
+        for (i, row) in constants.iter_mut().enumerate().take(4) {
+            row[i] = 1.0;
+        }
         Self {
             code: Box::new([[0; 4]; SLOTS]),
             load: 0,
             word: 0,
             start: 0,
-            constants: Box::new([[0.0; 4]; CONSTANTS]),
+            constants,
             const_load: 0,
             const_word: 0,
             code_shared: None,
@@ -132,6 +137,11 @@ impl VertexProgram {
                 std::sync::Arc::new(out)
             })
             .clone()
+    }
+
+    /// The constant memory, which holds the fixed-function matrices too.
+    pub(crate) fn constants(&self) -> &[V4; CONSTANTS] {
+        &self.constants
     }
 
     /// The constants, shared.
