@@ -1476,17 +1476,25 @@ impl Shader<'_> {
     }
 }
 
-/// The fog factor (1 = no fog) of a fog coordinate. Linear is p0 + c × p1;
-/// the exponential modes are exp2 of that (squared for EXP2); the _ABS
-/// modes use |c|. Check the exponential forms against xemu.
+/// The fog factor (1 = no fog) at a fog distance `c`, from the two
+/// parameters the driver computed (the third is unused):
+///
+/// - linear: p0 + c × p1 − 1, with p1 = −1 / (end − start) and
+///   p0 = 1 − end × p1;
+/// - exponential: 2^(16 × c × p1) + p0 − 1.5, with
+///   p1 = −density / (2 ln 256) and p0 = 1.5, that is e^(−c × density);
+/// - exponential squared: 2^(−32 × (c × p1)²) + p0 − 1.5, with
+///   p1 = −density / (2 √ln 256), that is e^(−(c × density)²).
+///
+/// The absolute modes take the factor's absolute value (as xemu does).
 fn fog_factor(mode: u32, params: [f32; 3], c: f32) -> f32 {
-    let c = if matches!(mode, 0x802..=0x804) { c.abs() } else { c };
-    let x = params[0] + c * params[1];
+    let x = c * params[1];
     let f = match mode {
-        0x800 | 0x802 => x.exp2(),
-        0x801 | 0x803 => (-(x * x)).exp2(),
-        _ => x,
+        0x800 | 0x802 => (16.0 * x).exp2() + params[0] - 1.5,
+        0x801 | 0x803 => (-32.0 * x * x).exp2() + params[0] - 1.5,
+        _ => params[0] + x - 1.0,
     };
+    let f = if matches!(mode, 0x802..=0x804) { f.abs() } else { f };
     f.clamp(0.0, 1.0)
 }
 

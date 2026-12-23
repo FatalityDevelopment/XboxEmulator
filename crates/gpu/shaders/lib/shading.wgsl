@@ -964,18 +964,18 @@ fn texture_stage(u: u32, f: Frag) {
     stage_color[u] = texel_;
 }
 
-fn fog_factor(c_in: f32) -> f32 {
+fn fog_factor(c: f32) -> f32 {
     let mode = word(SHADER + 5u);
-    var c = c_in;
-    if mode >= 0x802u && mode <= 0x804u {
-        c = abs(c);
-    }
-    let x = fword(SHADER + 6u) + c * fword(SHADER + 7u);
-    var f = x;
+    let p0 = fword(SHADER + 6u);
+    let x = c * fword(SHADER + 7u);
+    var f = p0 + x - 1.0;
     if mode == 0x800u || mode == 0x802u {
-        f = exp2(x);
+        f = exp2(16.0 * x) + p0 - 1.5;
     } else if mode == 0x801u || mode == 0x803u {
-        f = exp2(-(x * x));
+        f = exp2(-32.0 * x * x) + p0 - 1.5;
+    }
+    if mode >= 0x802u && mode <= 0x804u {
+        f = abs(f);
     }
     return clamp(f, 0.0, 1.0);
 }
