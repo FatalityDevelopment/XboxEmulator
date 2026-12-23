@@ -70,7 +70,7 @@ impl Kelvin {
 
     /// Restores what a save state leaves out from Kelvin's method record.
     pub(crate) fn replay(&mut self, state: &[u32]) {
-        self.geometry.replay_combiners(state);
+        self.geometry.replay(state);
     }
 
     pub(crate) fn method(&mut self, method: u32, v: u32, ram: &mut [u8], pramin: &[u8]) {

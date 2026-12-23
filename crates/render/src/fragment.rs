@@ -3,8 +3,8 @@
 //!
 //! A draw's state (the job's words up to its triangles, see
 //! `xbox_gpu::host`) fixes the shape of its shader: which texture units
-//! sample and how (with each sampling unit's colour format and whether it
-//! is a cube map), fog, whether the register combiners run and with which
+//! sample and how (each sampling unit's colour format, whether it is a cube
+//! map or a volume, its signed channels, colour key and alpha kill), fog, whether the register combiners run and with which
 //! inputs and outputs per stage, the final combiner, and the alpha test.
 //! Those words are the shader's [`key`]; [`source`] writes WGSL that calls
 //! the shared shading code (`xbox_gpu::SHADER_SHADING`) with them as
@@ -26,12 +26,6 @@ mod at {
     pub(super) const UNIT_WORDS: usize = 64;
 }
 
-/// Texture stage modes (the shader stage program field).
-const PROJECT2D: u32 = 1;
-const PROJECT3D: u32 = 2;
-const CUBEMAP: u32 = 3;
-const PASSTHRU: u32 = 4;
-
 /// The words of `state` that shape its fragment shader.
 pub(crate) fn key(state: &[u32]) -> Vec<u32> {
     let s = |i: usize| state[at::SHADER + i];
@@ -44,17 +38,28 @@ pub(crate) fn key(state: &[u32]) -> Vec<u32> {
     key
 }
 
-/// Unit `u`'s setup as the shading code's `fixed_unit` takes it, for a
-/// unit that samples: its colour format (7–0), cube flag (8) and stage
-/// mode (13–9), with bit 31 set; 0 for one that does not (its setup is
-/// read from the draw's state).
+/// Unit `u`'s setup as the shading code's `fixed_unit` takes it: its colour
+/// format (7–0), cube flag (8), stage mode (13–9), volume flag (14), signed
+/// channels (18–15), alpha kill (19) and colour key mode (21–20), with bit
+/// 31 set. A unit whose mode samples nothing has only its mode.
 fn fixed_unit(state: &[u32], u: usize) -> u32 {
     let mode = stage_mode(state, u);
-    if !matches!(mode, PROJECT2D | PROJECT3D | CUBEMAP) {
-        return 0;
+    let fixed = 1 << 31 | mode << 9;
+    if !xbox_gpu::stage_samples(mode) {
+        return fixed;
     }
-    let format = state[at::UNITS + u * at::UNIT_WORDS + 1];
-    1 << 31 | mode << 9 | (format & 4) << 6 | (format >> 8) & 0xFF
+    let word = |i: usize| state[at::UNITS + u * at::UNIT_WORDS + i];
+    let (format, control, filter) = (word(1), word(3), word(5));
+    // Linear formats and cube maps have no volumes; the shading code asks
+    // the same (`u_volume`), but not of a unit whose setup is fixed.
+    let volume = format >> 4 & 0xF == 3 && format & 4 == 0 && !xbox_gpu::is_linear(format >> 8);
+    fixed
+        | (format & 4) << 6
+        | (format >> 8) & 0xFF
+        | u32::from(volume) << 14
+        | filter >> 28 << 15
+        | (control >> 2 & 1) << 19
+        | (control & 3) << 20
 }
 
 /// Whether the draw's depth clip range is narrower than its zeta
@@ -64,6 +69,14 @@ pub(crate) fn clamps_depth(state: &[u32]) -> bool {
     let min = f32::from_bits(state[at::SHADER + 9]);
     let max = f32::from_bits(state[at::SHADER + 10]);
     min > 0.0 || state[at::SHADER + 11] != 0 && max < zmax
+}
+
+/// Whether texture stage `u` may drop a fragment: a clip plane, alpha kill
+/// or the colour key's third mode.
+fn kills(state: &[u32], u: usize) -> bool {
+    const CLIPPLANE: u32 = 5;
+    let k = fixed_unit(state, u);
+    stage_mode(state, u) == CLIPPLANE || k >> 19 & 1 != 0 || k >> 20 & 3 == 3
 }
 
 /// Texture unit `u`'s stage mode.
@@ -88,31 +101,25 @@ pub(crate) fn source(state: &[u32]) -> String {
     out.push_str(if clamp { MAIN_DEPTH } else { MAIN });
     out.push_str(BODY);
     let modes: [u32; 4] = std::array::from_fn(|u| stage_mode(state, u));
-    let sampled = |m: u32| matches!(m, PROJECT2D | PROJECT3D | CUBEMAP);
+    let sampled = xbox_gpu::stage_samples;
     // The levels of detail first, in uniform control flow (derivatives).
     for (u, &m) in modes.iter().enumerate() {
         if sampled(m) {
             let _ = writeln!(
                 out,
                 "    {{
-        let sc = u_scale({u}u);
-        let dx = dpdxFine(f.tex[{u}].xy) * sc;
-        let dy = dpdyFine(f.tex[{u}].xy) * sc;
-        f.lod[{u}] = log2(max(max(length(dx), length(dy)), 1e-12));
+        let c = f.tex[{u}];
+        f.lod[{u}] = unit_lod({u}u, c, c + dpdxFine(c), c + dpdyFine(c));
     }}"
             );
         }
     }
-    for (u, &m) in modes.iter().enumerate() {
-        if sampled(m) {
-            let _ =
-                writeln!(out, "    if u_enabled({u}u) {{ textures[{u}] = sample_unit({u}u, f); }}");
-        } else if m == PASSTHRU {
-            let _ = writeln!(
-                out,
-                "    textures[{u}] = clamp(f.tex[{u}], vec4<f32>(0.0), vec4<f32>(1.0));"
-            );
-        }
+    out.push_str("    start_stages();\n");
+    for (u, _) in modes.iter().enumerate().filter(|&(_, &m)| m != 0) {
+        let _ = writeln!(out, "    texture_stage({u}u, f);");
+    }
+    if (0..4).any(|u| kills(state, u)) {
+        out.push_str("    if killed { discard; }\n");
     }
     let fog_on = state[at::SHADER + 4] != 0;
     if fog_on {
@@ -122,7 +129,7 @@ pub(crate) fn source(state: &[u32]) -> String {
     }
     let programmed = c(52) != 0;
     if programmed {
-        out.push_str("    combine_inputs(f.color, f.specular, textures, fog);\n");
+        out.push_str("    combine_inputs(f.color, f.specular, stage_color, fog);\n");
         let control = c(48);
         let count = (control & 0xFF).clamp(1, 8) as usize;
         for s in 0..count {
@@ -139,7 +146,7 @@ pub(crate) fn source(state: &[u32]) -> String {
     } else {
         out.push_str("    var color = f.color;\n");
         if sampled(modes[0]) {
-            out.push_str("    if u_enabled(0u) { color = color * textures[0]; }\n");
+            out.push_str("    if u_enabled(0u) { color = color * stage_color[0]; }\n");
         }
         out.push_str(
             "    let fog_color = argb(fog_word());
@@ -293,9 +300,6 @@ const BODY: &str = "
     f.fog = v.fog;
     f.tex = array<vec4<f32>, 4>(v.tex0, v.tex1, v.tex2, v.tex3);
     f.lod = vec4<f32>(0.0);
-    var textures = array<vec4<f32>, 4>(vec4<f32>(0.0, 0.0, 0.0, 1.0),
-        vec4<f32>(0.0, 0.0, 0.0, 1.0), vec4<f32>(0.0, 0.0, 0.0, 1.0),
-        vec4<f32>(0.0, 0.0, 0.0, 1.0));
 ";
 
 #[cfg(test)]
@@ -319,6 +323,18 @@ mod tests {
         // Every unit: 2D, 3D, cube, pass-through.
         state[32] = 1 | 2 << 5 | 3 << 10 | 4 << 15;
         super::compile(&super::source(&state)).unwrap();
+        // Every other mode, with a volume, a colour key and alpha kill.
+        for modes in
+            [[1, 5, 6, 7], [1, 17, 9, 0], [1, 17, 11, 12], [15, 16, 17, 13], [1, 17, 17, 14]]
+        {
+            state[32] = (0..4).map(|u| modes[u] << (5 * u)).sum();
+            for u in 0..4 {
+                state[128 + 64 * u + 1] = 6 << 8 | 3 << 4;
+                state[128 + 64 * u + 3] = 1 << 30 | 7;
+                state[128 + 64 * u + 5] = 0xF << 28;
+            }
+            super::compile(&super::source(&state)).unwrap();
+        }
         // A narrower depth clip range: the shader writes depth.
         state[32 + 9] = 100.0f32.to_bits();
         assert!(super::clamps_depth(&state));

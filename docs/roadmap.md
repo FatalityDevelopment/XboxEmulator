@@ -25,7 +25,7 @@
 | NV2A: vertex programs | ✅ Done | Microcode layout as Cxbx/xemu decode it (verify against xemu) |
 | NV2A: register combiners | ✅ Done | Bit positions to verify against xemu's psh.c |
 | NV2A: mipmaps, fog, points and lines | ✅ Done | Exponential fog forms to verify against xemu |
-| NV2A: texture shader modes (dependent reads, bump mapping, cube maps) | ⏳ | |
+| NV2A: texture shader modes (dependent reads, bump mapping, dot products, clip planes, cube and volume maps), colour keys, alpha kill | ✅ Done | In all three renderers (`crates/gpu/src/stages.rs`); BRDF reads black and DOT_ZW does not replace depth; to verify with games |
 | Debugger engine + Console Debug Protocol server | ✅ Done | Execute breakpoints, stepping, memory, registers, disassembly, screenshots; watchpoints, step out, frame streams and the MCP server next |
 | NV2A PGRAPH: software renderer | ⏳ | |
 | USB, XID gamepad | ⏳ | |
