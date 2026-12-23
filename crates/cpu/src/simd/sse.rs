@@ -136,7 +136,7 @@ fn to_i32(f: f32, csr: u32, truncate: bool, flags: &mut u32) -> u32 {
             _ => f.trunc(),
         }
     };
-    if f.is_nan() || r < -2_147_483_648.0 || r >= 2_147_483_648.0 {
+    if f.is_nan() || !(-2_147_483_648.0..2_147_483_648.0).contains(&r) {
         *flags |= IE;
         return 0x8000_0000;
     }

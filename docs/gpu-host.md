@@ -50,9 +50,12 @@ compute shader instead of translating it to graphics pipelines:
 - `crates/gpu/shaders/draw.wgsl` is a port of the software renderer's
   pixel pipeline: coverage with the top-left rule, perspective-correct
   interpolation, the level of detail, every texture format and address
-  mode, mipmaps, cube and shadow maps, the register combiners, fog, the
-  alpha, stencil and depth tests, blending, the write masks, and the
-  colour and zeta surface formats (swizzled targets included). 16-bit
+  mode, mipmaps, cube, volume and shadow maps, the texture shader stages
+  (`stages.rs`), the register combiners, fog, the alpha, stencil and
+  depth tests, blending, the write masks, and the colour and zeta surface
+  formats (swizzled targets included). `crates/render/tests/stages.rs`
+  draws every stage mode and most formats in software and with both
+  Vulkan renderers and compares the pictures. 16-bit
   pixels are written with atomics, since two share a word.
 - **Tiles.** The draw's box is cut into tiles of 8×8 pixels, and the job
   lists, per tile, the triangles whose boxes touch it, in draw order. A
@@ -236,8 +239,10 @@ constants). `render/src/vertex.rs` translates each vertex program to a
 WGSL vertex shader, instruction for instruction as `vsh.rs` interprets
 it (the fixed-function transform is a shader too), and the card clips,
 culls (dynamic cull mode and front face) and assembles the triangles.
-Programs that write constants, points and lines, and a watched pixel
-still go through the CPU; `XBOX_CPU_VERTICES=1` sends everything there.
+Programs that write constants, lighting and the rest of the
+fixed-function pipeline beyond the composite matrix (`fixed.rs`),
+two-sided and flat colours, polygon offset, points and lines, and a
+watched pixel still go through the CPU; `XBOX_CPU_VERTICES=1` sends everything there.
 Draw data is packed as words into buffers reused from batch to batch
 (growing them from empty each batch cost a tenth of the run), and
 `Machine` remembers which pages it found clear of held results until the
@@ -366,7 +371,7 @@ software renderer stays exact for tests.
 | **G2** | Textures (decode, upload, cache, samplers, mipmaps); render to texture | Most of the boot animation's draws on the GPU |
 | **G3** | Vertex programs and register combiners to WGSL, then SPIR-V; fog; alpha and stencil tests | The boot animation entirely on the GPU: drawing drops from ~25× real time to a small part of a frame |
 | **G4** | Page tracking (download on CPU read, upload on write); shadow maps, cube maps, Z formats, swizzled targets, anti-aliased surfaces | Games that read back or reuse surfaces |
-| **G5** | Submission on its own thread; persistent shader and pipeline caches; texture shader modes (bump, dot products); the window presenting straight from the GPU image (Vulkan swapchain) instead of a readback | Smoother frames; more games' effects |
+| **G5** | Submission on its own thread; persistent shader and pipeline caches; the window presenting straight from the GPU image (Vulkan swapchain) instead of a readback | Smoother frames; more games' effects |
 
 After G3 the boot animation should be limited by the CPU emulation and
 one readback per frame (about 1.2 MB at 640×480), not by drawing.

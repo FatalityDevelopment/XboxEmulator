@@ -45,6 +45,11 @@ fn header(sub: u32, method: u32, count: u32) -> u32 {
     count << 18 | sub << 13 | method
 }
 
+/// An 0xAARRGGBB colour as SET_DIFFUSE_COLOR4UB takes it, red lowest.
+fn rgba(argb: u32) -> u32 {
+    argb & 0xFF00_FF00 | argb >> 16 & 0xFF | (argb & 0xFF) << 16
+}
+
 /// Writes words into the push buffer at `offset` and moves PUT past them.
 fn push(gpu: &mut Nv2a, ram: &mut [u8], offset: usize, words: &[u32]) {
     for (i, w) in words.iter().enumerate() {
@@ -308,7 +313,7 @@ fn vertex3f(x: f32, y: f32) -> [u32; 4] {
 
 #[test]
 fn an_immediate_triangle() {
-    let mut body = vec![header(0, 0x156C, 1), 0xFFFF_0000];
+    let mut body = vec![header(0, 0x156C, 1), rgba(0xFFFF_0000)];
     for (x, y) in [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0)] {
         body.extend(vertex3f(x, y));
     }
@@ -320,7 +325,7 @@ fn an_immediate_triangle() {
 
 #[test]
 fn a_quad_covers_every_pixel_once_split() {
-    let mut body = vec![header(0, 0x156C, 1), 0xFF00_FF00];
+    let mut body = vec![header(0, 0x156C, 1), rgba(0xFF00_FF00)];
     for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
         body.extend(vertex3f(x, y));
     }
@@ -341,7 +346,7 @@ fn colours_are_interpolated() {
         (15.0, 0.0),
         (0.0, 15.0),
     ]) {
-        body.extend([header(0, 0x156C, 1), *c]);
+        body.extend([header(0, 0x156C, 1), rgba(*c)]);
         body.extend(vertex3f(x, y));
     }
     let ram = draw(&primitive(5, &body));
@@ -468,7 +473,7 @@ fn draw_with(setup: Vec<u32>, words: &[u32]) -> Vec<u8> {
 
 /// A full-surface quad at depth `z` in colour `argb`.
 fn quad(z: f32, argb: u32) -> Vec<u32> {
-    let mut body = vec![header(0, 0x156C, 1), argb];
+    let mut body = vec![header(0, 0x156C, 1), rgba(argb)];
     for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
         body.extend([header(0, 0x1500, 3), f(x), f(y), f(z)]);
     }
@@ -519,7 +524,7 @@ fn the_stencil_masks_a_region() {
         header(0, 0x0358, 1),
         0, // no colour writes while marking
     ];
-    let mut half = vec![header(0, 0x156C, 1), 0xFFFF_FFFF];
+    let mut half = vec![header(0, 0x156C, 1), rgba(0xFFFF_FFFF)];
     for (x, y) in [(0.0, 0.0), (8.0, 0.0), (8.0, 8.0), (0.0, 8.0)] {
         half.extend([header(0, 0x1500, 3), f(x), f(y), f(0.0)]);
     }
@@ -573,7 +578,7 @@ fn back_faces_are_culled() {
         } else {
             [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0)]
         };
-        let mut body = vec![header(0, 0x156C, 1), 0xFFFF_0000];
+        let mut body = vec![header(0, 0x156C, 1), rgba(0xFFFF_0000)];
         for (x, y) in pts {
             body.extend([header(0, 0x1500, 3), f(x), f(y), f(0.0)]);
         }
@@ -599,7 +604,7 @@ fn colour_is_perspective_correct() {
         (32.0, 0.0, 2.0),
         (0.0, 8.0, 1.0),
     ]) {
-        body.extend([header(0, 0x156C, 1), *c]);
+        body.extend([header(0, 0x156C, 1), rgba(*c)]);
         body.extend([header(0, 0x1518, 4), f(x), f(y), f(0.0), f(w)]);
     }
     let ram = draw_with(depth_setup(0), &primitive(5, &body));
@@ -623,7 +628,7 @@ fn texture_unit(format: u32, address: u32, filter: u32, pitch: u32, rect: u32) -
         TEX as u32,
         format | 1,
         address,
-        1 << 30, // enable
+        1 << 30 | 0xFFF << 6, // enable, every level
         pitch << 16,
         filter,
         0,
@@ -635,7 +640,7 @@ fn texture_unit(format: u32, address: u32, filter: u32, pitch: u32, rect: u32) -
 
 /// A full-surface quad with texture coordinates from (s0, t0) to (s1, t1).
 fn textured_quad(diffuse: u32, s1: f32, t1: f32) -> Vec<u32> {
-    let mut body = vec![header(0, 0x156C, 1), diffuse];
+    let mut body = vec![header(0, 0x156C, 1), rgba(diffuse)];
     for (x, y, s, t) in
         [(0.0, 0.0, 0.0, 0.0), (16.0, 0.0, s1, 0.0), (16.0, 8.0, s1, t1), (0.0, 8.0, 0.0, t1)]
     {
@@ -785,7 +790,7 @@ fn programmed_combiners_make_the_colour() {
 
 /// A full-surface quad with no zeta setup.
 fn quad_plain(argb: u32) -> Vec<u32> {
-    let mut body = vec![header(0, 0x156C, 1), argb];
+    let mut body = vec![header(0, 0x156C, 1), rgba(argb)];
     for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
         body.extend([header(0, 0x1500, 3), f(x), f(y), f(0.0)]);
     }
@@ -828,28 +833,48 @@ fn trilinear_blends_two_levels() {
     assert!((100..=155).contains(&g) && (100..=155).contains(&b), "{p:#010x}");
 }
 
-#[test]
-fn linear_fog_mixes_in_the_fog_colour() {
+/// The blue of a black quad at fog distance 0.5 under white fog: how much
+/// fog there is, out of 255.
+fn fog(mode: u32, params: [f32; 2]) -> u32 {
     let mut w = vec![
-        header(0, 0x029C, 1),
-        0x2601, // linear
+        header(0, 0x029C, 2),
+        mode,
+        6, // the distance is the fog coordinate
         header(0, 0x02A4, 2),
         1,           // enable
         0xFFFF_FFFF, // fog colour: white
         header(0, 0x09C0, 2),
-        f(0.0),
-        f(1.0), // factor = the fog coordinate
+        f(params[0]),
+        f(params[1]),
+        header(0, 0x1A50, 4),
+        f(0.5),
+        0,
+        0,
+        f(1.0),
     ];
-    // Fog coordinate 0.25 (attribute 5), then a black quad.
-    w.extend([header(0, 0x1A50, 4), f(0.25), 0, 0, f(1.0)]);
     w.extend(quad_plain(0xFF00_0000));
-    let p = pixel(&draw(&w), 3, 3) & 0xFF;
-    assert!((0xBE..=0xC0).contains(&p), "{p:#x}: 25% black over white fog");
+    pixel(&draw(&w), 3, 3) & 0xFF
+}
+
+#[test]
+fn fog_follows_the_distance() {
+    // Linear from 0.25 to 1.25, with the parameters a driver computes:
+    // three quarters of the colour left.
+    let p1 = -1.0 / (1.25 - 0.25);
+    assert!(fog(0x2601, [1.0 - 1.25 * p1, p1]).abs_diff(64) <= 1);
+    // Before the start: none; past the end: only fog.
+    assert_eq!(fog(0x2601, [1.0 + 2.0 / (2.0 - 0.6), -1.0 / (2.0 - 0.6)]), 0);
+    assert_eq!(fog(0x2601, [1.0 + 0.4 / 0.3, -1.0 / 0.3]), 255);
+    // Exponential, density 2: e^-1 left; squared, density 3: e^-2.25.
+    let ln256 = 256.0f32.ln();
+    let left = |x: f32| (255.0 * (1.0 - x.exp())).round() as u32;
+    assert!(fog(0x800, [1.5, -2.0 / (2.0 * ln256)]).abs_diff(left(-1.0)) <= 1);
+    assert!(fog(0x801, [1.5, -3.0 / (2.0 * ln256.sqrt())]).abs_diff(left(-2.25)) <= 1);
 }
 
 #[test]
 fn points_are_squares_of_the_point_size() {
-    let mut w = vec![header(0, 0x043C, 1), 16, header(0, 0x156C, 1), 0xFFFF_0000]; // 2 pixels
+    let mut w = vec![header(0, 0x043C, 1), 16, header(0, 0x156C, 1), rgba(0xFFFF_0000)]; // 2 pixels
     w.extend(primitive(1, &vertex3f(5.0, 5.0)));
     let ram = draw(&w);
     for (x, y) in [(4, 4), (5, 4), (4, 5), (5, 5)] {
@@ -861,7 +886,7 @@ fn points_are_squares_of_the_point_size() {
 
 #[test]
 fn line_strips_draw_connected_segments() {
-    let mut body = vec![header(0, 0x156C, 1), 0xFF00_FF00];
+    let mut body = vec![header(0, 0x156C, 1), rgba(0xFF00_FF00)];
     for (x, y) in [(0.0, 0.5), (8.0, 0.5), (8.5, 6.0)] {
         body.extend(vertex3f(x, y));
     }
@@ -870,4 +895,344 @@ fn line_strips_draw_connected_segments() {
     assert_eq!(pixel(&ram, 7, 0), 0xFF00_FF00);
     assert_eq!(pixel(&ram, 8, 3), 0xFF00_FF00);
     assert_eq!(pixel(&ram, 3, 3), 0, "nothing off the line");
+}
+
+// ---- texture shader stages ----
+
+/// Units 0 and `unit` textured (A8R8G8B8, 1 × 1 and 4 × 1 texels, the
+/// second right after the first), the stages' `modes`, and the final
+/// combiner showing stage `unit`'s colour.
+fn two_units(unit: u32, modes: [u32; 4]) -> Vec<u32> {
+    let mut w = texture_unit(0x06 << 8 | size(1, 1), 0x0101, 0, 0, 0);
+    let control = 1 << 30 | 0xFFF << 6;
+    w.extend([
+        header(0, 0x1B00 + 0x40 * unit, 4),
+        TEX as u32 + 4,
+        0x06 << 8 | size(4, 1) | 1,
+        0x0101,
+        control,
+        header(0, 0x1E70, 1),
+        modes[0] | modes[1] << 5 | modes[2] << 10 | modes[3] << 15,
+        header(0, 0x1E60, 1),
+        1,
+        header(0, 0x0288, 2),
+        8 + unit,           // D = the stage's colour
+        (0x18 + unit) << 8, // G = its alpha
+    ]);
+    w
+}
+
+/// `first`, then four texels whose blue is 1 to 4.
+fn texels(first: u32) -> Vec<u8> {
+    let rest = (1..=4).map(|k| 0xFF00_0000 | k);
+    std::iter::once(first).chain(rest).flat_map(u32::to_le_bytes).collect()
+}
+
+/// A quad whose every vertex has the four units' coordinates `tex`.
+fn constant_quad(tex: [[f32; 4]; 4]) -> Vec<u32> {
+    let mut body = Vec::new();
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+        for (u, c) in tex.iter().enumerate() {
+            body.push(header(0, 0x1A90 + 16 * u as u32, 4));
+            body.extend(c.map(f));
+        }
+        body.extend(vertex3f(x, y));
+    }
+    primitive(8, &body)
+}
+
+#[test]
+fn bump_maps_move_the_next_stages_coordinates() {
+    // The bump map: du = +1 (blue 0x7F), dv = −1 (green 0x81).
+    let run = |matrix: [f32; 4]| {
+        let mut w = two_units(1, [1, 6, 0, 0]);
+        w.push(header(0, 0x1B68, 4));
+        w.extend(matrix.map(f));
+        w.extend(constant_quad([[0.125, 0.5, 0.0, 1.0]; 4]));
+        pixel(&draw_textured(&texels(0xFF00_817F), &w), 3, 3) & 0xFF
+    };
+    assert_eq!(run([0.0; 4]), 1, "s = 1/8: texel 0");
+    // The matrix is given as 00, 01, 11, 10; s takes du by 00, dv by 10.
+    assert_eq!(run([0.25, 0.0, 0.0, 0.0]), 2);
+    assert_eq!(run([0.0, 0.0, 0.0, -0.5]), 3);
+    assert_eq!(run([0.0, 0.25, 0.25, 0.0]), 1, "t only");
+}
+
+#[test]
+fn dependent_reads_take_an_earlier_stages_colour() {
+    // Alpha 0xA0 (0.627, texel 2), red 0, green 0xE0 (texel 3).
+    let run = |mode: u32| {
+        let mut w = two_units(1, [1, mode, 0, 0]);
+        w.extend(constant_quad([[0.0, 0.0, 0.0, 1.0]; 4]));
+        pixel(&draw_textured(&texels(0xA000_E000), &w), 3, 3) & 0xFF
+    };
+    assert_eq!(run(15), 3, "by alpha and red");
+    assert_eq!(run(16), 4, "by green and blue");
+}
+
+#[test]
+fn dot_products_look_a_texture_up() {
+    // The normal (1, 0, 1) by mapping 0: stage 1's dot is s + r, stage 2's
+    // too; the texture at (0.375, 0.9).
+    let mut w = two_units(2, [1, 17, 9, 0]);
+    w.extend(constant_quad([
+        [0.0, 0.0, 0.0, 1.0],
+        [0.25, 9.0, 0.125, 1.0],
+        [0.5, 9.0, 0.4, 1.0],
+        [0.0; 4],
+    ]));
+    let p = pixel(&draw_textured(&texels(0xFFFF_00FF), &w), 3, 3);
+    assert_eq!(p & 0xFF, 2, "{p:08x}");
+}
+
+#[test]
+fn a_loaded_state_keeps_the_texture_stages_setup() {
+    // The bump matrix and a colour key are not in the state themselves:
+    // they come back from the record of Kelvin's methods.
+    let mut w = two_units(1, [1, 6, 0, 0]);
+    w.extend([header(0, 0x1B68, 4), f(0.25), 0, 0, 0]);
+    w.extend([header(0, 0x0AE4, 1), 0xFF00_0002]);
+    w.extend([header(0, 0x1B4C, 1), 1 << 30 | 0xFFF << 6 | 1]); // key: alpha 0
+    let (mut gpu, mut ram) = setup();
+    let texels = texels(0xFF00_817F);
+    ram[TEX..TEX + texels.len()].copy_from_slice(&texels);
+    let mut all = kelvin_setup();
+    all.extend(w);
+    push(&mut gpu, &mut ram, 0, &all);
+    let mut writer = xbox_state::Writer::new();
+    xbox_state::State::save(&gpu, &mut writer);
+    let mut loaded = Nv2a::new(4 * MIB);
+    xbox_state::State::load(&mut loaded, &mut xbox_state::Reader::new(&writer.into_bytes()))
+        .unwrap();
+    loaded.after_load();
+    push(&mut loaded, &mut ram, 4 * all.len(), &constant_quad([[0.125, 0.5, 0.0, 1.0]; 4]));
+    assert_eq!(pixel(&ram, 3, 3), 0x0000_0002);
+}
+
+// ---- anti-aliasing, primitive setup, immediate attributes ----
+
+/// The colours of the first `n` pixels of row `y`.
+fn row(ram: &[u8], y: usize, n: usize) -> Vec<u32> {
+    (0..n).map(|x| pixel(ram, x, y)).collect()
+}
+
+#[test]
+fn anti_aliased_surfaces_have_several_samples_a_pixel() {
+    // 8 × 4 pixels in the 16 × 8 surface; the quad covers pixels 1 and 2
+    // of rows 1 and 2, the clear pixel 0 of row 0.
+    for (mode, across, down) in [(0u32, 1, 1), (1, 2, 1), (2, 2, 2)] {
+        let mut w = vec![header(0, 0x0200, 3), 8 << 16, 4 << 16, 0x8 | mode << 12];
+        w.extend([header(0, 0x1D90, 1), 0xFF00_00FF]);
+        w.extend([header(0, 0x1D98, 2), 0, 0, header(0, 0x1D94, 1), 0xF0]);
+        let mut body = vec![header(0, 0x156C, 1), rgba(0xFFFF_0000)];
+        for (x, y) in [(1.0, 1.0), (3.0, 1.0), (3.0, 3.0), (1.0, 3.0)] {
+            body.extend(vertex3f(x, y));
+        }
+        w.extend(primitive(8, &body));
+        let ram = draw(&w);
+        for y in 0..8 {
+            for x in 0..16 {
+                let want = match (x / across, y / down) {
+                    (0, 0) => 0xFF00_00FF,
+                    (1..=2, 1..=2) => 0xFFFF_0000,
+                    _ => 0,
+                };
+                assert_eq!(pixel(&ram, x, y), want, "mode {mode}, sample {x}, {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn anti_aliased_points_and_lines_fill_whole_pixels() {
+    let mut w = vec![header(0, 0x0200, 3), 8 << 16, 4 << 16, 0x2008];
+    w.extend(primitive(1, &vertex3f(2.5, 1.5)));
+    let mut line = Vec::new();
+    line.extend(vertex3f(4.0, 1.5));
+    line.extend(vertex3f(6.0, 1.5));
+    w.extend(primitive(2, &line));
+    let ram = draw(&w);
+    let want: Vec<u32> =
+        (0..16).map(|x| if [4, 5, 8, 9, 10, 11].contains(&x) { 0xFFFF_FFFF } else { 0 }).collect();
+    for y in [2, 3] {
+        assert_eq!(row(&ram, y, 16), want);
+    }
+    assert_eq!((row(&ram, 1, 16), row(&ram, 4, 16)), (vec![0; 16], vec![0; 16]));
+}
+
+#[test]
+fn flat_shading_takes_the_provoking_vertex() {
+    // (Primitive, first vertex provokes, the pixels' colours at (1, 1) and
+    // (14, 6)): vertex i is coloured i + 1.
+    let corners = [(0.0, 0.0), (0.0, 8.0), (16.0, 0.0), (16.0, 8.0)];
+    let around = [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)];
+    for (kind, first, at, want) in [
+        (6, 0, corners, [3, 4]), // a strip: 0 1 2, 1 2 3
+        (6, 1, corners, [1, 2]),
+        (9, 0, corners, [4, 4]), // a quad strip: its last
+        (8, 0, around, [4, 4]),  // a quad
+        (10, 0, around, [1, 1]), // a polygon: its first
+    ] {
+        let mut w = vec![header(0, 0x037C, 1), 0x1D00, header(0, 0x09FC, 1), first];
+        let mut body = Vec::new();
+        for (i, (x, y)) in at.into_iter().enumerate() {
+            body.extend([header(0, 0x156C, 1), rgba(0xFF00_0001 + i as u32)]);
+            body.extend(vertex3f(x, y));
+        }
+        w.extend(primitive(kind, &body));
+        let ram = draw(&w);
+        let got = [pixel(&ram, 1, 1), pixel(&ram, 14, 6)].map(|p| p & 0xFF);
+        assert_eq!(got, want, "primitive {kind}, first {first}");
+    }
+}
+
+#[test]
+fn polygon_offset_moves_the_depth() {
+    // A flat quad at 1000 offset by its bias alone; then a slope of 10 a
+    // pixel across, twice over.
+    let depth = |ram: &[u8], x: usize| {
+        u32::from_le_bytes(ram[ZETA + x * 4..][..4].try_into().unwrap()) >> 8
+    };
+    let offset = |on: u32, scale: f32, bias: f32| {
+        vec![
+            header(0, 0x0338, 1),
+            on,
+            header(0, 0x0384, 2),
+            f(scale),
+            f(bias),
+            // The depth test, written, always passing.
+            header(0, 0x030C, 1),
+            1,
+            header(0, 0x0354, 1),
+            0x207,
+            header(0, 0x035C, 1),
+            1,
+        ]
+    };
+    for (on, want) in [(1, 990), (0, 1000)] {
+        let mut w = offset(on, 0.0, -10.0);
+        w.extend(quad(1000.0, 0xFFFF_FFFF));
+        assert_eq!(depth(&draw_with(depth_setup(0), &w), 3), want);
+    }
+    let mut w = offset(1, 2.0, 3.0);
+    let mut body = Vec::new();
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+        body.extend([header(0, 0x1500, 3), f(x), f(y), f(1000.0 + 10.0 * x)]);
+    }
+    w.extend(primitive(8, &body));
+    let ram = draw_with(depth_setup(0), &w);
+    assert_eq!((depth(&ram, 0), depth(&ram, 4)), (1005 + 23, 1045 + 23));
+}
+
+#[test]
+fn two_sided_lighting_colours_the_back_faces() {
+    // Two triangles, wound opposite ways, lit only by the scene's ambient:
+    // red in front, green behind.
+    let mut w = vec![
+        header(0, 0x0314, 1),
+        1,
+        header(0, 0x17C4, 1),
+        1,
+        header(0, 0x0A10, 3),
+        f(1.0),
+        0,
+        0,
+        header(0, 0x17A0, 4),
+        0,
+        f(1.0),
+        0,
+        f(1.0), // the back's alpha
+        header(0, 0x03B4, 1),
+        f(1.0),
+        header(0, 0x03A0, 1),
+        0x900, // clockwise is the front
+    ];
+    let mut body = Vec::new();
+    for (x, y) in [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0), (8.0, 0.0), (8.0, 8.0), (16.0, 0.0)] {
+        body.extend(vertex3f(x, y));
+    }
+    w.extend(primitive(5, &body));
+    let ram = draw(&w);
+    assert_eq!((pixel(&ram, 1, 1), pixel(&ram, 9, 1)), (0xFFFF_0000, 0xFF00_FF00));
+}
+
+#[test]
+fn point_parameters_shrink_points_with_distance() {
+    // Eye distance = the position's length (an identity model-view), here
+    // 5: size = 4 × 1 / sqrt(0.04 × 25) = 4.
+    let mut w = vec![header(0, 0x0480, 16)];
+    w.extend((0..16).map(|i| if i % 5 == 0 { f(1.0) } else { 0 }));
+    w.extend([header(0, 0x0318, 1), 1, header(0, 0x0A30, 8)]);
+    w.extend([0.0, 0.0, 0.04, 4.0, 4.0, 4.0, 0.0, 0.0].map(f));
+    w.extend(primitive(1, &vertex3f(4.0, 3.0)));
+    let ram = draw(&w);
+    let lit: Vec<usize> = (0..16).filter(|&x| pixel(&ram, x, 3) != 0).collect();
+    assert_eq!(lit, [2, 3, 4, 5]);
+    assert_eq!((pixel(&ram, 3, 0), pixel(&ram, 3, 1), pixel(&ram, 3, 5)), (0, 0xFFFF_FFFF, 0));
+}
+
+#[test]
+fn immediate_attributes_in_every_format() {
+    // The diffuse colour, by each method that gives one.
+    for (words, want) in [
+        (vec![header(0, 0x1550, 4), f(1.0), 0, 0, f(0.0)], 0x00FF_0000),
+        (vec![header(0, 0x1560, 3), 0, f(1.0), 0], 0xFF00_FF00),
+        (vec![header(0, 0x156C, 1), 0x4400_00FF], 0x44FF_0000),
+        (vec![header(0, 0x190C, 1), 1 << 16], 0xFF00_FF00),
+        (vec![header(0, 0x1998, 2), 1, 1 << 16 | 1], 0xFFFF_00FF),
+        (vec![header(0, 0x194C, 1), 0x4400_00FF], 0x44FF_0000),
+    ] {
+        let mut body = words.clone();
+        for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+            body.extend(vertex3f(x, y));
+        }
+        assert_eq!(pixel(&draw(&primitive(8, &body)), 3, 3), want, "{words:x?}");
+    }
+    // The fog coordinate (attribute 5), from the start of linear fog to its
+    // end: all fog.
+    let mut w = vec![header(0, 0x029C, 4), 0x2601, 6, 1, 0xFF33_6699];
+    w.extend([header(0, 0x09C0, 2), f(2.0), f(-1.0), header(0, 0x1698, 1), f(1.0)]);
+    w.extend(quad_plain(0xFF00_0000));
+    assert_eq!(pixel(&draw(&w), 3, 3) & 0xFF_FFFF, 0x33_6699);
+    // Texture coordinates: the texel at (s, t) of a 4 × 4 texture whose
+    // texels are their numbers in Morton order.
+    let texels: Vec<u8> = (0..16u32).flat_map(|i| (0xFF00_0000 | i).to_le_bytes()).collect();
+    let format = 0x06 << 8 | size(4, 4) | 1 << 16;
+    let at = |words: &[u32]| {
+        let mut w = texture_unit(format, 0x0101, 0x0101_0000, 0, 0);
+        let mut body = words.to_vec();
+        for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+            body.extend(vertex3f(x, y));
+        }
+        w.extend(primitive(8, &body));
+        pixel(&draw_textured(&texels, &w), 3, 3) & 0xFF
+    };
+    // (3/8, 5/8): texel (1, 2) = 0b1001.
+    let (s, t) = (f(0.375), f(0.625));
+    assert_eq!(at(&[header(0, 0x1590, 2), s, t]), 9);
+    assert_eq!(at(&[header(0, 0x15A0, 4), s, t, 0, f(1.0)]), 9);
+    // Shorts: 3 / 8 and 5 / 8 through q.
+    assert_eq!(at(&[header(0, 0x15B0, 2), 5 << 16 | 3, 8 << 16]), 9);
+    assert_eq!(at(&[header(0, 0x15A0, 4), 0, 0, 0, f(8.0), header(0, 0x1598, 1), 0]), 0);
+}
+
+#[test]
+fn a_save_state_brings_the_lighting_back() {
+    let (mut gpu, mut ram) = setup();
+    let mut words = kelvin_setup();
+    words.extend([header(0, 0x0314, 1), 1, header(0, 0x0A10, 3), f(1.0), 0, 0]);
+    words.extend([header(0, 0x03B4, 1), f(1.0)]);
+    push(&mut gpu, &mut ram, 0, &words);
+    let mut w = xbox_state::Writer::new();
+    xbox_state::State::save(&gpu, &mut w);
+    let saved = w.into_bytes();
+    let mut again = Nv2a::new(4 * MIB);
+    xbox_state::State::load(&mut again, &mut xbox_state::Reader::new(&saved)).unwrap();
+    again.after_load();
+    let mut body = Vec::new();
+    for (x, y) in [(0.0, 0.0), (16.0, 0.0), (16.0, 8.0), (0.0, 8.0)] {
+        body.extend(vertex3f(x, y));
+    }
+    push(&mut again, &mut ram, 4 * words.len(), &primitive(8, &body));
+    assert_eq!(pixel(&ram, 3, 3), 0xFFFF_0000);
 }

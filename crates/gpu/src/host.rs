@@ -15,7 +15,7 @@
 //!
 //! | Words | Contents |
 //! |---|---|
-//! | 0–15 | triangle count; the box's x, y, width, height; its tiles across; where the bins start |
+//! | 0–15 | triangle count; the box's x, y, width, height; its tiles across; where the bins start; at 7 the texture stages' setup, 9 words ([`crate::stages`]) |
 //! | 16–31 | the colour surface (base, limit, offset, pitch, format, clip x0 y0 x1 y1), the zeta surface (base, limit, offset, pitch, format), a swizzled surface's width and height (0 for pitch-linear) |
 //! | 32–47 | texture stage modes, shadow function, texture DMA bases A and B, fog on, mode, three parameters, clip min, clip max, whether clip max is set |
 //! | 48–71 | the fragment tests and blending ([`crate::fragment`]) |
@@ -68,6 +68,7 @@ pub(crate) const TILE: i32 = 8;
 
 /// Word offsets of the job's parts (mirrored by the shader).
 pub(crate) mod at {
+    pub(crate) const STAGES: usize = 7;
     pub(crate) const SURFACE: usize = 16;
     pub(crate) const SHADER: usize = 32;
     pub(crate) const FRAGMENT: usize = 48;
@@ -154,8 +155,11 @@ pub struct RasterJob {
     /// first, all [`ATTRIBUTES`] of the first vertex; then each vertex's
     /// own values of those in [`RasterJob::varying`], in order. The state
     /// words then also say at `SHADER + 12..16` whether culling is on,
-    /// the cull face, the front face (the GL enums) and whether a vertex
-    /// program runs.
+    /// the cull face, the front face (the GL enums) and, in bit 0,
+    /// whether a vertex program runs, bit 1 whether there is a secondary
+    /// colour (else black), bit 2 whether it keeps its alpha (else 1).
+    /// Positions come out in pixels: an anti-aliased surface (bits 15–12
+    /// of its format) has more samples than that.
     pub attributes: Vec<f32>,
     /// A bit per attribute whose value differs between the vertices (see
     /// [`RasterJob::attributes`]).

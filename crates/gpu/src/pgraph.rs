@@ -8,18 +8,25 @@
 //! objects). Writing an attribute-0 (position) value that completes a
 //! vertex emits it with the current values of the other attributes.
 //!
-//! Transform: in fixed-function mode the position is multiplied by the
-//! composite matrix (16 floats, row-major, column vector on the right;
-//! check the layout against xemu) and divided by w, giving screen
-//! coordinates. In program mode the vertex program ([`crate::vsh`]) runs
+//! Transform: in fixed-function mode [`crate::fixed`] lights the vertex,
+//! generates its coordinates and multiplies its position by the composite
+//! matrix (16 floats, row-major, column vector on the right), dividing by w
+//! and adding the viewport offset, which gives screen coordinates. In program mode the vertex program ([`crate::vsh`]) runs
 //! on the attributes; its oPos is already in screen space (XDK programs
 //! end with their own viewport transform) and its w only weights
 //! perspective correction; oD0 and oT0–oT3 give the colour and texture
-//! coordinates.
+//! coordinates. Either way the screen position keeps four bits of
+//! fraction, the rest cut off, as the rasterizer's fixed point does.
+//!
+//! Anti-aliased surfaces (SET_SURFACE_FORMAT bits 15–12) have two or four
+//! samples a pixel, as a buffer twice as wide, or as wide and as high. They
+//! are drawn as such: every sample is shaded, and the game filters the
+//! buffer down when it copies it to the screen.
 //!
 //! Rasterization: triangles, points (squares of the point size, 0x043C in
-//! eighths) and one-pixel lines (strips and loops too), with face culling, edge functions and the top-left fill rule,
-//! pixel centres at +0.5. The diffuse colour is interpolated perspective
+//! eighths, or per vertex) and one-pixel lines (strips and loops too), with
+//! face culling, edge functions and the top-left fill rule, pixel centres
+//! at +0.5; [`crate::setup`] has flat shading and polygon offset. The diffuse colour is interpolated perspective
 //! correctly (through 1/w); depth linearly in screen space, in depth
 //! buffer units as the Xbox's D3D composite matrix produces them, clamped
 //! to the clip range. Fragments then go through [`crate::fragment`]: the
@@ -44,8 +51,11 @@
 //! envytools "NV20 3D"; the D3D8 vertex formats.
 
 use crate::combiner::{Combiners, Inputs};
+use crate::fixed::Fixed;
 use crate::fragment::Fragment;
 use crate::pfifo::DmaObject;
+use crate::setup::Setup;
+use crate::stages::{self, mode};
 use crate::texture::{UNITS, Unit};
 use crate::vsh::VertexProgram;
 use std::cell::Cell;
@@ -53,25 +63,30 @@ use std::cell::Cell;
 /// Attribute slots.
 pub(crate) mod attr {
     pub(crate) const POSITION: usize = 0;
+    pub(crate) const WEIGHT: usize = 1;
+    pub(crate) const NORMAL: usize = 2;
     pub(crate) const DIFFUSE: usize = 3;
     pub(crate) const SPECULAR: usize = 4;
     pub(crate) const FOG: usize = 5;
+    pub(crate) const POINT_SIZE: usize = 6;
+    pub(crate) const BACK_DIFFUSE: usize = 7;
+    pub(crate) const BACK_SPECULAR: usize = 8;
     pub(crate) const TEXTURE0: usize = 9;
     pub(crate) const COUNT: usize = 16;
 }
 
 /// Primitive types (SET_BEGIN_END).
-mod prim {
-    pub(super) const POINTS: u32 = 1;
-    pub(super) const LINES: u32 = 2;
-    pub(super) const LINE_LOOP: u32 = 3;
-    pub(super) const LINE_STRIP: u32 = 4;
-    pub(super) const TRIANGLES: u32 = 5;
-    pub(super) const TRIANGLE_STRIP: u32 = 6;
-    pub(super) const TRIANGLE_FAN: u32 = 7;
-    pub(super) const QUADS: u32 = 8;
-    pub(super) const QUAD_STRIP: u32 = 9;
-    pub(super) const POLYGON: u32 = 10;
+pub(crate) mod prim {
+    pub(crate) const POINTS: u32 = 1;
+    pub(crate) const LINES: u32 = 2;
+    pub(crate) const LINE_LOOP: u32 = 3;
+    pub(crate) const LINE_STRIP: u32 = 4;
+    pub(crate) const TRIANGLES: u32 = 5;
+    pub(crate) const TRIANGLE_STRIP: u32 = 6;
+    pub(crate) const TRIANGLE_FAN: u32 = 7;
+    pub(crate) const QUADS: u32 = 8;
+    pub(crate) const QUAD_STRIP: u32 = 9;
+    pub(crate) const POLYGON: u32 = 10;
 }
 
 /// The smallest w kept: triangles are cut where they cross it.
@@ -145,11 +160,23 @@ pub(crate) struct Vertex {
     pub(crate) color: [f32; 4],
     /// The secondary (specular) colour.
     pub(crate) specular: [f32; 4],
-    /// Texture coordinates (s, t) per unit.
     /// Texture coordinates (s, t, r, q) per unit.
     pub(crate) tex: [[f32; 4]; UNITS],
     /// The fog coordinate.
     pub(crate) fog: f32,
+}
+
+/// What few draws need of a vertex: its colours on a back face (two-sided
+/// lighting) and its size as a point.
+#[derive(Debug, Clone, Copy)]
+struct Extra {
+    back: [[f32; 4]; 2],
+    size: f32,
+}
+
+/// A screen coordinate as the rasterizer has it, in sixteenths of a pixel.
+fn subpixel(v: f32) -> f32 {
+    (v * 16.0).trunc() / 16.0
 }
 
 /// RAM a draw reads and RAM it may write: (address, length) ranges.
@@ -163,7 +190,7 @@ pub(crate) struct Surface {
     pub(crate) offset: u32,
     pub(crate) pitch: u32,
     pub(crate) format: u32,
-    /// Inclusive clip rectangle.
+    /// Inclusive clip rectangle, in samples.
     pub(crate) x0: i32,
     pub(crate) y0: i32,
     pub(crate) x1: i32,
@@ -181,6 +208,23 @@ pub(crate) struct Surface {
 }
 
 impl Surface {
+    /// Samples across and down a pixel, by the surface format's
+    /// anti-aliasing mode (bits 15–12).
+    pub(crate) fn samples(format: u32) -> (u32, u32) {
+        match (format >> 12) & 0xF {
+            1 => (2, 1),
+            2 => (2, 2),
+            _ => (1, 1),
+        }
+    }
+
+    /// Moves a vertex from pixels to samples.
+    fn place(&self, v: &mut Vertex) {
+        let (across, down) = Self::samples(self.format);
+        v.x *= across as f32;
+        v.y *= down as f32;
+    }
+
     /// The largest depth value of the zeta format.
     pub(crate) fn depth_max(&self) -> u32 {
         if self.z_format == 1 { 0xFFFF } else { 0xFF_FFFF }
@@ -244,17 +288,6 @@ impl Surface {
             encode_zeta(b, depth, stencil);
         }
     }
-}
-
-/// Texture shader stage modes (SET_SHADER_STAGE_PROGRAM, 5 bits per
-/// stage). A stage in NONE reads as (0, 0, 0, 1); PASSTHRU hands the
-/// combiners its texture coordinates, clamped to 0–1, as a colour; the
-/// dependent and dot-product modes are not done yet (they read as NONE).
-pub(crate) mod stage {
-    pub(crate) const PROJECT2D: u32 = 1;
-    pub(crate) const PROJECT3D: u32 = 2;
-    pub(crate) const CUBEMAP: u32 = 3;
-    pub(crate) const PASSTHRU: u32 = 4;
 }
 
 /// What the geometry path has done since power-on, for diagnostics: where
@@ -363,10 +396,14 @@ pub(crate) struct Geometry {
     array_format: [u32; attr::COUNT],
     array_offset: [u32; attr::COUNT],
     pub(crate) dma_vertex: [DmaObject; 2],
+    /// Unused: keeps the place of what older versions saved in states (the
+    /// composite matrix is in the constants).
     composite: [f32; 16],
     program_mode: bool,
     primitive: u32,
     vertices: Vec<Vertex>,
+    /// The vertices' extras, for draws that need them.
+    extras: Vec<Extra>,
     inline: Vec<u32>,
     /// The current primitive's vertices untransformed, when the host
     /// renderer transforms them (`gpu`, decided at its start).
@@ -381,6 +418,8 @@ pub(crate) struct Geometry {
     pub(crate) fragment: Fragment,
     combiners: Combiners,
     program: VertexProgram,
+    fixed: Fixed,
+    setup: Setup,
     units: [Unit; UNITS],
     /// The texture context DMA objects A and B.
     pub(crate) dma_texture: [DmaObject; 2],
@@ -390,6 +429,8 @@ pub(crate) struct Geometry {
     point_size: f32,
     /// SET_SHADER_STAGE_PROGRAM: each texture stage's mode, 5 bits each.
     shader_stages: u32,
+    /// The stages' setup beside their modes.
+    stage_setup: stages::Setup,
     /// SET_SHADOW_DEPTH_FUNC: a shadow map's comparison.
     shadow_func: u32,
     cull: bool,
@@ -406,10 +447,6 @@ impl Default for Geometry {
     fn default() -> Self {
         let mut attrs = [[0.0, 0.0, 0.0, 1.0]; attr::COUNT];
         attrs[attr::DIFFUSE] = [1.0; 4];
-        let mut composite = [0.0; 16];
-        for i in 0..4 {
-            composite[i * 5] = 1.0;
-        }
         Self {
             stats: DrawStats::default(),
             counters: Counters::default(),
@@ -420,10 +457,11 @@ impl Default for Geometry {
             array_format: [0; attr::COUNT],
             array_offset: [0; attr::COUNT],
             dma_vertex: [DmaObject::default(); 2],
-            composite,
+            composite: [0.0; 16],
             program_mode: false,
             primitive: 0,
             vertices: Vec::new(),
+            extras: Vec::new(),
             inline: Vec::new(),
             raw: Vec::new(),
             gpu: false,
@@ -431,6 +469,8 @@ impl Default for Geometry {
             fragment: Fragment::default(),
             combiners: Combiners::default(),
             program: VertexProgram::default(),
+            fixed: Fixed::default(),
+            setup: Setup::default(),
             units: [Unit::default(); UNITS],
             dma_texture: [DmaObject::default(); 2],
             fog_enabled: false,
@@ -438,6 +478,7 @@ impl Default for Geometry {
             fog_params: [0.0, 0.0, 0.0],
             point_size: 1.0,
             shader_stages: 0,
+            stage_setup: stages::Setup::default(),
             shadow_func: 0,
             cull: false,
             cull_face: 0x405,
@@ -480,6 +521,11 @@ fn cmp_normal(v: u32) -> [f32; 4] {
     [field(0, 11), field(11, 11), field(22, 10), 1.0]
 }
 
+/// A signed short in the low half of `v`.
+fn short(v: u32) -> f32 {
+    f32::from(v as u16 as i16)
+}
+
 /// A D3D colour (0xAARRGGBB) to RGBA.
 fn d3d_color(v: u32) -> [f32; 4] {
     let [b, g, r, a] = unorm4(v);
@@ -505,13 +551,16 @@ impl Geometry {
         // first.
         if !self.indices.is_empty()
             && matches!(method, 0x1500..=0x1AFC)
-            && !matches!(method, 0x17FC | 0x1800 | 0x1808 | 0x1810)
+            && !matches!(method, 0x17F8 | 0x181C..=0x1824 | 0x17FC | 0x1800 | 0x1808 | 0x1810)
         {
             self.fetch_indexed(ram);
         }
         if self.fragment.method(method, v)
             || self.program.method(method, v)
             || self.combiners.method(method, v)
+            || self.stage_setup.method(method, v)
+            || self.fixed.method(method, v)
+            || self.setup.method(method, v)
         {
             return;
         }
@@ -531,7 +580,6 @@ impl Geometry {
             0x03A0 => self.front_face = v,
             0x0394 => self.clip_min = f,
             0x0398 => self.clip_max = Some(f),
-            0x0680..=0x06BC => self.composite[((method - 0x0680) / 4) as usize] = f,
             0x1500..=0x1508 => {
                 let c = ((method - 0x1500) / 4) as usize;
                 self.attrs[attr::POSITION][c] = f;
@@ -547,7 +595,7 @@ impl Geometry {
                     self.emit();
                 }
             }
-            0x156C => self.attrs[attr::DIFFUSE] = d3d_color(v),
+            0x1530..=0x16CC => self.immediate(method, v),
             0x1720..=0x175C => self.array_offset[((method - 0x1720) / 4) as usize] = v,
             0x1760..=0x179C => self.array_format[((method - 0x1760) / 4) as usize] = v,
             0x17FC => self.begin_end(v, ram, surface),
@@ -576,6 +624,22 @@ impl Geometry {
                     }
                 }
             }
+            0x1900..=0x193C => {
+                let a = ((method - 0x1900) / 4) as usize;
+                self.attrs[a] = [short(v), short(v >> 16), 0.0, 1.0];
+                if a == attr::POSITION {
+                    self.emit();
+                }
+            }
+            0x1980..=0x19FC => {
+                let (a, half) =
+                    (((method - 0x1980) / 8) as usize, ((method - 0x1980) / 4 % 2) as usize);
+                self.attrs[a][2 * half] = short(v);
+                self.attrs[a][2 * half + 1] = short(v >> 16);
+                if a == attr::POSITION && half == 1 {
+                    self.emit();
+                }
+            }
             0x1940..=0x197C => {
                 let a = ((method - 0x1940) / 4) as usize;
                 self.attrs[a] = unorm4(v);
@@ -596,6 +660,83 @@ impl Geometry {
         }
     }
 
+    /// The methods that set one attribute's current value, other than the
+    /// position's (0x1530–0x16CC).
+    fn immediate(&mut self, method: u32, v: u32) {
+        /// How the words of a method group give an attribute.
+        #[derive(Clone, Copy)]
+        enum Kind {
+            /// This many floats; the components after them 0, 0, 1.
+            Floats(usize),
+            /// Two or four signed shorts, whole or as −1 to 1.
+            Shorts(usize),
+            Normalized,
+            /// Bytes, 0 to 1, red lowest.
+            Bytes,
+            /// The same float in every component.
+            All,
+        }
+        use Kind::{All, Bytes, Floats, Normalized, Shorts};
+        // A texture unit's four groups from its first method on.
+        let texture = |unit: usize, base: u32| match method - base {
+            0x00..=0x04 => (base, attr::TEXTURE0 + unit, Floats(2)),
+            0x08 => (base + 0x08, attr::TEXTURE0 + unit, Shorts(2)),
+            _ => (base, attr::TEXTURE0 + unit, Floats(4)),
+        };
+        let (base, a, kind) = match method {
+            0x1530..=0x1538 => (0x1530, attr::NORMAL, Floats(3)),
+            0x1540..=0x1544 => (0x1540, attr::NORMAL, Normalized),
+            0x1550..=0x155C => (0x1550, attr::DIFFUSE, Floats(4)),
+            0x1560..=0x1568 => (0x1560, attr::DIFFUSE, Floats(3)),
+            0x156C => (0x156C, attr::DIFFUSE, Bytes),
+            0x1570..=0x157C => (0x1570, attr::SPECULAR, Floats(4)),
+            0x1580..=0x1588 => (0x1580, attr::SPECULAR, Floats(3)),
+            0x158C => (0x158C, attr::SPECULAR, Bytes),
+            0x1590..=0x1598 => texture(0, 0x1590),
+            0x15A0..=0x15AC => (0x15A0, attr::TEXTURE0, Floats(4)),
+            0x15B0..=0x15B4 => (0x15B0, attr::TEXTURE0, Shorts(4)),
+            0x15B8..=0x15C0 => texture(1, 0x15B8),
+            0x15C8..=0x15D4 => (0x15C8, attr::TEXTURE0 + 1, Floats(4)),
+            0x15D8..=0x15DC => (0x15D8, attr::TEXTURE0 + 1, Shorts(4)),
+            0x15E0..=0x15E8 => texture(2, 0x15E0),
+            0x15F0..=0x15FC => (0x15F0, attr::TEXTURE0 + 2, Floats(4)),
+            0x1600..=0x1604 => (0x1600, attr::TEXTURE0 + 2, Shorts(4)),
+            0x1608..=0x1610 => texture(3, 0x1608),
+            0x1620..=0x162C => (0x1620, attr::TEXTURE0 + 3, Floats(4)),
+            0x1630..=0x1634 => (0x1630, attr::TEXTURE0 + 3, Shorts(4)),
+            0x1698 => (0x1698, attr::FOG, All),
+            0x169C => (0x169C, attr::WEIGHT, Floats(1)),
+            0x16A0..=0x16A4 => (0x16A0, attr::WEIGHT, Floats(2)),
+            0x16B0..=0x16B8 => (0x16B0, attr::WEIGHT, Floats(3)),
+            0x16C0..=0x16CC => (0x16C0, attr::WEIGHT, Floats(4)),
+            _ => return,
+        };
+        let i = ((method - base) / 4) as usize;
+        let value = &mut self.attrs[a];
+        match kind {
+            Floats(n) => {
+                value[i] = f32::from_bits(v);
+                value[n..].copy_from_slice(&[0.0, 0.0, 0.0, 1.0][n..]);
+            }
+            Shorts(n) => {
+                value[2 * i] = short(v);
+                value[2 * i + 1] = short(v >> 16);
+                value[n..].copy_from_slice(&[0.0, 0.0, 0.0, 1.0][n..]);
+            }
+            Normalized => {
+                value[2 * i] = (short(v) / 32767.0).max(-1.0);
+                value[2 * i + 1] = (short(v >> 16) / 32767.0).max(-1.0);
+            }
+            Bytes => *value = unorm4(v),
+            All => *value = [f32::from_bits(v); 4],
+        }
+    }
+
+    /// Whether this primitive's vertices need their [`Extra`].
+    fn wants_extras(&self) -> bool {
+        self.fixed.two_sided() || self.primitive == prim::POINTS && self.fixed.sizes_points()
+    }
+
     /// The current attributes as a transformed vertex.
     fn emit(&mut self) {
         self.stats.vertices += 1;
@@ -605,7 +746,10 @@ impl Geometry {
             return;
         }
         let attrs = self.attrs;
-        let vertex = self.transform(&attrs);
+        let (vertex, extra) = self.transform(&attrs);
+        if self.wants_extras() {
+            self.extras.push(extra);
+        }
         if self.stats.last_vertices.len() == LAST_VERTICES {
             self.stats.last_vertices.remove(0);
         }
@@ -618,38 +762,44 @@ impl Geometry {
     }
 
     /// A vertex's attributes, transformed: by the vertex program, or the
-    /// fixed-function composite matrix.
-    fn transform(&mut self, attrs: &[[f32; 4]; attr::COUNT]) -> Vertex {
+    /// fixed-function pipeline.
+    fn transform(&mut self, attrs: &[[f32; 4]; attr::COUNT]) -> (Vertex, Extra) {
         if self.program_mode {
             let out = self.program.run(attrs);
             let p = out[attr::POSITION];
             let w_inv = if p[3] == 0.0 { 1.0 } else { 1.0 / p[3] };
-            Vertex {
-                x: p[0],
-                y: p[1],
+            let [color, specular] = self.fixed.finish([out[attr::DIFFUSE], out[attr::SPECULAR]]);
+            let vertex = Vertex {
+                x: subpixel(p[0]),
+                y: subpixel(p[1]),
                 z: p[2],
                 w_inv,
-                color: out[attr::DIFFUSE],
-                specular: out[attr::SPECULAR],
+                color,
+                specular,
                 fog: out[attr::FOG][0],
                 tex: std::array::from_fn(|u| out[attr::TEXTURE0 + u]),
-            }
+            };
+            let back = [out[attr::BACK_DIFFUSE], out[attr::BACK_SPECULAR]];
+            let size = Some(out[attr::POINT_SIZE][0]);
+            let size = self.fixed.point_size(self.point_size, size, attrs, &[]);
+            (vertex, Extra { back: self.fixed.finish(back), size })
         } else {
-            let p = attrs[attr::POSITION];
-            let m = &self.composite;
-            let row = |r: usize| (0..4).map(|c| m[r * 4 + c] * p[c]).sum::<f32>();
-            let w = row(3);
-            let w = if w == 0.0 { 1.0 } else { w };
-            Vertex {
-                x: row(0) / w,
-                y: row(1) / w,
-                z: row(2) / w,
+            let constants = self.program.constants();
+            let out = self.fixed.run(attrs, constants, self.fog_enabled);
+            let [x, y, z, w] = out.position;
+            let [[color, specular], back] = out.colors;
+            let vertex = Vertex {
+                x: subpixel(x),
+                y: subpixel(y),
+                z,
                 w_inv: 1.0 / w,
-                color: attrs[attr::DIFFUSE],
-                specular: attrs[attr::SPECULAR],
-                fog: attrs[attr::FOG][0],
-                tex: std::array::from_fn(|u| attrs[attr::TEXTURE0 + u]),
-            }
+                color,
+                specular,
+                fog: out.fog,
+                tex: out.tex,
+            };
+            let size = self.fixed.point_size(self.point_size, None, attrs, constants);
+            (vertex, Extra { back, size })
         }
     }
 
@@ -661,6 +811,12 @@ impl Geometry {
         matches!(primitive, prim::TRIANGLES..=prim::POLYGON)
             && self.watch.is_none()
             && self.raster.0.as_ref().is_some_and(|r| r.takes_transforms())
+            // Two-sided colours, flat ones and polygon offset are worked out
+            // here, and so is most of the fixed-function pipeline.
+            && !self.fixed.two_sided()
+            && !self.setup.flat()
+            && !self.setup.offsets()
+            && (self.program_mode || self.fixed.plain(self.fog_enabled))
             && !(self.program_mode && self.program.writes_constants())
     }
 
@@ -708,7 +864,7 @@ impl Geometry {
             u32::from(self.cull),
             self.cull_face,
             self.front_face,
-            u32::from(self.program_mode),
+            u32::from(self.program_mode) | self.fixed.secondary() << 1,
         ]);
         let (reads, writes) = self.touches((s.x0, s.x1, s.y0, s.y1), s, ram);
         let (attributes, varying) = pack_attributes(raw);
@@ -729,17 +885,38 @@ impl Geometry {
 
     /// Texture stage `u`'s shader mode.
     fn stage_mode(&self, u: usize) -> u32 {
-        self.shader().stage_mode(u)
+        (self.shader_stages >> (5 * u)) & 0x1F
     }
 
     /// The read-only shading state, which threads can share.
     fn shader(&self) -> Shader<'_> {
+        let modes: [u32; UNITS] = std::array::from_fn(|u| self.stage_mode(u));
+        let watched = self.watch.is_some();
+        let sampled: [bool; UNITS] =
+            std::array::from_fn(|u| stages::samples(modes[u]) && self.units[u].enabled());
+        let needs = Needs {
+            specular: watched || self.combiners.programmed,
+            fog: watched || self.fog_enabled,
+            coords: std::array::from_fn(|u| {
+                // DOT_RFLCT_DIFF on stage 2 also takes stage 3's dot.
+                watched || modes[u] != 0 || u == 3 && modes[2] == mode::DOT_RFLCT_DIFF
+            }),
+            sampled,
+            lod: std::array::from_fn(|u| {
+                sampled[u] && stages::follows_coordinates(modes[u]) && self.units[u].uses_lod()
+            }),
+            kills: (0..UNITS)
+                .any(|u| modes[u] == mode::CLIPPLANE || sampled[u] && self.units[u].kills()),
+        };
         Shader {
+            needs,
             units: &self.units,
             stages: self.shader_stages,
+            setup: &self.stage_setup,
             dma: self.dma_texture,
             shadow_func: self.shadow_func,
-            combiners: &self.combiners,
+            combiners: self.combiners.programmed.then(|| self.combiners.program()),
+            fog_color: self.combiners.fog_color(),
             fragment: &self.fragment,
             fog: self.fog_enabled.then_some((self.fog_mode, self.fog_params)),
             clip: (self.clip_min, self.clip_max),
@@ -751,7 +928,7 @@ impl Geometry {
     fn commit(&self, x: i32, y: i32, shaded: &Shaded, ram: &mut [u8], s: &Surface) {
         let result = commit_to(&self.fragment, shaded, &mut RamPixels { ram, s }, x, y, s.format);
         bump(&self.counters.fragments);
-        let Commit::Written { before, src, after } = result else {
+        let Commit::Written { before, src } = result else {
             bump(&self.counters.rejected);
             return;
         };
@@ -762,6 +939,9 @@ impl Geometry {
         {
             let mut history = self.history.borrow_mut();
             if history.len() < HISTORY {
+                let after = RamPixels { ram, s }
+                    .color(x, y)
+                    .map_or([0.0; 4], |b| decode_color(b, s.format));
                 let (_, program, constants) = self.program.snapshot();
                 history.push(PixelWrite {
                     primitive: self.stats.primitives,
@@ -782,9 +962,16 @@ impl Geometry {
 
     /// Shades and commits one fragment with no level of detail (points
     /// and lines).
-    fn shade(&self, x: i32, y: i32, f: &Frag, ram: &mut [u8], s: &Surface) {
+    fn shade(
+        &self,
+        shader: &Shader<'_>,
+        (x, y): (i32, i32),
+        f: &Frag,
+        ram: &mut [u8],
+        s: &Surface,
+    ) {
         let zeta = s.read_zeta(ram, x, y);
-        let shaded = self.shader().shade(f.z, || *f, |_| [0.0; UNITS], ram, zeta, s);
+        let shaded = shader.shade(f.z, || *f, |_| [0.0; UNITS], ram, zeta, s);
         self.commit(x, y, &shaded, ram, s);
     }
 
@@ -853,9 +1040,28 @@ impl Geometry {
         self.gpu && self.raw.is_empty() && self.inline.is_empty()
     }
 
-    /// Replays the combiner methods a save state does not hold, from
-    /// Kelvin's method record `state` (indexed by method / 4).
-    pub(crate) fn replay_combiners(&mut self, state: &[u32]) {
+    /// Replays the methods a save state does not hold (the final
+    /// combiner's constants, the texture stages' setup), from Kelvin's
+    /// method record `state` (indexed by method / 4).
+    pub(crate) fn replay(&mut self, state: &[u32]) {
+        for method in stages::Setup::METHODS {
+            if let Some(&v) = state.get(method as usize / 4) {
+                self.stage_setup.method(method, v);
+            }
+        }
+        let fixed = Fixed::METHODS.into_iter().flat_map(|r| r.step_by(4));
+        for method in fixed.chain(Setup::METHODS) {
+            if let Some(&v) = state.get(method as usize / 4) {
+                let _ = self.fixed.method(method, v) || self.setup.method(method, v);
+            }
+        }
+        for (u, unit) in self.units.iter_mut().enumerate() {
+            for reg in Unit::BUMP.step_by(4) {
+                if let Some(&v) = state.get((0x1B00 + 0x40 * u + reg as usize) / 4) {
+                    unit.write(reg, v);
+                }
+            }
+        }
         for method in [0x1E20u32, 0x1E24] {
             if let Some(&v) = state.get(method as usize / 4) {
                 self.combiners.method(method, v);
@@ -1033,6 +1239,7 @@ impl Geometry {
             *self.stats.targets.entry(target).or_insert(0) += 1;
             self.primitive = v;
             self.vertices.clear();
+            self.extras.clear();
             self.inline.clear();
             self.raw.clear();
             self.gpu = self.gpu_transforms(v);
@@ -1072,7 +1279,7 @@ impl Geometry {
                 if !done {
                     // Refused: transformed and drawn here after all.
                     let tris = triangle_indices(self.primitive, raw.len());
-                    let vs: Vec<Vertex> = raw.iter().map(|a| self.transform(a)).collect();
+                    let vs: Vec<Vertex> = raw.iter().map(|a| self.transform(a).0).collect();
                     let mut raster = self.raster.0.take();
                     self.triangles(&vs, &tris, ram, surface, raster.as_deref_mut());
                     self.raster.0 = raster;
@@ -1094,8 +1301,9 @@ impl Geometry {
         }
         match self.primitive {
             prim::POINTS => {
-                for v in &vs {
-                    self.point(v, ram, surface);
+                for (i, v) in vs.iter().enumerate() {
+                    let size = self.extras.get(i).map_or(self.point_size, |e| e.size);
+                    self.point(v, size, ram, surface);
                 }
             }
             prim::LINES | prim::LINE_STRIP | prim::LINE_LOOP => {
@@ -1108,7 +1316,14 @@ impl Geometry {
                     segments.push((n - 1, 0));
                 }
                 for (a, b) in segments {
-                    self.line(&vs[a], &vs[b], ram, surface);
+                    let (mut p, mut q) = (vs[a], vs[b]);
+                    if self.setup.flat() {
+                        let from = &vs[self.setup.line_provoking((a, b))];
+                        for v in [&mut p, &mut q] {
+                            (v.color, v.specular) = (from.color, from.specular);
+                        }
+                    }
+                    self.line(&p, &q, ram, surface);
                 }
             }
             _ => {
@@ -1161,8 +1376,8 @@ fn for_each_triangle(primitive: u32, n: usize, mut f: impl FnMut([usize; 3])) {
         prim::QUAD_STRIP => {
             for q in 0..n.saturating_sub(2) / 2 {
                 let b = 2 * q;
-                f([b, b + 1, b + 3]);
-                f([b, b + 3, b + 2]);
+                f([b, b + 1, b + 2]);
+                f([b + 2, b + 1, b + 3]);
             }
         }
         _ => {}
@@ -1202,6 +1417,8 @@ struct Shaded {
     zeta: Option<(u32, u32)>,
     /// `None` when the stencil or depth test already rejected it.
     lit: Option<Lit>,
+    /// A texture stage dropped it: nothing of it is written.
+    killed: bool,
 }
 
 /// A shaded fragment's colour and what made it.
@@ -1211,20 +1428,48 @@ struct Lit {
     frag: Frag,
 }
 
+/// `x.round() as u32` (halves away from zero, clamped to 0 and up) without
+/// a call into the maths library.
+fn round_u32(x: f32) -> u32 {
+    let whole = x as u32;
+    whole + u32::from(x - whole as f32 >= 0.5)
+}
+
 /// The state shading reads (textures, combiners, fog, the depth and stencil
-/// setup): shared by the threads that shade one triangle's rows.
-#[derive(Clone, Copy)]
+/// setup), decoded once a draw: shared by the threads that shade one
+/// triangle's rows.
 struct Shader<'a> {
     units: &'a [Unit; UNITS],
     stages: u32,
+    setup: &'a stages::Setup,
     dma: [DmaObject; 2],
     shadow_func: u32,
-    combiners: &'a Combiners,
+    /// The combiners, once a driver has set them up.
+    combiners: Option<crate::combiner::Program>,
+    fog_color: [f32; 4],
     fragment: &'a Fragment,
     /// Fog's mode and parameters, when fog is on.
     fog: Option<(u32, [f32; 3])>,
     /// The depth clip range (min, max or the zeta format's).
     clip: (f32, Option<f32>),
+    /// What shading reads, worked out once a draw.
+    needs: Needs,
+}
+
+/// The interpolated values a draw's shading reads: the others are left at
+/// zero (all are worked out for a watched pixel's history).
+#[derive(Clone, Copy)]
+struct Needs {
+    specular: bool,
+    fog: bool,
+    /// The units whose texture coordinates are read.
+    coords: [bool; UNITS],
+    /// The units that sample a texture.
+    sampled: [bool; UNITS],
+    /// The units that need a level of detail for it.
+    lod: [bool; UNITS],
+    /// Whether a texture stage may drop a fragment.
+    kills: bool,
 }
 
 impl Shader<'_> {
@@ -1235,8 +1480,7 @@ impl Shader<'_> {
 
     /// Whether texture stage `u` samples its (enabled) texture.
     fn samples(&self, u: usize) -> bool {
-        matches!(self.stage_mode(u), stage::PROJECT2D | stage::PROJECT3D | stage::CUBEMAP)
-            && self.units[u].enabled()
+        self.needs.sampled[u]
     }
 
     /// Shades a fragment at `depth` over the depth and stencil `zeta`:
@@ -1254,92 +1498,219 @@ impl Shader<'_> {
         s: &Surface,
     ) -> Shaded {
         let z_max = self.clip.1.unwrap_or(s.depth_max() as f32);
-        let z = depth.clamp(self.clip.0, z_max).round() as u32;
+        let z = round_u32(depth.clamp(self.clip.0, z_max));
         // Most hidden fragments fail the depth test: skip their shading.
-        if self.fragment.fails_early(z, zeta) == Some(true) {
-            return Shaded { z, zeta, lit: None };
+        if self.fragment.fails_early(z, zeta, self.needs.kills) == Some(true) {
+            return Shaded { z, zeta, lit: None, killed: false };
         }
         let mut f = frag();
         f.lod = lod(&f);
-        let textures: [[f32; 4]; UNITS] = std::array::from_fn(|u| {
-            if self.stage_mode(u) == stage::PASSTHRU {
-                f.tex[u].map(|c| c.clamp(0.0, 1.0))
-            } else if self.samples(u) {
-                self.sample(u, &f, ram)
-            } else {
-                [0.0, 0.0, 0.0, 1.0]
-            }
-        });
+        // Most untextured draws have no stage at all.
+        let textures = if self.stages == 0 {
+            Some([[0.0, 0.0, 0.0, 1.0]; UNITS])
+        } else {
+            self.textures(&f, ram)
+        };
+        let Some(textures) = textures else {
+            return Shaded { z, zeta, lit: None, killed: true };
+        };
         let fog = self.fog.map_or(1.0, |(mode, params)| fog_factor(mode, params, f.fog));
         let mut color = f.color;
-        if self.combiners.programmed {
-            color = self.combiners.run(&Inputs {
-                primary: color,
-                secondary: f.specular,
-                textures,
-                fog,
-            });
+        if let Some(combiners) = &self.combiners {
+            color = combiners.run(&Inputs { primary: color, secondary: f.specular, textures, fog });
         } else {
             if self.samples(0) {
                 for (c, t) in color.iter_mut().zip(textures[0]) {
                     *c *= t;
                 }
             }
-            let fog_color = self.combiners.fog_color();
+            let fog_color = self.fog_color;
             for i in 0..3 {
                 color[i] = fog_color[i] + (color[i] - fog_color[i]) * fog;
             }
         }
-        Shaded { z, zeta, lit: Some(Lit { color, textures, frag: f }) }
+        Shaded { z, zeta, lit: Some(Lit { color, textures, frag: f }), killed: false }
     }
 
-    /// Texture stage `u`'s lookup for a fragment: projective (s/q, t/q),
-    /// a cube map in direction (s, t, r), or a shadow map compared with r/q.
-    fn sample(&self, u: usize, f: &Frag, ram: &[u8]) -> [f32; 4] {
-        let unit = &self.units[u];
-        let [s, t, r, q] = f.tex[u];
-        let mode = self.stage_mode(u);
-        if mode == stage::CUBEMAP || unit.cube() {
-            // The level of detail of a direction is not tracked: level 0.
-            return unit.sample_cube(ram, self.dma, [s, t, r], 0.0);
+    /// The texture stages' colours for a fragment (see [`crate::stages`]);
+    /// `None` when one of them drops it.
+    fn textures(&self, f: &Frag, ram: &[u8]) -> Option<[[f32; 4]; UNITS]> {
+        let mut out = [[0.0, 0.0, 0.0, 1.0]; UNITS];
+        let mut dots = [0.0f32; UNITS];
+        for u in 0..UNITS {
+            let mode = self.stage_mode(u);
+            let [s, t, r, q] = f.tex[u];
+            if stages::dots(mode) {
+                dots[u] = self.dot(u, u, f, &out);
+            }
+            // What the stages before found, for the modes of stages 2 and 3.
+            let (first, second) = (dots[u.saturating_sub(2)], dots[u.saturating_sub(1)]);
+            let mut luminance = 1.0;
+            let mut cube = false;
+            let at = match mode {
+                0 => continue,
+                mode::PASSTHRU => {
+                    out[u] = f.tex[u].map(|c| c.clamp(0.0, 1.0));
+                    continue;
+                }
+                mode::CLIPPLANE => {
+                    if self.setup.clips(u, f.tex[u]) {
+                        return None;
+                    }
+                    out[u] = [0.0; 4];
+                    continue;
+                }
+                mode if !stages::samples(mode) => {
+                    out[u] = [0.0; 4];
+                    continue;
+                }
+                _ if !self.samples(u) => continue,
+                mode::PROJECT2D | mode::PROJECT3D if !self.units[u].cube() => {
+                    let q = if q == 0.0 { 1.0 } else { q };
+                    if mode == mode::PROJECT3D && self.units[u].depth() {
+                        let (r, func) = (r / q, self.shadow_func);
+                        let lit = self.units[u].shadow(ram, self.dma, s / q, t / q, r, func);
+                        out[u] = [lit; 4];
+                        continue;
+                    }
+                    // PROJECT2D takes a volume's first slice.
+                    [s / q, t / q, if mode == mode::PROJECT3D { r / q } else { 0.0 }]
+                }
+                mode::PROJECT2D | mode::PROJECT3D | mode::CUBEMAP => {
+                    cube = true;
+                    [s, t, r]
+                }
+                mode::BUMPENVMAP | mode::BUMPENVMAP_LUM => {
+                    let from = self.setup.input(u);
+                    let c = out[from];
+                    let signed = self.signed(from);
+                    let of = |i: usize| if signed[i] { c[i] } else { stages::signed8(c[i]) };
+                    let [ds, dt] = self.units[u].bump(of(2), of(1));
+                    if mode == mode::BUMPENVMAP_LUM {
+                        luminance = self.units[u].luminance(c[0]);
+                    }
+                    [s + ds, t + dt, r]
+                }
+                mode::DOT_ST => [second, dots[u], 0.0],
+                mode::DPNDNT_AR => {
+                    let c = out[self.setup.input(u)];
+                    [c[3], c[0], 0.0]
+                }
+                mode::DPNDNT_GB => {
+                    let c = out[self.setup.input(u)];
+                    [c[1], c[2], 0.0]
+                }
+                mode::DOT_STR_3D => [first, second, dots[u]],
+                _ => {
+                    cube = true;
+                    match mode {
+                        mode::DOT_RFLCT_DIFF => {
+                            [second, dots[u], self.dot((u + 1).min(UNITS - 1), u, f, &out)]
+                        }
+                        mode::DOT_STR_CUBE => [first, second, dots[u]],
+                        _ => {
+                            let e = if mode == mode::DOT_RFLCT_SPEC {
+                                [u.saturating_sub(2), u.saturating_sub(1), u].map(|k| f.tex[k][3])
+                            } else {
+                                self.setup.eye()
+                            };
+                            stages::reflect([first, second, dots[u]], e)
+                        }
+                    }
+                }
+            };
+            let unit = &self.units[u];
+            out[u] = if cube {
+                unit.sample_cube(ram, self.dma, at, f.lod[u])
+            } else {
+                unit.sample(ram, self.dma, at, f.lod[u])
+            };
+            if mode == mode::BUMPENVMAP_LUM {
+                for c in &mut out[u][..3] {
+                    *c *= luminance;
+                }
+            }
+            if !unit.keep(&mut out[u], self.setup.keys[u]) {
+                return None;
+            }
         }
-        let q = if q == 0.0 { 1.0 } else { q };
-        if mode == stage::PROJECT3D && unit.depth() {
-            let lit = unit.shadow(ram, self.dma, s / q, t / q, r / q, self.shadow_func);
-            return [lit; 4];
-        }
-        unit.sample(ram, self.dma, s / q, t / q, f.lod[u])
+        Some(out)
+    }
+
+    /// Stage `u`'s dot product: its (s, t, r) · its input's colour, among
+    /// those of the stages before `done`.
+    fn dot(&self, u: usize, done: usize, f: &Frag, colors: &[[f32; 4]; UNITS]) -> f32 {
+        let from = self.setup.input(u).min(done.saturating_sub(1));
+        let [r, g, b, _] = self.signed(from);
+        let [x, y, z] = self.setup.operand(u, colors[from], [r, g, b]);
+        let [s, t, p, _] = f.tex[u];
+        s * x + t * y + p * z
+    }
+
+    /// Which channels (R, G, B, A) of stage `u`'s colour are signed.
+    fn signed(&self, u: usize) -> [bool; 4] {
+        if self.samples(u) { self.units[u].signed() } else { [false; 4] }
     }
 }
 
-/// The fog factor (1 = no fog) of a fog coordinate. Linear is p0 + c × p1;
-/// the exponential modes are exp2 of that (squared for EXP2); the _ABS
-/// modes use |c|. Check the exponential forms against xemu.
+/// The fog factor (1 = no fog) at a fog distance `c`, from the two
+/// parameters the driver computed (the third is unused):
+///
+/// - linear: p0 + c × p1 − 1, with p1 = −1 / (end − start) and
+///   p0 = 1 − end × p1;
+/// - exponential: 2^(16 × c × p1) + p0 − 1.5, with
+///   p1 = −density / (2 ln 256) and p0 = 1.5, that is e^(−c × density);
+/// - exponential squared: 2^(−32 × (c × p1)²) + p0 − 1.5, with
+///   p1 = −density / (2 √ln 256), that is e^(−(c × density)²).
+///
+/// The absolute modes take the factor's absolute value (as xemu does).
 fn fog_factor(mode: u32, params: [f32; 3], c: f32) -> f32 {
-    let c = if matches!(mode, 0x802..=0x804) { c.abs() } else { c };
-    let x = params[0] + c * params[1];
+    let x = c * params[1];
     let f = match mode {
-        0x800 | 0x802 => x.exp2(),
-        0x801 | 0x803 => (-(x * x)).exp2(),
-        _ => x,
+        0x800 | 0x802 => (16.0 * x).exp2() + params[0] - 1.5,
+        0x801 | 0x803 => (-32.0 * x * x).exp2() + params[0] - 1.5,
+        _ => params[0] + x - 1.0,
     };
+    let f = if matches!(mode, 0x802..=0x804) { f.abs() } else { f };
     f.clamp(0.0, 1.0)
 }
 
+/// Four values at weights (w0, w1, w2) of three vertices.
+fn mix4(a: &[f32; 4], b: &[f32; 4], c: &[f32; 4], w: [f32; 3]) -> [f32; 4] {
+    std::array::from_fn(|i| a[i] * w[0] + b[i] * w[1] + c[i] * w[2])
+}
+
 /// The values at weights (w0, w1, w2) of three vertices.
-fn blend3(v: [&Vertex; 3], w: [f32; 3]) -> Frag {
-    let mix = |f: &dyn Fn(&Vertex) -> f32| f(v[0]) * w[0] + f(v[1]) * w[1] + f(v[2]) * w[2];
-    Frag {
-        color: std::array::from_fn(|i| mix(&|x| x.color[i])),
-        specular: std::array::from_fn(|i| mix(&|x| x.specular[i])),
-        tex: std::array::from_fn(|u| std::array::from_fn(|i| mix(&|x| x.tex[u][i]))),
+fn blend3([a, b, c]: [&Vertex; 3], w: [f32; 3], needs: &Needs) -> Frag {
+    let mut f = Frag {
+        color: mix4(&a.color, &b.color, &c.color, w),
+        specular: [0.0; 4],
+        tex: [[0.0; 4]; UNITS],
         lod: [0.0; UNITS],
-        fog: mix(&|x| x.fog),
+        fog: 0.0,
         z: 0.0,
+    };
+    if needs.specular {
+        f.specular = mix4(&a.specular, &b.specular, &c.specular, w);
     }
+    if needs.fog {
+        f.fog = a.fog * w[0] + b.fog * w[1] + c.fog * w[2];
+    }
+    for u in 0..UNITS {
+        if needs.coords[u] {
+            f.tex[u] = mix4(&a.tex[u], &b.tex[u], &c.tex[u], w);
+        }
+    }
+    f
 }
 
 impl Geometry {
+    /// Whether a triangle of (twice the signed) `area` shows its front. A
+    /// positive area is clockwise on a y-down screen.
+    fn faces_front(&self, area: f32) -> bool {
+        (area > 0.0) == (self.front_face == 0x900)
+    }
+
     /// Sets a triangle up for rasterizing — `None` when it is degenerate,
     /// culled or off the surface (counted).
     fn setup(&self, a: &Vertex, b: &Vertex, c: &Vertex, s: &Surface) -> Option<Tri> {
@@ -1350,9 +1721,7 @@ impl Geometry {
             return None;
         }
         if self.cull {
-            // A positive area is clockwise on a y-down screen.
-            let clockwise = area > 0.0;
-            let front = clockwise == (self.front_face == 0x900);
+            let front = self.faces_front(area);
             let culled = match self.cull_face {
                 0x404 => front,
                 0x408 => true,
@@ -1394,15 +1763,64 @@ impl Geometry {
     ) {
         let mut clipped = Vec::new();
         let mut set: Vec<Tri> = Vec::with_capacity(tris.len());
+        let two_sided = self.fixed.two_sided();
+        // Most draws have none of these: their vertices go in as they are.
+        let special = two_sided
+            || self.setup.flat()
+            || self.setup.offsets()
+            || Surface::samples(s.format) != (1, 1);
         for &[a, b, c] in tris {
-            let t = [vs[a], vs[b], vs[c]];
-            if t.iter().all(in_front) {
-                set.extend(self.setup(&t[0], &t[1], &t[2], s));
+            let mut t = [vs[a], vs[b], vs[c]];
+            let whole = t.iter().all(in_front);
+            if !special {
+                if whole {
+                    set.extend(self.setup(&t[0], &t[1], &t[2], s));
+                    continue;
+                }
+                clip_near(t, &mut clipped);
+                for [p, q, r] in clipped.drain(..) {
+                    set.extend(self.setup(&p, &q, &r, s));
+                }
                 continue;
             }
-            clip_near(t, &mut clipped);
-            for [p, q, r] in clipped.drain(..) {
-                set.extend(self.setup(&p, &q, &r, s));
+            // Each side's own triangles, and of those the ones that show it.
+            for back in [false, true] {
+                if back && !two_sided {
+                    break;
+                }
+                let from = |i: usize| {
+                    if self.setup.flat() {
+                        self.setup.provoking(self.primitive, [a, b, c])
+                    } else {
+                        i
+                    }
+                };
+                for (v, i) in t.iter_mut().zip([a, b, c]) {
+                    let i = from(i);
+                    (v.color, v.specular) = match self.extras.get(i) {
+                        Some(extra) if back => (extra.back[0], extra.back[1]),
+                        _ => (vs[i].color, vs[i].specular),
+                    };
+                }
+                if whole {
+                    clipped.push(t);
+                } else {
+                    clip_near(t, &mut clipped);
+                }
+                for mut p in clipped.drain(..) {
+                    let [a, b, c] = &p;
+                    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                    if two_sided && self.faces_front(area) == back {
+                        continue;
+                    }
+                    let deeper =
+                        if self.setup.offsets() { self.setup.depth_offset(&p) } else { 0.0 };
+                    for v in &mut p {
+                        v.z += deeper;
+                        s.place(v);
+                    }
+                    set.extend(self.setup(&p[0], &p[1], &p[2], s));
+                }
             }
         }
         let pixels: usize = set.iter().map(Tri::pixels).sum();
@@ -1444,7 +1862,7 @@ impl Geometry {
                     for x in x0..=x1 {
                         let Some((depth, p)) = tri.cover(x, y) else { continue };
                         let zeta = s.read_zeta(ram, x, y);
-                        let frag = || tri.frag(depth, p);
+                        let frag = || tri.frag(depth, p, &shader.needs);
                         let lod = |f: &Frag| tri.lod(&shader, x, y, f);
                         let shaded = shader.shade(depth, frag, lod, ram, zeta, s);
                         self.commit(x, y, &shaded, ram, s);
@@ -1479,7 +1897,7 @@ impl Geometry {
                             let Some((depth, p)) = tri.cover(x, y) else { continue };
                             let mut px = BandPixels { band: &mut band, ram: shared, s };
                             let zeta = px.zeta(x, y).map(|b| decode_zeta(b));
-                            let frag = || tri.frag(depth, p);
+                            let frag = || tri.frag(depth, p, &shader.needs);
                             let lod = |f: &Frag| tri.lod(&shader, x, y, f);
                             let shaded = shader.shade(depth, frag, lod, shared, zeta, s);
                             let result = commit_to(fragment, &shaded, &mut px, x, y, s.format);
@@ -1581,6 +1999,7 @@ impl Geometry {
             sw,
             sh,
         ]);
+        self.stage_setup.encode(&mut w[at::STAGES..]);
         let f = f32::to_bits;
         w[at::SHADER..at::SHADER + 12].copy_from_slice(&[
             self.shader_stages,
@@ -1687,16 +2106,26 @@ impl Geometry {
         (reads, writes)
     }
 
-    /// Draws a point as a square of the point size around its vertex.
-    fn point(&self, v: &Vertex, ram: &mut [u8], s: &Surface) {
-        let half = self.point_size / 2.0;
-        let (x0, x1) = ((v.x - half).round() as i32, (v.x + half).round() as i32 - 1);
-        let (y0, y1) = ((v.y - half).round() as i32, (v.y + half).round() as i32 - 1);
-        let mut f = blend3([v, v, v], [1.0, 0.0, 0.0]);
+    /// Draws a point as a square of `size` pixels around its vertex; a point
+    /// sprite's has coordinates from 0 to 1 on texture unit 3.
+    fn point(&self, v: &Vertex, size: f32, ram: &mut [u8], s: &Surface) {
+        let shader = self.shader();
+        let mut v = *v;
+        s.place(&mut v);
+        let (across, down) = Surface::samples(s.format);
+        let (w, h) = (size * across as f32, size * down as f32);
+        let (left, top) = (v.x - w / 2.0, v.y - h / 2.0);
+        let (x0, x1) = (left.round() as i32, (left + w).round() as i32 - 1);
+        let (y0, y1) = (top.round() as i32, (top + h).round() as i32 - 1);
+        let mut f = blend3([&v, &v, &v], [1.0, 0.0, 0.0], &shader.needs);
         f.z = v.z;
         for y in y0.max(s.y0)..=y1.min(s.y1) {
             for x in x0.max(s.x0)..=x1.min(s.x1) {
-                self.shade(x, y, &f, ram, s);
+                if self.setup.sprites() {
+                    let (across, down) = ((x as f32 + 0.5 - left) / w, (y as f32 + 0.5 - top) / h);
+                    f.tex[UNITS - 1] = [across, down, 1.0, 1.0];
+                }
+                self.shade(&shader, (x, y), &f, ram, s);
             }
         }
     }
@@ -1706,18 +2135,28 @@ impl Geometry {
     fn line(&self, a: &Vertex, b: &Vertex, ram: &mut [u8], s: &Surface) {
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let steps = dx.abs().max(dy.abs()).round() as i32;
+        let shader = self.shader();
+        let (across, down) = Surface::samples(s.format);
+        let (across, down) = (across as i32, down as i32);
         for i in 0..steps {
             let t = (i as f32 + 0.5) / steps as f32;
             let (x, y) = ((a.x + dx * t).floor() as i32, (a.y + dy * t).floor() as i32);
-            if x < s.x0 || x > s.x1 || y < s.y0 || y > s.y1 {
+            if !(s.x0 / across..=s.x1 / across).contains(&x)
+                || !(s.y0 / down..=s.y1 / down).contains(&y)
+            {
                 continue;
             }
             // Perspective-correct weight along the line.
             let q = (1.0 - t) * a.w_inv + t * b.w_inv;
             let pt = if q != 0.0 { t * b.w_inv / q } else { t };
-            let mut f = blend3([a, b, a], [1.0 - pt, pt, 0.0]);
+            let mut f = blend3([a, b, a], [1.0 - pt, pt, 0.0], &shader.needs);
             f.z = a.z + (b.z - a.z) * t;
-            self.shade(x, y, &f, ram, s);
+            // All of the pixel's samples.
+            for y in (y * down).max(s.y0)..((y + 1) * down).min(s.y1 + 1) {
+                for x in (x * across).max(s.x0)..((x + 1) * across).min(s.x1 + 1) {
+                    self.shade(&shader, (x, y), &f, ram, s);
+                }
+            }
         }
     }
 }
@@ -1736,9 +2175,7 @@ fn color_bpp(format: u32) -> usize {
 /// A colour surface pixel's bytes to RGBA.
 fn decode_color(px: &[u8], format: u32) -> [f32; 4] {
     if px.len() == 4 {
-        let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-        let ch = |shift: u32| ((v >> shift) & 0xFF) as f32 / 255.0;
-        return [ch(16), ch(8), ch(0), ch(24)];
+        return crate::texture::argb(u32::from_le_bytes([px[0], px[1], px[2], px[3]]));
     }
     let v = u32::from(u16::from_le_bytes([px[0], px[1]]));
     if format & 0xF == 3 {
@@ -1748,19 +2185,31 @@ fn decode_color(px: &[u8], format: u32) -> [f32; 4] {
     }
 }
 
+/// RGBA, clamped to 0–1, times `max` (at most 255) and rounded, halves up.
+fn quantize(color: [f32; 4], max: [f32; 4]) -> [u32; 4] {
+    // Adding 2^23 leaves no bits for a fraction: the sum is rounded, halves
+    // to even, and holds the integer in its low bits. All in vectors, where
+    // a cast to an integer has to check the range channel by channel.
+    const WHOLE: f32 = 8_388_608.0;
+    let v: [f32; 4] = std::array::from_fn(|i| color[i].clamp(0.0, 1.0) * max[i]);
+    let even = v.map(|v| v + WHOLE - WHOLE);
+    std::array::from_fn(|i| {
+        let half_up = if v[i] - even[i] >= 0.5 { 1.0 } else { 0.0 };
+        (even[i] + half_up + WHOLE).to_bits() & 0xFF
+    })
+}
+
 /// RGBA to a colour surface pixel's bytes.
 fn encode_color(px: &mut [u8], format: u32, color: [f32; 4]) {
-    let q = |v: f32, max: f32| (v.clamp(0.0, 1.0) * max).round() as u32;
-    let [r, g, b, a] = color;
     if px.len() == 4 {
-        let v = q(a, 255.0) << 24 | q(r, 255.0) << 16 | q(g, 255.0) << 8 | q(b, 255.0);
-        px.copy_from_slice(&v.to_le_bytes());
+        let [r, g, b, a] = quantize(color, [255.0; 4]);
+        px.copy_from_slice(&(a << 24 | r << 16 | g << 8 | b).to_le_bytes());
     } else if format & 0xF == 3 {
-        let v = q(r, 31.0) << 11 | q(g, 63.0) << 5 | q(b, 31.0);
-        px.copy_from_slice(&(v as u16).to_le_bytes());
+        let [r, g, b, _] = quantize(color, [31.0, 63.0, 31.0, 1.0]);
+        px.copy_from_slice(&((r << 11 | g << 5 | b) as u16).to_le_bytes());
     } else {
-        let v = q(r, 31.0) << 10 | q(g, 31.0) << 5 | q(b, 31.0);
-        px.copy_from_slice(&(v as u16).to_le_bytes());
+        let [r, g, b, _] = quantize(color, [31.0, 31.0, 31.0, 1.0]);
+        px.copy_from_slice(&((r << 10 | g << 5 | b) as u16).to_le_bytes());
     }
 }
 
@@ -1864,12 +2313,12 @@ impl Band {
             if st & 1 != 0
                 && let Some(dst) = px.color(x, y)
             {
-                dst.copy_from_slice(&self.color[i * self.cbpp..(i + 1) * self.cbpp]);
+                copy_pixel(dst, &self.color[i * self.cbpp..(i + 1) * self.cbpp]);
             }
             if st & 4 != 0
                 && let Some(dst) = px.zeta(x, y)
             {
-                dst.copy_from_slice(&self.zeta[i * self.zbpp..(i + 1) * self.zbpp]);
+                copy_pixel(dst, &self.zeta[i * self.zbpp..(i + 1) * self.zbpp]);
             }
         }
     }
@@ -1882,6 +2331,15 @@ struct BandPixels<'a> {
     s: &'a Surface,
 }
 
+/// Copies a pixel (2 or 4 bytes) without a call to `memcpy`.
+fn copy_pixel(to: &mut [u8], from: &[u8]) {
+    match (to, from) {
+        ([a, b, c, d], &[p, q, r, s]) => [*a, *b, *c, *d] = [p, q, r, s],
+        ([a, b], &[p, q]) => [*a, *b] = [p, q],
+        _ => {}
+    }
+}
+
 impl Pixels for BandPixels<'_> {
     fn color(&mut self, x: i32, y: i32) -> Option<&mut [u8]> {
         let b = &mut *self.band;
@@ -1890,7 +2348,7 @@ impl Pixels for BandPixels<'_> {
             let loaded = self.s.color_at(x, y).and_then(|(at, n)| self.ram.get(at..at + n));
             b.state[i] |= match loaded {
                 Some(src) => {
-                    b.color[i * b.cbpp..(i + 1) * b.cbpp].copy_from_slice(src);
+                    copy_pixel(&mut b.color[i * b.cbpp..(i + 1) * b.cbpp], src);
                     1
                 }
                 None => 2,
@@ -1909,7 +2367,7 @@ impl Pixels for BandPixels<'_> {
             let loaded = self.s.zeta_at(x, y).and_then(|(at, n)| self.ram.get(at..at + n));
             b.state[i] |= match loaded {
                 Some(src) => {
-                    b.zeta[i * b.zbpp..(i + 1) * b.zbpp].copy_from_slice(src);
+                    copy_pixel(&mut b.zeta[i * b.zbpp..(i + 1) * b.zbpp], src);
                     4
                 }
                 None => 8,
@@ -1921,11 +2379,11 @@ impl Pixels for BandPixels<'_> {
 
 /// What committing a fragment did.
 enum Commit {
-    /// A test rejected it (its stencil may have changed).
+    /// A test rejected it (its stencil may have changed), or a texture
+    /// stage dropped it.
     Rejected,
-    /// It was written: the colour before, the combiners' output, the
-    /// colour after.
-    Written { before: [f32; 4], src: [f32; 4], after: [f32; 4] },
+    /// It was written: the colour before, and the combiners' output.
+    Written { before: [f32; 4], src: [f32; 4] },
 }
 
 /// Runs a shaded fragment through the stencil and depth tests, blending and
@@ -1938,6 +2396,9 @@ fn commit_to<P: Pixels>(
     y: i32,
     format: u32,
 ) -> Commit {
+    if shaded.killed {
+        return Commit::Rejected;
+    }
     let (z, zeta) = (shaded.z, shaded.zeta);
     // Hidden fragments test with any colour: only the stencil may change.
     let color = shaded.lit.as_ref().map_or([0.0, 0.0, 0.0, 1.0], |l| l.color);
@@ -1949,14 +2410,14 @@ fn commit_to<P: Pixels>(
     }
     let (Some(src), Some(_)) = (out.color, &shaded.lit) else { return Commit::Rejected };
     let Some(b) = px.color(x, y) else {
-        return Commit::Written { before: [0.0; 4], src, after: [0.0; 4] };
+        return Commit::Written { before: [0.0; 4], src };
     };
     let dst = decode_color(b, format);
     let blended = fragment.blend(src, dst);
     let writes = fragment.writes();
     let color = std::array::from_fn(|i| if writes[i] { blended[i] } else { dst[i] });
     encode_color(b, format, color);
-    Commit::Written { before: dst, src, after: decode_color(b, format) }
+    Commit::Written { before: dst, src }
 }
 
 /// A triangle set up for rasterizing: its vertices (oriented so the edge
@@ -2026,12 +2487,19 @@ impl Tri {
 
     /// Screen-space and perspective-correct weights at a point.
     fn weights(&self, px: f32, py: f32) -> ([f32; 3], [f32; 3]) {
+        self.weigh(self.edges(px, py))
+    }
+
+    /// The edge functions at a point, each opposite its vertex.
+    fn edges(&self, px: f32, py: f32) -> [f32; 3] {
         let [a, b, c] = &self.v;
-        let l = [
-            Self::edge(b, c, px, py) / self.area,
-            Self::edge(c, a, px, py) / self.area,
-            Self::edge(a, b, px, py) / self.area,
-        ];
+        [Self::edge(b, c, px, py), Self::edge(c, a, px, py), Self::edge(a, b, px, py)]
+    }
+
+    /// The weights the edge functions `e` give (see [`Self::weights`]).
+    fn weigh(&self, e: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+        let [a, b, c] = &self.v;
+        let l = e.map(|e| e / self.area);
         let q = l[0] * a.w_inv + l[1] * b.w_inv + l[2] * c.w_inv;
         let p =
             if q != 0.0 { [l[0] * a.w_inv / q, l[1] * b.w_inv / q, l[2] * c.w_inv / q] } else { l };
@@ -2073,39 +2541,40 @@ impl Tri {
         let [a, b, c] = &self.v;
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
         let top_left = |p: &Vertex, q: &Vertex| (p.y == q.y && q.x < p.x) || q.y < p.y;
-        let inside = |p: &Vertex, q: &Vertex| {
-            let w = Self::edge(p, q, px, py);
-            w > 0.0 || (w == 0.0 && top_left(p, q))
-        };
-        if !(inside(b, c) && inside(c, a) && inside(a, b)) {
+        let e = self.edges(px, py);
+        let inside = |w: f32, p: &Vertex, q: &Vertex| w > 0.0 || (w == 0.0 && top_left(p, q));
+        if !(inside(e[0], b, c) && inside(e[1], c, a) && inside(e[2], a, b)) {
             return None;
         }
-        let (l, p) = self.weights(px, py);
+        let (l, p) = self.weigh(e);
         Some((a.z * l[0] + b.z * l[1] + c.z * l[2], p))
     }
 
     /// The fragment's values at perspective-correct weights `p`.
-    fn frag(&self, depth: f32, p: [f32; 3]) -> Frag {
+    fn frag(&self, depth: f32, p: [f32; 3], needs: &Needs) -> Frag {
         let [a, b, c] = &self.v;
-        Frag { z: depth, ..blend3([a, b, c], p) }
+        Frag { z: depth, ..blend3([a, b, c], p, needs) }
     }
 
     /// The level of detail per texture unit at pixel (x, y), from the
     /// coordinates one pixel across and one down.
     fn lod(&self, shader: &Shader<'_>, x: i32, y: i32, f: &Frag) -> [f32; UNITS] {
+        if !shader.needs.lod.contains(&true) {
+            return [0.0; UNITS];
+        }
         let [a, b, c] = &self.v;
         let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-        let (_, px1) = self.weights(px + 1.0, py);
-        let (_, py1) = self.weights(px, py + 1.0);
-        let (fx, fy) = (blend3([a, b, c], px1), blend3([a, b, c], py1));
+        let (_, across) = self.weights(px + 1.0, py);
+        let (_, down) = self.weights(px, py + 1.0);
         std::array::from_fn(|u| {
-            if !shader.samples(u) {
+            if !shader.needs.lod[u] {
                 return 0.0;
             }
-            let (w, h) = shader.units[u].scale();
-            let d =
-                |g: &Frag| ((g.tex[u][0] - f.tex[u][0]) * w).hypot((g.tex[u][1] - f.tex[u][1]) * h);
-            d(&fx).max(d(&fy)).max(1e-12).log2()
+            let at = |p: [f32; 3]| mix4(&a.tex[u], &b.tex[u], &c.tex[u], p);
+            let (unit, mode) = (&shader.units[u], shader.stage_mode(u));
+            let projects = matches!(mode, mode::PROJECT2D | mode::PROJECT3D);
+            let cube = mode == mode::CUBEMAP || projects && unit.cube();
+            unit.lod(f.tex[u], at(across), at(down), projects, cube)
         })
     }
 }
@@ -2179,6 +2648,24 @@ fn pack_attributes(raw: &[[[f32; 4]; attr::COUNT]]) -> (Vec<f32>, u16) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn colours_and_depths_round_as_the_library_does() {
+        for i in 0..=200_000u32 {
+            let c = i as f32 / 200_000.0;
+            for max in [1.0f32, 31.0, 63.0, 255.0] {
+                // On the value, and on the halves between two steps.
+                for c in [c, ((c * max).floor() + 0.5) / max] {
+                    let want = (c.clamp(0.0, 1.0) * max).round() as u32;
+                    assert_eq!(super::quantize([c; 4], [max; 4]), [want; 4], "{c} x {max}");
+                }
+            }
+            let z = c * 16_777_215.0;
+            assert_eq!(super::round_u32(z), z.round() as u32);
+        }
+        assert_eq!(super::quantize([-1.0, 2.0, f32::NAN, 0.0], [255.0; 4]), [0, 255, 0, 0]);
+        assert_eq!(super::round_u32(0.499_999_97), 0);
+    }
+
     #[test]
     fn attributes_are_packed_by_what_varies() {
         use super::{attr, pack_attributes};

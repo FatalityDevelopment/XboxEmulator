@@ -322,7 +322,8 @@ fn stencil_op(o: u32, s: u32) -> u32 {
 // Whether the fragment fails the stencil or depth test before shading;
 // 2 when that cannot be decided early (see `Fragment::fails_early`).
 fn fails_early(z: u32, has_zeta: bool, zeta: vec2<u32>) -> u32 {
-    if alpha_test() && stencil_test() {
+    if stencil_test() && (alpha_test()
+        || stage_kills(0u) || stage_kills(1u) || stage_kills(2u) || stage_kills(3u)) {
         return 2u;
     }
     if !has_zeta {
@@ -519,34 +520,26 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             f.lod = vec4<f32>(0.0);
             for (var u = 0u; u < 4u; u++) {
-                let sampled = samples(u);
-                if !sampled && stage_mode(u) != PASSTHRU {
+                // DOT_RFLCT_DIFF on stage 2 also takes stage 3's dot.
+                if stage_mode(u) == 0u && !(u == 3u && stage_mode(2u) == DOT_RFLCT_DIFF) {
                     continue;
                 }
                 let k = P_TEX + 4u * u;
                 f.tex[u] = on4(t, k, dx, dy) * inv;
-                if sampled {
+                if samples(u) {
                     // The level of detail, from the coordinates a pixel
                     // across and a pixel down.
                     let right = on4(t, k, dx + 1.0, dy) * over(on(qp, dx + 1.0, dy));
                     let below = on4(t, k, dx, dy + 1.0) * over(on(qp, dx, dy + 1.0));
-                    let sc = u_scale(u);
-                    let lx = length(vec2<f32>((right.x - f.tex[u].x) * sc.x,
-                        (right.y - f.tex[u].y) * sc.y));
-                    let ly = length(vec2<f32>((below.x - f.tex[u].x) * sc.x,
-                        (below.y - f.tex[u].y) * sc.y));
-                    f.lod[u] = log2(max(max(lx, ly), 1e-12));
+                    f.lod[u] = unit_lod(u, f.tex[u], right, below);
                 }
             }
-            var textures: array<vec4<f32>, 4>;
-            for (var u = 0u; u < 4u; u++) {
-                if stage_mode(u) == PASSTHRU {
-                    textures[u] = clamp(f.tex[u], vec4<f32>(0.0), vec4<f32>(1.0));
-                } else if samples(u) {
-                    textures[u] = sample_unit(u, f);
-                } else {
-                    textures[u] = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-                }
+            start_stages();
+            for (var u = 0u; u < 4u && !killed; u++) {
+                texture_stage(u, f);
+            }
+            if killed {
+                continue;
             }
             var fog = 1.0;
             if fog_on {
@@ -554,10 +547,10 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             color = f.color;
             if programmed() {
-                color = combine(color, f.specular, textures, fog);
+                color = combine(color, f.specular, stage_color, fog);
             } else {
                 if samples(0u) {
-                    color = color * textures[0];
+                    color = color * stage_color[0];
                 }
                 let fog_color = argb(fog_word());
                 color = vec4<f32>(fog_color.rgb + (color.rgb - fog_color.rgb) * fog, color.a);
