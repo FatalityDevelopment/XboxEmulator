@@ -828,23 +828,43 @@ fn trilinear_blends_two_levels() {
     assert!((100..=155).contains(&g) && (100..=155).contains(&b), "{p:#010x}");
 }
 
-#[test]
-fn linear_fog_mixes_in_the_fog_colour() {
+/// The blue of a black quad at fog distance 0.5 under white fog: how much
+/// fog there is, out of 255.
+fn fog(mode: u32, params: [f32; 2]) -> u32 {
     let mut w = vec![
-        header(0, 0x029C, 1),
-        0x2601, // linear
+        header(0, 0x029C, 2),
+        mode,
+        6, // the distance is the fog coordinate
         header(0, 0x02A4, 2),
         1,           // enable
         0xFFFF_FFFF, // fog colour: white
         header(0, 0x09C0, 2),
-        f(0.0),
-        f(1.0), // factor = the fog coordinate
+        f(params[0]),
+        f(params[1]),
+        header(0, 0x1A50, 4),
+        f(0.5),
+        0,
+        0,
+        f(1.0),
     ];
-    // Fog coordinate 0.25 (attribute 5), then a black quad.
-    w.extend([header(0, 0x1A50, 4), f(0.25), 0, 0, f(1.0)]);
     w.extend(quad_plain(0xFF00_0000));
-    let p = pixel(&draw(&w), 3, 3) & 0xFF;
-    assert!((0xBE..=0xC0).contains(&p), "{p:#x}: 25% black over white fog");
+    pixel(&draw(&w), 3, 3) & 0xFF
+}
+
+#[test]
+fn fog_follows_the_distance() {
+    // Linear from 0.25 to 1.25, with the parameters a driver computes:
+    // three quarters of the colour left.
+    let p1 = -1.0 / (1.25 - 0.25);
+    assert!(fog(0x2601, [1.0 - 1.25 * p1, p1]).abs_diff(64) <= 1);
+    // Before the start: none; past the end: only fog.
+    assert_eq!(fog(0x2601, [1.0 + 2.0 / (2.0 - 0.6), -1.0 / (2.0 - 0.6)]), 0);
+    assert_eq!(fog(0x2601, [1.0 + 0.4 / 0.3, -1.0 / 0.3]), 255);
+    // Exponential, density 2: e^-1 left; squared, density 3: e^-2.25.
+    let ln256 = 256.0f32.ln();
+    let left = |x: f32| (255.0 * (1.0 - x.exp())).round() as u32;
+    assert!(fog(0x800, [1.5, -2.0 / (2.0 * ln256)]).abs_diff(left(-1.0)) <= 1);
+    assert!(fog(0x801, [1.5, -3.0 / (2.0 * ln256.sqrt())]).abs_diff(left(-2.25)) <= 1);
 }
 
 #[test]
