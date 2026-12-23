@@ -8,18 +8,25 @@
 //! objects). Writing an attribute-0 (position) value that completes a
 //! vertex emits it with the current values of the other attributes.
 //!
-//! Transform: in fixed-function mode the position is multiplied by the
-//! composite matrix (16 floats, row-major, column vector on the right;
-//! check the layout against xemu) and divided by w, giving screen
-//! coordinates. In program mode the vertex program ([`crate::vsh`]) runs
+//! Transform: in fixed-function mode [`crate::fixed`] lights the vertex,
+//! generates its coordinates and multiplies its position by the composite
+//! matrix (16 floats, row-major, column vector on the right), dividing by w
+//! and adding the viewport offset, which gives screen coordinates. In program mode the vertex program ([`crate::vsh`]) runs
 //! on the attributes; its oPos is already in screen space (XDK programs
 //! end with their own viewport transform) and its w only weights
 //! perspective correction; oD0 and oT0–oT3 give the colour and texture
-//! coordinates.
+//! coordinates. Either way the screen position keeps four bits of
+//! fraction, the rest cut off, as the rasterizer's fixed point does.
+//!
+//! Anti-aliased surfaces (SET_SURFACE_FORMAT bits 15–12) have two or four
+//! samples a pixel, as a buffer twice as wide, or as wide and as high. They
+//! are drawn as such: every sample is shaded, and the game filters the
+//! buffer down when it copies it to the screen.
 //!
 //! Rasterization: triangles, points (squares of the point size, 0x043C in
-//! eighths) and one-pixel lines (strips and loops too), with face culling, edge functions and the top-left fill rule,
-//! pixel centres at +0.5. The diffuse colour is interpolated perspective
+//! eighths, or per vertex) and one-pixel lines (strips and loops too), with
+//! face culling, edge functions and the top-left fill rule, pixel centres
+//! at +0.5; [`crate::setup`] has flat shading and polygon offset. The diffuse colour is interpolated perspective
 //! correctly (through 1/w); depth linearly in screen space, in depth
 //! buffer units as the Xbox's D3D composite matrix produces them, clamped
 //! to the clip range. Fragments then go through [`crate::fragment`]: the
@@ -44,8 +51,10 @@
 //! envytools "NV20 3D"; the D3D8 vertex formats.
 
 use crate::combiner::{Combiners, Inputs};
+use crate::fixed::Fixed;
 use crate::fragment::Fragment;
 use crate::pfifo::DmaObject;
+use crate::setup::Setup;
 use crate::stages::{self, mode};
 use crate::texture::{UNITS, Unit};
 use crate::vsh::VertexProgram;
@@ -54,25 +63,30 @@ use std::cell::Cell;
 /// Attribute slots.
 pub(crate) mod attr {
     pub(crate) const POSITION: usize = 0;
+    pub(crate) const WEIGHT: usize = 1;
+    pub(crate) const NORMAL: usize = 2;
     pub(crate) const DIFFUSE: usize = 3;
     pub(crate) const SPECULAR: usize = 4;
     pub(crate) const FOG: usize = 5;
+    pub(crate) const POINT_SIZE: usize = 6;
+    pub(crate) const BACK_DIFFUSE: usize = 7;
+    pub(crate) const BACK_SPECULAR: usize = 8;
     pub(crate) const TEXTURE0: usize = 9;
     pub(crate) const COUNT: usize = 16;
 }
 
 /// Primitive types (SET_BEGIN_END).
-mod prim {
-    pub(super) const POINTS: u32 = 1;
-    pub(super) const LINES: u32 = 2;
-    pub(super) const LINE_LOOP: u32 = 3;
-    pub(super) const LINE_STRIP: u32 = 4;
-    pub(super) const TRIANGLES: u32 = 5;
-    pub(super) const TRIANGLE_STRIP: u32 = 6;
-    pub(super) const TRIANGLE_FAN: u32 = 7;
-    pub(super) const QUADS: u32 = 8;
-    pub(super) const QUAD_STRIP: u32 = 9;
-    pub(super) const POLYGON: u32 = 10;
+pub(crate) mod prim {
+    pub(crate) const POINTS: u32 = 1;
+    pub(crate) const LINES: u32 = 2;
+    pub(crate) const LINE_LOOP: u32 = 3;
+    pub(crate) const LINE_STRIP: u32 = 4;
+    pub(crate) const TRIANGLES: u32 = 5;
+    pub(crate) const TRIANGLE_STRIP: u32 = 6;
+    pub(crate) const TRIANGLE_FAN: u32 = 7;
+    pub(crate) const QUADS: u32 = 8;
+    pub(crate) const QUAD_STRIP: u32 = 9;
+    pub(crate) const POLYGON: u32 = 10;
 }
 
 /// The smallest w kept: triangles are cut where they cross it.
@@ -146,11 +160,23 @@ pub(crate) struct Vertex {
     pub(crate) color: [f32; 4],
     /// The secondary (specular) colour.
     pub(crate) specular: [f32; 4],
-    /// Texture coordinates (s, t) per unit.
     /// Texture coordinates (s, t, r, q) per unit.
     pub(crate) tex: [[f32; 4]; UNITS],
     /// The fog coordinate.
     pub(crate) fog: f32,
+}
+
+/// What few draws need of a vertex: its colours on a back face (two-sided
+/// lighting) and its size as a point.
+#[derive(Debug, Clone, Copy)]
+struct Extra {
+    back: [[f32; 4]; 2],
+    size: f32,
+}
+
+/// A screen coordinate as the rasterizer has it, in sixteenths of a pixel.
+fn subpixel(v: f32) -> f32 {
+    (v * 16.0).trunc() / 16.0
 }
 
 /// RAM a draw reads and RAM it may write: (address, length) ranges.
@@ -164,7 +190,7 @@ pub(crate) struct Surface {
     pub(crate) offset: u32,
     pub(crate) pitch: u32,
     pub(crate) format: u32,
-    /// Inclusive clip rectangle.
+    /// Inclusive clip rectangle, in samples.
     pub(crate) x0: i32,
     pub(crate) y0: i32,
     pub(crate) x1: i32,
@@ -182,6 +208,23 @@ pub(crate) struct Surface {
 }
 
 impl Surface {
+    /// Samples across and down a pixel, by the surface format's
+    /// anti-aliasing mode (bits 15–12).
+    pub(crate) fn samples(format: u32) -> (u32, u32) {
+        match (format >> 12) & 0xF {
+            1 => (2, 1),
+            2 => (2, 2),
+            _ => (1, 1),
+        }
+    }
+
+    /// Moves a vertex from pixels to samples.
+    fn place(&self, v: &mut Vertex) {
+        let (across, down) = Self::samples(self.format);
+        v.x *= across as f32;
+        v.y *= down as f32;
+    }
+
     /// The largest depth value of the zeta format.
     pub(crate) fn depth_max(&self) -> u32 {
         if self.z_format == 1 { 0xFFFF } else { 0xFF_FFFF }
@@ -353,10 +396,14 @@ pub(crate) struct Geometry {
     array_format: [u32; attr::COUNT],
     array_offset: [u32; attr::COUNT],
     pub(crate) dma_vertex: [DmaObject; 2],
+    /// Unused: keeps the place of what older versions saved in states (the
+    /// composite matrix is in the constants).
     composite: [f32; 16],
     program_mode: bool,
     primitive: u32,
     vertices: Vec<Vertex>,
+    /// The vertices' extras, for draws that need them.
+    extras: Vec<Extra>,
     inline: Vec<u32>,
     /// The current primitive's vertices untransformed, when the host
     /// renderer transforms them (`gpu`, decided at its start).
@@ -371,6 +418,8 @@ pub(crate) struct Geometry {
     pub(crate) fragment: Fragment,
     combiners: Combiners,
     program: VertexProgram,
+    fixed: Fixed,
+    setup: Setup,
     units: [Unit; UNITS],
     /// The texture context DMA objects A and B.
     pub(crate) dma_texture: [DmaObject; 2],
@@ -398,10 +447,6 @@ impl Default for Geometry {
     fn default() -> Self {
         let mut attrs = [[0.0, 0.0, 0.0, 1.0]; attr::COUNT];
         attrs[attr::DIFFUSE] = [1.0; 4];
-        let mut composite = [0.0; 16];
-        for i in 0..4 {
-            composite[i * 5] = 1.0;
-        }
         Self {
             stats: DrawStats::default(),
             counters: Counters::default(),
@@ -412,10 +457,11 @@ impl Default for Geometry {
             array_format: [0; attr::COUNT],
             array_offset: [0; attr::COUNT],
             dma_vertex: [DmaObject::default(); 2],
-            composite,
+            composite: [0.0; 16],
             program_mode: false,
             primitive: 0,
             vertices: Vec::new(),
+            extras: Vec::new(),
             inline: Vec::new(),
             raw: Vec::new(),
             gpu: false,
@@ -423,6 +469,8 @@ impl Default for Geometry {
             fragment: Fragment::default(),
             combiners: Combiners::default(),
             program: VertexProgram::default(),
+            fixed: Fixed::default(),
+            setup: Setup::default(),
             units: [Unit::default(); UNITS],
             dma_texture: [DmaObject::default(); 2],
             fog_enabled: false,
@@ -473,6 +521,11 @@ fn cmp_normal(v: u32) -> [f32; 4] {
     [field(0, 11), field(11, 11), field(22, 10), 1.0]
 }
 
+/// A signed short in the low half of `v`.
+fn short(v: u32) -> f32 {
+    f32::from(v as u16 as i16)
+}
+
 /// A D3D colour (0xAARRGGBB) to RGBA.
 fn d3d_color(v: u32) -> [f32; 4] {
     let [b, g, r, a] = unorm4(v);
@@ -506,6 +559,8 @@ impl Geometry {
             || self.program.method(method, v)
             || self.combiners.method(method, v)
             || self.stage_setup.method(method, v)
+            || self.fixed.method(method, v)
+            || self.setup.method(method, v)
         {
             return;
         }
@@ -525,7 +580,6 @@ impl Geometry {
             0x03A0 => self.front_face = v,
             0x0394 => self.clip_min = f,
             0x0398 => self.clip_max = Some(f),
-            0x0680..=0x06BC => self.composite[((method - 0x0680) / 4) as usize] = f,
             0x1500..=0x1508 => {
                 let c = ((method - 0x1500) / 4) as usize;
                 self.attrs[attr::POSITION][c] = f;
@@ -541,7 +595,7 @@ impl Geometry {
                     self.emit();
                 }
             }
-            0x156C => self.attrs[attr::DIFFUSE] = d3d_color(v),
+            0x1530..=0x16CC => self.immediate(method, v),
             0x1720..=0x175C => self.array_offset[((method - 0x1720) / 4) as usize] = v,
             0x1760..=0x179C => self.array_format[((method - 0x1760) / 4) as usize] = v,
             0x17FC => self.begin_end(v, ram, surface),
@@ -570,6 +624,22 @@ impl Geometry {
                     }
                 }
             }
+            0x1900..=0x193C => {
+                let a = ((method - 0x1900) / 4) as usize;
+                self.attrs[a] = [short(v), short(v >> 16), 0.0, 1.0];
+                if a == attr::POSITION {
+                    self.emit();
+                }
+            }
+            0x1980..=0x19FC => {
+                let (a, half) =
+                    (((method - 0x1980) / 8) as usize, ((method - 0x1980) / 4 % 2) as usize);
+                self.attrs[a][2 * half] = short(v);
+                self.attrs[a][2 * half + 1] = short(v >> 16);
+                if a == attr::POSITION && half == 1 {
+                    self.emit();
+                }
+            }
             0x1940..=0x197C => {
                 let a = ((method - 0x1940) / 4) as usize;
                 self.attrs[a] = unorm4(v);
@@ -590,6 +660,83 @@ impl Geometry {
         }
     }
 
+    /// The methods that set one attribute's current value, other than the
+    /// position's (0x1530–0x16CC).
+    fn immediate(&mut self, method: u32, v: u32) {
+        /// How the words of a method group give an attribute.
+        #[derive(Clone, Copy)]
+        enum Kind {
+            /// This many floats; the components after them 0, 0, 1.
+            Floats(usize),
+            /// Two or four signed shorts, whole or as −1 to 1.
+            Shorts(usize),
+            Normalized,
+            /// Bytes, 0 to 1, red lowest.
+            Bytes,
+            /// The same float in every component.
+            All,
+        }
+        use Kind::{All, Bytes, Floats, Normalized, Shorts};
+        // A texture unit's four groups from its first method on.
+        let texture = |unit: usize, base: u32| match method - base {
+            0x00..=0x04 => (base, attr::TEXTURE0 + unit, Floats(2)),
+            0x08 => (base + 0x08, attr::TEXTURE0 + unit, Shorts(2)),
+            _ => (base, attr::TEXTURE0 + unit, Floats(4)),
+        };
+        let (base, a, kind) = match method {
+            0x1530..=0x1538 => (0x1530, attr::NORMAL, Floats(3)),
+            0x1540..=0x1544 => (0x1540, attr::NORMAL, Normalized),
+            0x1550..=0x155C => (0x1550, attr::DIFFUSE, Floats(4)),
+            0x1560..=0x1568 => (0x1560, attr::DIFFUSE, Floats(3)),
+            0x156C => (0x156C, attr::DIFFUSE, Bytes),
+            0x1570..=0x157C => (0x1570, attr::SPECULAR, Floats(4)),
+            0x1580..=0x1588 => (0x1580, attr::SPECULAR, Floats(3)),
+            0x158C => (0x158C, attr::SPECULAR, Bytes),
+            0x1590..=0x1598 => texture(0, 0x1590),
+            0x15A0..=0x15AC => (0x15A0, attr::TEXTURE0, Floats(4)),
+            0x15B0..=0x15B4 => (0x15B0, attr::TEXTURE0, Shorts(4)),
+            0x15B8..=0x15C0 => texture(1, 0x15B8),
+            0x15C8..=0x15D4 => (0x15C8, attr::TEXTURE0 + 1, Floats(4)),
+            0x15D8..=0x15DC => (0x15D8, attr::TEXTURE0 + 1, Shorts(4)),
+            0x15E0..=0x15E8 => texture(2, 0x15E0),
+            0x15F0..=0x15FC => (0x15F0, attr::TEXTURE0 + 2, Floats(4)),
+            0x1600..=0x1604 => (0x1600, attr::TEXTURE0 + 2, Shorts(4)),
+            0x1608..=0x1610 => texture(3, 0x1608),
+            0x1620..=0x162C => (0x1620, attr::TEXTURE0 + 3, Floats(4)),
+            0x1630..=0x1634 => (0x1630, attr::TEXTURE0 + 3, Shorts(4)),
+            0x1698 => (0x1698, attr::FOG, All),
+            0x169C => (0x169C, attr::WEIGHT, Floats(1)),
+            0x16A0..=0x16A4 => (0x16A0, attr::WEIGHT, Floats(2)),
+            0x16B0..=0x16B8 => (0x16B0, attr::WEIGHT, Floats(3)),
+            0x16C0..=0x16CC => (0x16C0, attr::WEIGHT, Floats(4)),
+            _ => return,
+        };
+        let i = ((method - base) / 4) as usize;
+        let value = &mut self.attrs[a];
+        match kind {
+            Floats(n) => {
+                value[i] = f32::from_bits(v);
+                value[n..].copy_from_slice(&[0.0, 0.0, 0.0, 1.0][n..]);
+            }
+            Shorts(n) => {
+                value[2 * i] = short(v);
+                value[2 * i + 1] = short(v >> 16);
+                value[n..].copy_from_slice(&[0.0, 0.0, 0.0, 1.0][n..]);
+            }
+            Normalized => {
+                value[2 * i] = (short(v) / 32767.0).max(-1.0);
+                value[2 * i + 1] = (short(v >> 16) / 32767.0).max(-1.0);
+            }
+            Bytes => *value = unorm4(v),
+            All => *value = [f32::from_bits(v); 4],
+        }
+    }
+
+    /// Whether this primitive's vertices need their [`Extra`].
+    fn wants_extras(&self) -> bool {
+        self.fixed.two_sided() || self.primitive == prim::POINTS && self.fixed.sizes_points()
+    }
+
     /// The current attributes as a transformed vertex.
     fn emit(&mut self) {
         self.stats.vertices += 1;
@@ -599,7 +746,10 @@ impl Geometry {
             return;
         }
         let attrs = self.attrs;
-        let vertex = self.transform(&attrs);
+        let (vertex, extra) = self.transform(&attrs);
+        if self.wants_extras() {
+            self.extras.push(extra);
+        }
         if self.stats.last_vertices.len() == LAST_VERTICES {
             self.stats.last_vertices.remove(0);
         }
@@ -612,38 +762,44 @@ impl Geometry {
     }
 
     /// A vertex's attributes, transformed: by the vertex program, or the
-    /// fixed-function composite matrix.
-    fn transform(&mut self, attrs: &[[f32; 4]; attr::COUNT]) -> Vertex {
+    /// fixed-function pipeline.
+    fn transform(&mut self, attrs: &[[f32; 4]; attr::COUNT]) -> (Vertex, Extra) {
         if self.program_mode {
             let out = self.program.run(attrs);
             let p = out[attr::POSITION];
             let w_inv = if p[3] == 0.0 { 1.0 } else { 1.0 / p[3] };
-            Vertex {
-                x: p[0],
-                y: p[1],
+            let [color, specular] = self.fixed.finish([out[attr::DIFFUSE], out[attr::SPECULAR]]);
+            let vertex = Vertex {
+                x: subpixel(p[0]),
+                y: subpixel(p[1]),
                 z: p[2],
                 w_inv,
-                color: out[attr::DIFFUSE],
-                specular: out[attr::SPECULAR],
+                color,
+                specular,
                 fog: out[attr::FOG][0],
                 tex: std::array::from_fn(|u| out[attr::TEXTURE0 + u]),
-            }
+            };
+            let back = [out[attr::BACK_DIFFUSE], out[attr::BACK_SPECULAR]];
+            let size = Some(out[attr::POINT_SIZE][0]);
+            let size = self.fixed.point_size(self.point_size, size, attrs, &[]);
+            (vertex, Extra { back: self.fixed.finish(back), size })
         } else {
-            let p = attrs[attr::POSITION];
-            let m = &self.composite;
-            let row = |r: usize| (0..4).map(|c| m[r * 4 + c] * p[c]).sum::<f32>();
-            let w = row(3);
-            let w = if w == 0.0 { 1.0 } else { w };
-            Vertex {
-                x: row(0) / w,
-                y: row(1) / w,
-                z: row(2) / w,
+            let constants = self.program.constants();
+            let out = self.fixed.run(attrs, constants, self.fog_enabled);
+            let [x, y, z, w] = out.position;
+            let [[color, specular], back] = out.colors;
+            let vertex = Vertex {
+                x: subpixel(x),
+                y: subpixel(y),
+                z,
                 w_inv: 1.0 / w,
-                color: attrs[attr::DIFFUSE],
-                specular: attrs[attr::SPECULAR],
-                fog: attrs[attr::FOG][0],
-                tex: std::array::from_fn(|u| attrs[attr::TEXTURE0 + u]),
-            }
+                color,
+                specular,
+                fog: out.fog,
+                tex: out.tex,
+            };
+            let size = self.fixed.point_size(self.point_size, None, attrs, constants);
+            (vertex, Extra { back, size })
         }
     }
 
@@ -655,6 +811,12 @@ impl Geometry {
         matches!(primitive, prim::TRIANGLES..=prim::POLYGON)
             && self.watch.is_none()
             && self.raster.0.as_ref().is_some_and(|r| r.takes_transforms())
+            // Two-sided colours, flat ones and polygon offset are worked out
+            // here, and so is most of the fixed-function pipeline.
+            && !self.fixed.two_sided()
+            && !self.setup.flat()
+            && !self.setup.offsets()
+            && (self.program_mode || self.fixed.plain(self.fog_enabled))
             && !(self.program_mode && self.program.writes_constants())
     }
 
@@ -702,7 +864,7 @@ impl Geometry {
             u32::from(self.cull),
             self.cull_face,
             self.front_face,
-            u32::from(self.program_mode),
+            u32::from(self.program_mode) | self.fixed.secondary() << 1,
         ]);
         let (reads, writes) = self.touches((s.x0, s.x1, s.y0, s.y1), s, ram);
         let (attributes, varying) = pack_attributes(raw);
@@ -885,6 +1047,12 @@ impl Geometry {
         for method in stages::Setup::METHODS {
             if let Some(&v) = state.get(method as usize / 4) {
                 self.stage_setup.method(method, v);
+            }
+        }
+        let fixed = Fixed::METHODS.into_iter().flat_map(|r| r.step_by(4));
+        for method in fixed.chain(Setup::METHODS) {
+            if let Some(&v) = state.get(method as usize / 4) {
+                let _ = self.fixed.method(method, v) || self.setup.method(method, v);
             }
         }
         for (u, unit) in self.units.iter_mut().enumerate() {
@@ -1071,6 +1239,7 @@ impl Geometry {
             *self.stats.targets.entry(target).or_insert(0) += 1;
             self.primitive = v;
             self.vertices.clear();
+            self.extras.clear();
             self.inline.clear();
             self.raw.clear();
             self.gpu = self.gpu_transforms(v);
@@ -1110,7 +1279,7 @@ impl Geometry {
                 if !done {
                     // Refused: transformed and drawn here after all.
                     let tris = triangle_indices(self.primitive, raw.len());
-                    let vs: Vec<Vertex> = raw.iter().map(|a| self.transform(a)).collect();
+                    let vs: Vec<Vertex> = raw.iter().map(|a| self.transform(a).0).collect();
                     let mut raster = self.raster.0.take();
                     self.triangles(&vs, &tris, ram, surface, raster.as_deref_mut());
                     self.raster.0 = raster;
@@ -1132,8 +1301,9 @@ impl Geometry {
         }
         match self.primitive {
             prim::POINTS => {
-                for v in &vs {
-                    self.point(v, ram, surface);
+                for (i, v) in vs.iter().enumerate() {
+                    let size = self.extras.get(i).map_or(self.point_size, |e| e.size);
+                    self.point(v, size, ram, surface);
                 }
             }
             prim::LINES | prim::LINE_STRIP | prim::LINE_LOOP => {
@@ -1146,7 +1316,14 @@ impl Geometry {
                     segments.push((n - 1, 0));
                 }
                 for (a, b) in segments {
-                    self.line(&vs[a], &vs[b], ram, surface);
+                    let (mut p, mut q) = (vs[a], vs[b]);
+                    if self.setup.flat() {
+                        let from = &vs[self.setup.line_provoking((a, b))];
+                        for v in [&mut p, &mut q] {
+                            (v.color, v.specular) = (from.color, from.specular);
+                        }
+                    }
+                    self.line(&p, &q, ram, surface);
                 }
             }
             _ => {
@@ -1199,8 +1376,8 @@ fn for_each_triangle(primitive: u32, n: usize, mut f: impl FnMut([usize; 3])) {
         prim::QUAD_STRIP => {
             for q in 0..n.saturating_sub(2) / 2 {
                 let b = 2 * q;
-                f([b, b + 1, b + 3]);
-                f([b, b + 3, b + 2]);
+                f([b, b + 1, b + 2]);
+                f([b + 2, b + 1, b + 3]);
             }
         }
         _ => {}
@@ -1528,6 +1705,12 @@ fn blend3([a, b, c]: [&Vertex; 3], w: [f32; 3], needs: &Needs) -> Frag {
 }
 
 impl Geometry {
+    /// Whether a triangle of (twice the signed) `area` shows its front. A
+    /// positive area is clockwise on a y-down screen.
+    fn faces_front(&self, area: f32) -> bool {
+        (area > 0.0) == (self.front_face == 0x900)
+    }
+
     /// Sets a triangle up for rasterizing — `None` when it is degenerate,
     /// culled or off the surface (counted).
     fn setup(&self, a: &Vertex, b: &Vertex, c: &Vertex, s: &Surface) -> Option<Tri> {
@@ -1538,9 +1721,7 @@ impl Geometry {
             return None;
         }
         if self.cull {
-            // A positive area is clockwise on a y-down screen.
-            let clockwise = area > 0.0;
-            let front = clockwise == (self.front_face == 0x900);
+            let front = self.faces_front(area);
             let culled = match self.cull_face {
                 0x404 => front,
                 0x408 => true,
@@ -1582,15 +1763,64 @@ impl Geometry {
     ) {
         let mut clipped = Vec::new();
         let mut set: Vec<Tri> = Vec::with_capacity(tris.len());
+        let two_sided = self.fixed.two_sided();
+        // Most draws have none of these: their vertices go in as they are.
+        let special = two_sided
+            || self.setup.flat()
+            || self.setup.offsets()
+            || Surface::samples(s.format) != (1, 1);
         for &[a, b, c] in tris {
-            let t = [vs[a], vs[b], vs[c]];
-            if t.iter().all(in_front) {
-                set.extend(self.setup(&t[0], &t[1], &t[2], s));
+            let mut t = [vs[a], vs[b], vs[c]];
+            let whole = t.iter().all(in_front);
+            if !special {
+                if whole {
+                    set.extend(self.setup(&t[0], &t[1], &t[2], s));
+                    continue;
+                }
+                clip_near(t, &mut clipped);
+                for [p, q, r] in clipped.drain(..) {
+                    set.extend(self.setup(&p, &q, &r, s));
+                }
                 continue;
             }
-            clip_near(t, &mut clipped);
-            for [p, q, r] in clipped.drain(..) {
-                set.extend(self.setup(&p, &q, &r, s));
+            // Each side's own triangles, and of those the ones that show it.
+            for back in [false, true] {
+                if back && !two_sided {
+                    break;
+                }
+                let from = |i: usize| {
+                    if self.setup.flat() {
+                        self.setup.provoking(self.primitive, [a, b, c])
+                    } else {
+                        i
+                    }
+                };
+                for (v, i) in t.iter_mut().zip([a, b, c]) {
+                    let i = from(i);
+                    (v.color, v.specular) = match self.extras.get(i) {
+                        Some(extra) if back => (extra.back[0], extra.back[1]),
+                        _ => (vs[i].color, vs[i].specular),
+                    };
+                }
+                if whole {
+                    clipped.push(t);
+                } else {
+                    clip_near(t, &mut clipped);
+                }
+                for mut p in clipped.drain(..) {
+                    let [a, b, c] = &p;
+                    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                    if two_sided && self.faces_front(area) == back {
+                        continue;
+                    }
+                    let deeper =
+                        if self.setup.offsets() { self.setup.depth_offset(&p) } else { 0.0 };
+                    for v in &mut p {
+                        v.z += deeper;
+                        s.place(v);
+                    }
+                    set.extend(self.setup(&p[0], &p[1], &p[2], s));
+                }
             }
         }
         let pixels: usize = set.iter().map(Tri::pixels).sum();
@@ -1876,16 +2106,25 @@ impl Geometry {
         (reads, writes)
     }
 
-    /// Draws a point as a square of the point size around its vertex.
-    fn point(&self, v: &Vertex, ram: &mut [u8], s: &Surface) {
+    /// Draws a point as a square of `size` pixels around its vertex; a point
+    /// sprite's has coordinates from 0 to 1 on texture unit 3.
+    fn point(&self, v: &Vertex, size: f32, ram: &mut [u8], s: &Surface) {
         let shader = self.shader();
-        let half = self.point_size / 2.0;
-        let (x0, x1) = ((v.x - half).round() as i32, (v.x + half).round() as i32 - 1);
-        let (y0, y1) = ((v.y - half).round() as i32, (v.y + half).round() as i32 - 1);
-        let mut f = blend3([v, v, v], [1.0, 0.0, 0.0], &shader.needs);
+        let mut v = *v;
+        s.place(&mut v);
+        let (across, down) = Surface::samples(s.format);
+        let (w, h) = (size * across as f32, size * down as f32);
+        let (left, top) = (v.x - w / 2.0, v.y - h / 2.0);
+        let (x0, x1) = (left.round() as i32, (left + w).round() as i32 - 1);
+        let (y0, y1) = (top.round() as i32, (top + h).round() as i32 - 1);
+        let mut f = blend3([&v, &v, &v], [1.0, 0.0, 0.0], &shader.needs);
         f.z = v.z;
         for y in y0.max(s.y0)..=y1.min(s.y1) {
             for x in x0.max(s.x0)..=x1.min(s.x1) {
+                if self.setup.sprites() {
+                    let (across, down) = ((x as f32 + 0.5 - left) / w, (y as f32 + 0.5 - top) / h);
+                    f.tex[UNITS - 1] = [across, down, 1.0, 1.0];
+                }
                 self.shade(&shader, (x, y), &f, ram, s);
             }
         }
@@ -1897,10 +2136,14 @@ impl Geometry {
         let (dx, dy) = (b.x - a.x, b.y - a.y);
         let steps = dx.abs().max(dy.abs()).round() as i32;
         let shader = self.shader();
+        let (across, down) = Surface::samples(s.format);
+        let (across, down) = (across as i32, down as i32);
         for i in 0..steps {
             let t = (i as f32 + 0.5) / steps as f32;
             let (x, y) = ((a.x + dx * t).floor() as i32, (a.y + dy * t).floor() as i32);
-            if x < s.x0 || x > s.x1 || y < s.y0 || y > s.y1 {
+            if !(s.x0 / across..=s.x1 / across).contains(&x)
+                || !(s.y0 / down..=s.y1 / down).contains(&y)
+            {
                 continue;
             }
             // Perspective-correct weight along the line.
@@ -1908,7 +2151,12 @@ impl Geometry {
             let pt = if q != 0.0 { t * b.w_inv / q } else { t };
             let mut f = blend3([a, b, a], [1.0 - pt, pt, 0.0], &shader.needs);
             f.z = a.z + (b.z - a.z) * t;
-            self.shade(&shader, (x, y), &f, ram, s);
+            // All of the pixel's samples.
+            for y in (y * down).max(s.y0)..((y + 1) * down).min(s.y1 + 1) {
+                for x in (x * across).max(s.x0)..((x + 1) * across).min(s.x1 + 1) {
+                    self.shade(&shader, (x, y), &f, ram, s);
+                }
+            }
         }
     }
 }

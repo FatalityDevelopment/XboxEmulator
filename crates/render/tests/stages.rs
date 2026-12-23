@@ -1,4 +1,4 @@
-//! The texture shader stages and texture formats drawn by software, by the
+//! The vertex pipeline, the texture shader stages and texture formats drawn by software, by the
 //! compute shader and by the graphics pipeline: the same push buffer, the
 //! same picture but for rounding. Skipped where no Vulkan device is usable.
 
@@ -344,8 +344,137 @@ fn scenes() -> Vec<(String, Push)> {
     out
 }
 
+/// Scenes of what happens to vertices: the fixed-function pipeline, fog,
+/// anti-aliasing and primitive setup. Each undoes its setup.
+fn vertex_scenes() -> Vec<(String, Push)> {
+    let new = Push::default;
+    let f = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let mut out: Vec<(String, Push)> = Vec::new();
+    let mut add = |name: &str, p: Push| out.push((name.to_string(), p));
+    // A strip of slanted quads over a `width` × `height` surface, each
+    // vertex with its own colours, normal, fog coordinate and coordinates.
+    let shape = |mut p: Push, width: f32, height: f32| {
+        p = p.m(0x17FC, &[6]);
+        for i in 0..18u32 {
+            let (x, y) = ((i / 2) as f32 / 8.0, (i % 2) as f32);
+            let bend = (i as f32 * 0.7).sin();
+            p = p
+                .m(0x1530, &f(&[bend * 0.6, y * 0.4 - 0.2, 1.0]))
+                .m(0x1550, &f(&[x, 1.0 - x, y, 0.5 + x / 2.0]))
+                .m(0x1570, &f(&[y * 0.5, x * 0.5, 0.3, 1.0 - x]))
+                .m(0x1698, &f(&[x]))
+                .m(0x15A0, &f(&[x, y, 0.5, 1.0]))
+                .m(0x1500, &f(&[x * width + 0.3, y * height * 0.9 + bend * 4.0, 1000.0 * x]));
+        }
+        p.m(0x17FC, &[0])
+    };
+    let (w, h) = (WIDTH as f32, HEIGHT as f32);
+    let identity: Vec<u32> =
+        (0..64).map(|i| f32::from(u8::from(i % 16 % 5 == 0)).to_bits()).collect();
+    // The combiner shows primary + secondary, or mixes the fog in.
+    let plain = || new().m(0x1E70, &[0]).m(0x1E60, &[1]).m(0x0288, &[0x0420_0005, 0x1400]);
+    let foggy = || new().m(0x1E70, &[0]).m(0x1E60, &[1]).m(0x0288, &[0x1304_0300, 0x1400]);
+
+    add("colours", shape(plain(), w, h));
+    let p = shape(plain().m(0x03B8, &[1]), w, h);
+    add("secondary colour", p.m(0x03B8, &[0]));
+    let p = shape(plain().m(0x0A20, &f(&[0.53125, 3.53125])), w, h);
+    add("viewport offset", p.m(0x0A20, &[0, 0]));
+    // Lights: infinite, local and spot, with highlights.
+    let lights = plain()
+        .m(0x0480, &identity)
+        .m(0x0580, &identity)
+        .m(0x03A4, &[1])
+        .m(0x0A10, &f(&[0.1, 0.05, 0.1]))
+        .m(0x03B4, &f(&[1.0]))
+        .m(0x09E0, &f(&[-0.8, -4.0, 5.0]))
+        .m(0x1000, &f(&[0.0, 0.0, 0.1, 0.4, 0.3, 0.2, 0.5, 0.5, 0.5, 1e30, 0.0, 0.0, 1.0]))
+        .m(0x1034, &f(&[0.5, 0.0, 1.0]))
+        .m(0x108C, &f(&[0.0, 0.7, 0.0, 0.0, 0.5, 0.0, 2000.0]))
+        .m(0x10DC, &f(&[60.0, 60.0, 400.0, 1.0, 0.001, 0.0]))
+        .m(0x110C, &f(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 2000.0]))
+        .m(0x1140, &f(&[0.0, -0.5, 1.5]))
+        .m(0x114C, &f(&[0.0, 0.0, 1.5, -0.6]))
+        .m(0x115C, &f(&[200.0, 60.0, 900.0, 1.0, 0.0, 0.0]))
+        .m(0x0314, &[1])
+        .m(0x03B8, &[1])
+        .m(0x03BC, &[1 | 2 << 2 | 3 << 4]);
+    add("lit", shape(lights.clone(), w, h));
+    add("lit, apart", shape(lights.clone().m(0x0294, &[1]), w, h));
+    add("lit, coloured", shape(lights.clone().m(0x0298, &[0x54]), w, h).m(0x0298, &[0]));
+    let p = shape(
+        lights.clone().m(0x03A0, &[0x900]).m(0x17C4, &[1]).m(0x0C0C, &f(&[1.0, 0.2, 0.2])),
+        w,
+        h,
+    );
+    add("lit, two sides", p.m(0x03A0, &[0x901]).m(0x17C4, &[0]));
+    let p = shape(lights.m(0x037C, &[0x1D00]), w, h);
+    add("lit, flat", p.m(0x037C, &[0x1D01]).m(0x0314, &[0]).m(0x03B8, &[0]).m(0x0294, &[0]));
+    // Fog: every mode of the fog coordinate, then the distances.
+    for (mode, p0, p1) in [
+        (0x2601, 2.25, -1.25),
+        (0x800, 1.5, -0.3),
+        (0x801, 1.5, -0.5),
+        (0x802, 1.5, -0.3),
+        (0x803, 1.5, -0.5),
+        (0x804, 2.25, -1.25),
+    ] {
+        let p = foggy().m(0x029C, &[mode, 6, 1, 0xFF20_8040]).m(0x09C0, &f(&[p0, p1]));
+        add(&format!("fog {mode:#x}"), shape(p, w, h).m(0x02A4, &[0]));
+    }
+    for source in [0, 1, 2, 3] {
+        let scale = if source == 0 { -1.0 } else { -0.001 };
+        let p = foggy()
+            .m(0x029C, &[0x2601, source, 1, 0xFF20_8040])
+            .m(0x09C0, &f(&[2.0, scale]))
+            .m(0x09D0, &f(&[0.0, 0.0, 1.0, -300.0]));
+        add(&format!("fog from {source}"), shape(p, w, h).m(0x02A4, &[0]));
+    }
+    // Generated coordinates and a texture matrix.
+    let swizzled = 6 << 8 | 1 << 16 | 6 << 20 | 6 << 24;
+    for (name, modes) in [
+        ("linear", [0x2401, 0x2400, 0, 0]),
+        ("sphere", [0x2402, 0x2402, 0, 0]),
+        ("normal", [0x8511, 0x8511, 0x8511, 0]),
+    ] {
+        let mut matrix = identity[..16].to_vec();
+        matrix[1] = 0.25f32.to_bits();
+        let p = new()
+            .unit(0, swizzled, 0, 0x0202_0000)
+            .stages([1, 0, 0, 0], 0)
+            .m(0x03C0, &modes)
+            .m(0x0840, &f(&[0.01, 0.0, 0.0, 0.0, 0.0, 0.01, 0.0, 0.2]))
+            .m(0x06C0, &matrix)
+            .m(0x0420, &[1]);
+        add(&format!("generated, {name}"), shape(p, w, h).m(0x03C0, &[0; 4]).m(0x0420, &[0]));
+    }
+    // Two matrices, by the weight each vertex shares.
+    let mut moved = identity[..16].to_vec();
+    moved[3] = 40.0f32.to_bits();
+    let p = plain().m(0x04C0, &moved).m(0x0328, &[1]).m(0x169C, &f(&[0.25]));
+    add("skinned", shape(p, w, h).m(0x0328, &[0]));
+    // Nearer by its offset, over the same shape.
+    let depth = plain().m(0x030C, &[1]).m(0x0354, &[0x201]).m(0x035C, &[1]);
+    let under = shape(depth, w, h).m(0x0338, &[1]).m(0x0384, &f(&[1.0, -200.0]));
+    let p = shape(under.m(0x0288, &[0x0420_0000]), w, h);
+    add("polygon offset", p.m(0x0338, &[0]).m(0x030C, &[0]));
+    // Two and four samples a pixel.
+    for (mode, across, down) in [(1, 2, 1), (2, 2, 2)] {
+        let sizes = [(WIDTH / across) << 16, (HEIGHT / down) << 16, 0x28 | mode << 12];
+        let p = plain().m(0x0200, &sizes);
+        let p = shape(p, w / across as f32, h / down as f32);
+        add(&format!("{} samples", across * down), p.m(0x0200, &[WIDTH << 16, HEIGHT << 16, 0x28]));
+    }
+    out
+}
+
+/// The graphics-pipeline renderer, if the device has one.
+fn graphics() -> Option<VulkanRaster> {
+    VulkanRaster::new(None).ok().filter(VulkanRaster::is_graphics)
+}
+
 /// Draws every scene in software and with `raster` and compares.
-fn compare(kind: &str, raster: Option<VulkanRaster>) {
+fn compare(kind: &str, raster: Option<VulkanRaster>, scenes: Vec<(String, Push)>) {
     let Some(raster) = raster else {
         eprintln!("no {kind} renderer on this device: skipped");
         return;
@@ -354,7 +483,7 @@ fn compare(kind: &str, raster: Option<VulkanRaster>) {
     let (mut software, mut host) =
         (Console::new(None), Console::new(Some(Patient(raster, drawn.clone()))));
     let mut failed = Vec::new();
-    for (name, scene) in scenes() {
+    for (name, scene) in scenes {
         drawn.store(0, Ordering::Relaxed);
         let (want, got) = (software.draw(&scene), host.draw(&scene));
         let drawn = drawn.load(Ordering::Relaxed);
@@ -375,10 +504,20 @@ fn compare(kind: &str, raster: Option<VulkanRaster>) {
 
 #[test]
 fn the_compute_shader_draws_stages_as_software_does() {
-    compare("compute", VulkanRaster::compute(None).ok());
+    compare("compute", VulkanRaster::compute(None).ok(), scenes());
 }
 
 #[test]
 fn the_graphics_pipeline_draws_stages_as_software_does() {
-    compare("graphics", VulkanRaster::new(None).ok().filter(VulkanRaster::is_graphics));
+    compare("graphics", graphics(), scenes());
+}
+
+#[test]
+fn the_compute_shader_draws_vertices_as_software_does() {
+    compare("compute", VulkanRaster::compute(None).ok(), vertex_scenes());
+}
+
+#[test]
+fn the_graphics_pipeline_draws_vertices_as_software_does() {
+    compare("graphics", graphics(), vertex_scenes());
 }

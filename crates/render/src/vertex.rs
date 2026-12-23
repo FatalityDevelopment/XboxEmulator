@@ -308,6 +308,12 @@ fn lit(c: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(1.0, d, s, 1.0);
 }
 
+// A colour as it leaves a vertex: 0-1, what is not a number 1.
+fn colour(c: vec4<f32>) -> vec4<f32> {
+    let nan = (bitcast<vec4<u32>>(c) & vec4<u32>(0x7FFFFFFFu)) > vec4<u32>(0x7F800000u);
+    return select(clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)), vec4<f32>(1.0), nan);
+}
+
 @vertex
 fn main(@builtin(vertex_index) n: u32) -> Out {
     vertex = bitcast<u32>(data[imm.indices + n]);
@@ -348,7 +354,7 @@ const FIXED_FUNCTION: &str = "
     let q = vec4<f32>(dot(cst(0), position), dot(cst(1), position), dot(cst(2), position),
         dot(cst(3), position));
     let qw = select(q.w, 1.0, q.w == 0.0);
-    let p = vec4<f32>(q.xyz / qw, qw);
+    let p = vec4<f32>(q.xy / qw + cst(59).xy, q.z / qw, qw);
     o3 = input_register(3u);
     o4 = input_register(4u);
     o5 = input_register(5u);
@@ -362,10 +368,22 @@ const FIXED_FUNCTION: &str = "
 const EPILOGUE: &str = "
     let w = select(p.w, 1.0, p.w == 0.0);
     var v: Out;
-    v.position = vec4<f32>((p.x / imm.width * 2.0 - 1.0) * w, (p.y / imm.height * 2.0 - 1.0) * w,
+    // Four bits of fraction, as the NV2A's rasterizer has; the size is in
+    // pixels, however many samples each has.
+    let at = trunc(p.xy * 16.0) / 16.0 / vec2<f32>(imm.width, imm.height);
+    v.position = vec4<f32>((at.x * 2.0 - 1.0) * w, (at.y * 2.0 - 1.0) * w,
         p.z * imm.depth_scale * w, w);
-    v.color = o3;
-    v.specular = o4;
+    v.color = colour(o3);
+    // The secondary colour is black unless on, its alpha 1 unless kept (the
+    // state's SHADER + 15, bits 1 and 2).
+    let secondary = bitcast<u32>(data[imm.state + 47u]);
+    v.specular = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    if (secondary & 2u) != 0u {
+        v.specular = colour(o4);
+    }
+    if (secondary & 4u) == 0u {
+        v.specular.w = 1.0;
+    }
     v.fog = o5.x;
     v.tex0 = o9;
     v.tex1 = o10;

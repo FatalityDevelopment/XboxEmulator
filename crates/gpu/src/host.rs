@@ -155,8 +155,11 @@ pub struct RasterJob {
     /// first, all [`ATTRIBUTES`] of the first vertex; then each vertex's
     /// own values of those in [`RasterJob::varying`], in order. The state
     /// words then also say at `SHADER + 12..16` whether culling is on,
-    /// the cull face, the front face (the GL enums) and whether a vertex
-    /// program runs.
+    /// the cull face, the front face (the GL enums) and, in bit 0,
+    /// whether a vertex program runs, bit 1 whether there is a secondary
+    /// colour (else black), bit 2 whether it keeps its alpha (else 1).
+    /// Positions come out in pixels: an anti-aliased surface (bits 15–12
+    /// of its format) has more samples than that.
     pub attributes: Vec<f32>,
     /// A bit per attribute whose value differs between the vertices (see
     /// [`RasterJob::attributes`]).

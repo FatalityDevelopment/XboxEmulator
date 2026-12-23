@@ -32,11 +32,13 @@ use std::collections::{HashMap, VecDeque};
 
 mod combiner;
 mod display;
+mod fixed;
 mod fragment;
 mod host;
 mod kelvin;
 mod pfifo;
 mod pgraph;
+mod setup;
 mod stages;
 mod texture;
 mod vsh;
