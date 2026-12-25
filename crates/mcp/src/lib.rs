@@ -607,8 +607,8 @@ pub struct CheatArgs {
     pub name: String,
     /// The code: lines of `TAAAAAAA VVVVVVVV` (xbox-raw: 0/1/2 write
     /// 8/16/32 bits of V at linear address A; 3 increment, 4 slide, 5
-    /// copy, 6 pointer write, 7 bitwise, D and E conditions). Other lines
-    /// are notes.
+    /// copy, 6 pointer write, 7 bitwise, D and E conditions, D guarding the
+    /// rest of the cheat). Other lines are notes and end a cheat.
     pub code: String,
     /// Run it from now on (default true).
     pub enabled: Option<bool>,
