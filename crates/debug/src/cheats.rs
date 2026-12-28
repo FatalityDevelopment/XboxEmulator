@@ -19,11 +19,15 @@
 //! - `6`: pointer write: `6aaaaaaa vvvvvvvv` then `000tnnnn iiiiiiii`: read
 //!   the pointer at A, add i, and write V there (t: 0 8-bit, 1 16-bit,
 //!   2 32-bit); n > 1 levels read further pointers, their offsets on the
-//!   lines after (two to a line).
+//!   lines after (two to a line). Or as steps, when the second line's top byte
+//!   is not 0: `6aaaaaaa nnnnnnnn` then n + 1 words, each a command:
+//!   `0600oooo` reads the next pointer o words on; `0100oooo`, `0200oooo` and
+//!   `0300oooo` write the word after them, 8, 16 or 32 bits, o bytes, halves
+//!   or words on. The last one's value ends the code, padded to a full line.
 //! - `7`: bitwise: `7aaaaaaa 00t0vvvv`: OR (t 0: 8-bit, 1: 16-bit), AND
 //!   (2, 3) or XOR (4, 5) the value in.
-//! - `D`: `Daaaaaaa nnc0vvvv`: run the next n lines (none: one) only if
-//!   the 16 bits at A compare to v by c (0 equal, 1 not equal, 2 less,
+//! - `D`: `Daaaaaaa 00c0vvvv`: run the rest of the cheat only if the 16
+//!   bits at A compare to v by c (0 equal, 1 not equal, 2 less,
 //!   3 greater, 4 none of v's bits set, 5 all set, 6 not all set, 7 any).
 //! - `E`: `Ennnvvvv caaaaaaa`: the same over the next n lines, 16 bits (c's
 //!   top bit 0) or 8 bits (`Ennn00vv` with c's top bit 1) at A, c's
@@ -31,7 +35,8 @@
 //! - `C`: `Cnnn0000 0000mmmm`: run the next n lines only on frames whose
 //!   count has none of m's bits set (m = N - 1 runs them every Nth frame).
 //!
-//! Lines that are not two 8-digit hex words (titles, notes) are skipped.
+//! Lines that are not two 8-digit hex words (titles, notes, blank lines) are
+//! skipped, and end a cheat; `//` comments do not.
 
 use std::collections::BTreeMap;
 
@@ -66,10 +71,11 @@ pub const FORMATS: [&str; 1] = ["xbox-raw"];
 /// Lines that could not be read, by line number (from 1).
 pub type Errors = BTreeMap<u32, String>;
 
-/// A code ready to run: its lines as (first word, second word).
+/// A code ready to run: its cheats, each its lines as (first word, second
+/// word).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Code {
-    lines: Vec<(u32, u32)>,
+    cheats: Vec<Vec<(u32, u32)>>,
 }
 
 /// A line's two words, if it is a code line.
@@ -91,22 +97,24 @@ pub fn parse(format: &str, text: &str) -> Result<Code, Errors> {
         errors.insert(0, format!("unknown format {format:?} (xbox-raw)"));
         return Err(errors);
     }
-    let mut lines = Vec::new();
+    let mut cheats = vec![Vec::new()];
     for (i, line) in text.lines().enumerate() {
         let line = line.trim();
-        if line.is_empty() || line.starts_with("//") || line.starts_with('#') {
+        if line.starts_with("//") {
             continue;
         }
-        // Anything else is a title or a note.
+        // Anything else is a title, a note or a blank line.
         if let Some((a, b)) = code_line(line) {
             let kind = a >> 28;
             if matches!(kind, 0x8..=0xB | 0xF) {
                 errors.insert(i as u32 + 1, format!("no code type {kind:X}"));
             }
-            lines.push((a, b));
+            cheats.last_mut().expect("never empty").push((a, b));
+        } else if cheats.last().is_some_and(|c| !c.is_empty()) {
+            cheats.push(Vec::new());
         }
     }
-    if errors.is_empty() { Ok(Code { lines }) } else { Err(errors) }
+    if errors.is_empty() { Ok(Code { cheats }) } else { Err(errors) }
 }
 
 /// Whether `now` compares to `v` by `c` (`D` and `E` codes).
@@ -126,7 +134,12 @@ fn holds(c: u32, now: u32, v: u32) -> bool {
 impl Code {
     /// Runs the code once, in frame `frame` (for `C` codes).
     pub fn run(&self, bus: &mut impl CheatBus, frame: u64) {
-        let lines = &self.lines;
+        for lines in &self.cheats {
+            Self::run_cheat(lines, bus, frame);
+        }
+    }
+
+    fn run_cheat(lines: &[(u32, u32)], bus: &mut impl CheatBus, frame: u64) {
         let mut i = 0;
         while i < lines.len() {
             let (a, v) = lines[i];
@@ -174,6 +187,35 @@ impl Code {
                             bus.write(1, to + k, b);
                         }
                     }
+                }
+                0x6 if next(1).0 >> 24 != 0 => {
+                    // Steps, a word each; the last one's value follows it.
+                    let word = |k: usize| if k % 2 == 0 { next(k / 2).0 } else { next(k / 2).1 };
+                    let mut pointer = bus.read(4, addr).unwrap_or(0);
+                    let mut at = 2;
+                    for _ in 0..=v {
+                        let (command, value) = (word(at), word(at + 1));
+                        let offset = i32::from(command as u16 as i16) as u32;
+                        let (bytes, offset) = match command >> 24 {
+                            0x06 => (0, offset.wrapping_mul(4)),
+                            0x01 => (1, offset),
+                            0x02 => (2, offset.wrapping_mul(2)),
+                            0x03 => (4, offset.wrapping_mul(4)),
+                            // Not a step: the rest of the cheat cannot be read.
+                            _ => return,
+                        };
+                        // A null or unmapped pointer is followed no further.
+                        if pointer != 0 {
+                            pointer = pointer.wrapping_add(offset);
+                            if bytes == 0 {
+                                pointer = bus.read(4, pointer).unwrap_or(0);
+                            } else {
+                                bus.write(bytes, pointer, value);
+                            }
+                        }
+                        at += 1;
+                    }
+                    i = here + at / 2 + 1;
                 }
                 0x6 => {
                     let (spec, first_offset) = next(1);
@@ -230,10 +272,9 @@ impl Code {
                     }
                 }
                 0xD => {
-                    let count = ((v >> 24) as usize).max(1);
                     let now = bus.read(2, addr).unwrap_or(0);
                     if !holds(v >> 20, now, v & 0xFFFF) {
-                        i += count;
+                        return;
                     }
                 }
                 0xE => {
@@ -423,6 +464,13 @@ mod tests {
         // A null pointer writes nothing.
         run("60000020 00000063\n00020001 00000008", &mut ram);
         assert_eq!(word(&mut ram, 0x8), 0);
+        // As steps: the write alone, then a pointer and a write.
+        run("60000010 00000000\n03000004 00000065\n00000301 00000001", &mut ram);
+        assert_eq!((word(&mut ram, 0x110), ram.0[0x301]), (0x65, 1));
+        run("60000010 00000001\n06000002 02000004\n00000066 00000000\n00000302 00000001", &mut ram);
+        assert_eq!((word(&mut ram, 0x208), ram.0[0x302]), (0x66, 1));
+        run("60000020 00000000\n03000002 00000063", &mut ram);
+        assert_eq!(word(&mut ram, 0x8), 0);
     }
 
     #[test]
@@ -432,7 +480,9 @@ mod tests {
         run("D0000050 00000007\n00000100 00000001\n00000101 00000001", &mut ram);
         assert_eq!((ram.0[0x100], ram.0[0x101]), (1, 1));
         run("D0000050 00000008\n00000102 00000001\n00000103 00000001", &mut ram);
-        assert_eq!((ram.0[0x102], ram.0[0x103]), (0, 1), "one line skipped");
+        assert_eq!((ram.0[0x102], ram.0[0x103]), (0, 0), "the rest of the cheat skipped");
+        run("D0000050 00000008\n00000108 00000001\n\n00000109 00000001", &mut ram);
+        assert_eq!((ram.0[0x108], ram.0[0x109]), (0, 1), "the next cheat runs");
         run("E0020008 00000050\n00000104 00000001\n00000105 00000001\n00000106 00000001", &mut ram);
         assert_eq!((ram.0[0x104], ram.0[0x105], ram.0[0x106]), (0, 0, 1));
         run("E0010007 80000050\n00000107 00000001", &mut ram);
